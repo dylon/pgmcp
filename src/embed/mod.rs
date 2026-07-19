@@ -111,6 +111,51 @@ impl EmbedSource {
         }
     }
 
+    /// Embed a query for hybrid retrieval: the dense vector plus, when the
+    /// backbone ships a BGE-M3 learned-sparse head, the query's SPLADE sparse
+    /// vector that feeds the sparse RRF leg. Returns `(dense, None)` when there
+    /// is no sparse head (a safe degradation — the sparse leg simply contributes
+    /// nothing, never an error). This is the SAME `embed_query_hybrid` primitive
+    /// `/api/search` uses; exposing it here lets the MCP search tools run the
+    /// sparse leg against the identical head that produced the indexed
+    /// `sparse_v2` vectors — a hard fidelity requirement, since a query encoded
+    /// by a different head would live in a different space than the documents.
+    pub async fn embed_query_hybrid(
+        &self,
+        text: &str,
+    ) -> Result<(Vec<f32>, Option<pgvector::SparseVector>)> {
+        match self {
+            Self::Pool(embedder) => {
+                let r = embedder.embed_query_hybrid(text.to_string()).await?;
+                Ok((r.dense, r.sparse))
+            }
+            Self::Lazy { cell, config } => {
+                let model_arc = cell
+                    .get_or_try_init(|| async {
+                        let m = Embedder::new(config)?;
+                        Ok::<_, PgmcpError>(Arc::new(parking_lot::Mutex::new(m)))
+                    })
+                    .await?;
+                let guard = model_arc.lock();
+                let mut dense = guard.embed(&[text])?;
+                let dense = dense
+                    .pop()
+                    .ok_or_else(|| PgmcpError::Embedding("No embedding returned".into()))?;
+                // `embed_sparse` yields one `Option<SparseVector>` per input
+                // (None when the head is absent or the text has no salient
+                // tokens). Flatten the single-element batch.
+                let sparse = guard
+                    .embed_sparse(&[text])
+                    .ok()
+                    .and_then(|mut v| v.pop())
+                    .flatten();
+                Ok((dense, sparse))
+            }
+            // Test/deterministic backends have no sparse head.
+            Self::Backend(b) => Ok((b.embed_one(text).await?, None)),
+        }
+    }
+
     /// True when a query will be embedded promptly. The daemon `Pool` variant
     /// gates on worker readiness — so search surfaces can 503 / early-return
     /// during cold-start warmup instead of parking the request in the bounded

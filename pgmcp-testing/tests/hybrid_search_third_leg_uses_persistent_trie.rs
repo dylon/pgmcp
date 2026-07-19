@@ -176,6 +176,7 @@ async fn third_leg_pulls_candidates_from_persistent_trie() {
         limit: Some(10),
         bm25_weight: Some(0.5),
         semantic_weight: Some(0.5),
+        sparse_weight: None,
         dedupe_worktrees: Some(false),
         wfst_lm_weight: Some(1.0),
         max_query_edit_distance: Some(3),

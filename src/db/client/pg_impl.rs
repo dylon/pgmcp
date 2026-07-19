@@ -240,6 +240,27 @@ impl DbClient for PgPool {
         .await
     }
 
+    async fn sparse_search(
+        &self,
+        sparse: &pgvector::SparseVector,
+        limit: i32,
+        language: Option<&str>,
+        project: Option<&str>,
+        ef_search: i32,
+        dedupe_worktrees: bool,
+    ) -> Result<Vec<SearchResult>, sqlx::Error> {
+        queries::sparse_search(
+            self,
+            sparse,
+            limit,
+            language,
+            project,
+            ef_search,
+            dedupe_worktrees,
+        )
+        .await
+    }
+
     async fn text_search(
         &self,
         query: &str,

@@ -193,6 +193,67 @@ pub async fn semantic_search(
     Ok(results)
 }
 
+/// Sparse (BGE-M3 SPLADE learned-sparse) ANN over `file_chunks.sparse_v2` — the
+/// fourth RRF leg for `hybrid_search`. Mirrors [`semantic_search`]'s result
+/// shape (same `SearchResult`, same `SET LOCAL hnsw.ef_search` recall
+/// discipline, same worktree-dedup) but ranks by the `sparsevec` inner-product
+/// operator `<#>`. pgvector returns the NEGATED inner product, so ascending
+/// order is most-similar-first and the reported `score` re-negates it back to
+/// the raw inner product (cast `::float8` — a bare `* -1.0` would type the
+/// product NUMERIC and 500 the FLOAT8 decode; see the fused-RRF cast rationale
+/// on `hybrid_search_sql`). `WHERE c.sparse_v2 IS NOT NULL` skips not-yet-
+/// backfilled chunks, so the leg degrades gracefully to "contributes nothing"
+/// while the one-time backfill drains. Uses the collapsed `($n IS NULL OR …)`
+/// optional-filter form (one prepared statement) rather than `semantic_search`'s
+/// four arms — the sparse leg is new and has no legacy plan shape to preserve.
+/// Backed by the `hnsw (sparse_v2 sparsevec_ip_ops)` index built once the
+/// backfill completes; before that it is a bounded seq-scan the caller time-caps.
+pub async fn sparse_search(
+    pool: &PgPool,
+    sparse: &pgvector::SparseVector,
+    limit: i32,
+    language: Option<&str>,
+    project: Option<&str>,
+    ef_search: i32,
+    dedupe_worktrees: bool,
+) -> Result<Vec<SearchResult>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET LOCAL hnsw.ef_search = {}",
+        ef_search
+    )))
+    .execute(&mut *tx)
+    .await?;
+
+    // $1=sparse, $2=limit, $3=language, $4=project, $5=dedupe
+    let results = sqlx::query_as::<_, SearchResult>(sqlx::AssertSqlSafe(format!(
+        "SELECT f.path, f.relative_path, f.language,
+                c.content as chunk_content, c.start_line, c.end_line,
+                (-(c.sparse_v2 <#> $1))::float8 as score,
+                p.name as project_name
+         FROM file_chunks c
+         JOIN indexed_files f ON f.id = c.file_id
+         JOIN projects p ON p.id = f.project_id
+         WHERE c.sparse_v2 IS NOT NULL
+           AND ($3::text IS NULL OR f.language = $3)
+           AND ($4::text IS NULL OR p.name = $4)
+           AND {dedup}
+         ORDER BY c.sparse_v2 <#> $1
+         LIMIT $2",
+        dedup = worktree_dedup_clause(5)
+    )))
+    .bind(sparse)
+    .bind(limit)
+    .bind(language)
+    .bind(project)
+    .bind(dedupe_worktrees)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(results)
+}
+
 /// Build the `hybrid_search_chunks` SQL string. Pure (no DB, no I/O) so a no-DB
 /// unit test can assert the fused RRF column is cast to `float8` in BOTH the
 /// 2-leg (`with_sparse=false`) and 3-leg (`with_sparse=true`) branches. The

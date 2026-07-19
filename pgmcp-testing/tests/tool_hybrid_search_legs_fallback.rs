@@ -107,6 +107,7 @@ async fn legs_fused_two_when_wfst_lm_weight_is_zero() {
         limit: Some(10),
         bm25_weight: Some(0.5),
         semantic_weight: Some(0.5),
+        sparse_weight: None,
         dedupe_worktrees: Some(false),
         // Explicit opt-out → third leg must NOT fire.
         wfst_lm_weight: Some(0.0),
@@ -128,6 +129,28 @@ async fn legs_fused_two_when_wfst_lm_weight_is_zero() {
             .map(|v| v.is_null())
             .unwrap_or(true),
         "no rewrite expected"
+    );
+
+    // P6b — the sparse (SPLADE) leg is wired but must self-skip here: the
+    // deterministic test backend has no learned-sparse head, so
+    // `embed_query_hybrid` returns sparse=None and the leg contributes nothing
+    // rather than erroring (graceful degradation, never `degraded`).
+    assert_eq!(
+        val.get("leg_status")
+            .and_then(|l| l.get("sparse"))
+            .and_then(|s| s.as_str()),
+        Some("skipped"),
+        "sparse leg must be present and skip without a sparse head; response = {val:#}"
+    );
+    assert_eq!(
+        val.get("sparse_results").and_then(|v| v.as_u64()),
+        Some(0),
+        "no sparse results without a sparse head"
+    );
+    assert_eq!(
+        val.get("degraded").and_then(|v| v.as_bool()),
+        Some(false),
+        "a skipped sparse leg must NOT mark the response degraded"
     );
 }
 
@@ -152,6 +175,7 @@ async fn legs_fused_two_when_no_lm_model_file_present() {
         limit: Some(10),
         bm25_weight: Some(0.5),
         semantic_weight: Some(0.5),
+        sparse_weight: None,
         dedupe_worktrees: Some(false),
         // Caller opts IN, but no model file exists.
         wfst_lm_weight: Some(1.0),

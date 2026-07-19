@@ -49,6 +49,7 @@ mod digest_trust_boundary;
 mod docker_cleanup_cron_registered;
 mod effect_breakdown_project_scope;
 mod effect_drift_ledger;
+mod embed_query_hybrid_backend;
 mod embedder_bgem3_loads_from_pth;
 mod embedding_backend_smoke;
 mod embedding_migration_full;

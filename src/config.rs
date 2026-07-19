@@ -3585,6 +3585,17 @@ pub struct CronConfig {
     #[serde(default = "default_embedding_migration_interval")]
     pub embedding_migration_interval_secs: u64,
 
+    /// P6b: on daemon start, spawn a one-shot admission-gated task that drains the
+    /// ENTIRE BGE-M3 learned-sparse backlog (every dense-embedded `file_chunks`
+    /// row lacking `sparse_v2`) and then builds the HNSW index, so the sparse RRF
+    /// leg of `hybrid_search` / `/api/search` works. Default `true`. Self-skips
+    /// when the backbone ships no sparse head or the backlog is already drained,
+    /// so it is a cheap no-op once complete. This is the one-time backfill; the
+    /// interval cron above keeps NEW chunks fresh when it is enabled. Set `false`
+    /// to keep `sparse_v2` unpopulated (the sparse leg then contributes nothing).
+    #[serde(default = "default_true")]
+    pub sparse_backfill_on_start: bool,
+
     /// Interval for the quality-history snapshot cron (seconds). 0 disables.
     /// Default 6h. Snapshots each project's quality GPAs into
     /// `quality_report_history` so the trend/forecast tools + digest have a
@@ -3920,6 +3931,7 @@ impl Default for CronConfig {
             ngram_lm_train_interval_secs: default_ngram_lm_train_interval(),
             topic_dendrogram_interval_secs: default_topic_dendrogram_interval(),
             embedding_migration_interval_secs: default_embedding_migration_interval(),
+            sparse_backfill_on_start: default_true(),
             quality_history_interval_secs: default_quality_history_interval(),
             retrieval_eval_interval_secs: 0,
             retrieval_eval_project: default_retrieval_eval_project(),

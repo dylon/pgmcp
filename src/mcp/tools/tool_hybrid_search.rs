@@ -24,6 +24,7 @@ use crate::mcp::server::*;
 pub const RRF_K: f64 = 60.0;
 const DEFAULT_BM25_WEIGHT: f64 = 0.5;
 const DEFAULT_SEMANTIC_WEIGHT: f64 = 0.5;
+const DEFAULT_SPARSE_WEIGHT: f64 = 0.5;
 const DEFAULT_WFST_LM_WEIGHT: f64 = 1.0;
 
 /// Per-result RRF contribution from a ranked list.
@@ -134,6 +135,8 @@ pub async fn tool_hybrid_search(
         DEFAULT_SEMANTIC_WEIGHT,
         "semantic_weight",
     )?;
+    let sparse_weight =
+        finite_nonnegative_weight(params.sparse_weight, DEFAULT_SPARSE_WEIGHT, "sparse_weight")?;
     let wfst_lm_weight = finite_nonnegative_weight(
         params.wfst_lm_weight,
         DEFAULT_WFST_LM_WEIGHT,
@@ -149,6 +152,7 @@ pub async fn tool_hybrid_search(
         limit,
         bm25_weight,
         semantic_weight,
+        sparse_weight,
         wfst_lm_weight,
         max_query_edit_distance,
         "MCP tool invoked",
@@ -168,6 +172,7 @@ pub async fn tool_hybrid_search(
     // single leg hit a Postgres `statement_timeout` — the bug being fixed.)
     let run_text = bm25_weight > 0.0;
     let run_semantic = semantic_weight > 0.0;
+    let run_sparse = sparse_weight > 0.0;
 
     let text_fut = async {
         if !run_text {
@@ -207,39 +212,110 @@ pub async fn tool_hybrid_search(
         }
     };
 
-    let semantic_fut = async {
-        if !run_semantic {
-            return (Vec::new(), LegStatus::Skipped);
+    // Semantic + sparse share ONE forward pass: `embed_query_hybrid` returns the
+    // dense vector and — when the backbone carries a BGE-M3 learned-sparse head —
+    // the query's SPLADE sparse vector, encoded by the IDENTICAL head that
+    // produced the indexed `sparse_v2` (a hard fidelity requirement). The two DB
+    // legs then run CONCURRENTLY (inner join), and this whole block runs
+    // concurrently with the text leg (outer join), so the single embed overlaps
+    // the text search. A backbone with no sparse head yields `query_sparse=None`,
+    // and the sparse leg reports `Skipped` — never an error.
+    let semantic_sparse_fut = async {
+        if !run_semantic && !run_sparse {
+            return (
+                (Vec::new(), LegStatus::Skipped),
+                (Vec::new(), LegStatus::Skipped),
+            );
         }
-        let embedding = match ctx.embed().embed_query(&params.query).await {
-            Ok(e) => e,
+        let (dense, query_sparse) = match ctx.embed().embed_query_hybrid(&params.query).await {
+            Ok(v) => v,
             Err(e) => {
-                error!(leg = "semantic", error = %e, "hybrid_search embedding failed; degrading");
-                return (Vec::new(), LegStatus::Error);
+                error!(leg = "semantic+sparse", error = %e, "hybrid_search embedding failed; degrading");
+                let sem = if run_semantic {
+                    LegStatus::Error
+                } else {
+                    LegStatus::Skipped
+                };
+                let sp = if run_sparse {
+                    LegStatus::Error
+                } else {
+                    LegStatus::Skipped
+                };
+                return ((Vec::new(), sem), (Vec::new(), sp));
             }
         };
-        match ctx
-            .db()
-            .semantic_search(
-                &embedding,
-                limit * 2,
-                language.as_deref(),
-                project.as_deref(),
-                ef_search,
-                dedupe_worktrees,
+
+        let sem_fut = async {
+            if !run_semantic {
+                return (Vec::new(), LegStatus::Skipped);
+            }
+            match ctx
+                .db()
+                .semantic_search(
+                    &dense,
+                    limit * 2,
+                    language.as_deref(),
+                    project.as_deref(),
+                    ef_search,
+                    dedupe_worktrees,
+                )
+                .await
+            {
+                Ok(r) => (r, LegStatus::Ok),
+                Err(e) => {
+                    error!(leg = "semantic", error = %e, "hybrid_search semantic leg failed; degrading");
+                    (Vec::new(), LegStatus::Error)
+                }
+            }
+        };
+
+        let sparse_fut = async {
+            // Skipped when the caller opted out (weight 0) or the backbone has no
+            // sparse head (`query_sparse` is None).
+            let Some(sparse) = query_sparse.as_ref().filter(|_| run_sparse) else {
+                return (Vec::new(), LegStatus::Skipped);
+            };
+            // Wall-bound the leg: until the one-time backfill populates `sparse_v2`
+            // and its HNSW index is built, this is a seq-scan that could stall; a
+            // time cap degrades it to "contributes nothing" instead of hanging the
+            // tool. Reuses the text leg's budget as the generic auxiliary-leg cap.
+            let wall = std::time::Duration::from_millis(u64::from(text_leg_timeout_ms) + 1_000);
+            match tokio::time::timeout(
+                wall,
+                ctx.db().sparse_search(
+                    sparse,
+                    limit * 2,
+                    language.as_deref(),
+                    project.as_deref(),
+                    ef_search,
+                    dedupe_worktrees,
+                ),
             )
             .await
-        {
-            Ok(r) => (r, LegStatus::Ok),
-            Err(e) => {
-                error!(leg = "semantic", error = %e, "hybrid_search semantic leg failed; degrading");
-                (Vec::new(), LegStatus::Error)
+            {
+                Ok(Ok(r)) => (r, LegStatus::Ok),
+                Ok(Err(e)) => {
+                    error!(leg = "sparse", error = %e, "hybrid_search sparse leg failed; degrading");
+                    (Vec::new(), LegStatus::Error)
+                }
+                Err(_) => {
+                    error!(
+                        leg = "sparse",
+                        timeout_ms = text_leg_timeout_ms,
+                        "hybrid_search sparse leg timed out; degrading"
+                    );
+                    (Vec::new(), LegStatus::Timeout)
+                }
             }
-        }
+        };
+
+        tokio::join!(sem_fut, sparse_fut)
     };
 
-    let ((text_results, text_status), (semantic_results, semantic_status)) =
-        tokio::join!(text_fut, semantic_fut);
+    let (
+        (text_results, text_status),
+        ((semantic_results, semantic_status), (sparse_results, sparse_status)),
+    ) = tokio::join!(text_fut, semantic_sparse_fut);
 
     // Third RRF leg — WFST lattice + per-project HybridLM rescoring.
     //
@@ -278,7 +354,8 @@ pub async fn tool_hybrid_search(
     // returns the surviving legs' hits) rather than failing. The optional WFST
     // leg never counts as degraded.
     let degraded = matches!(text_status, LegStatus::Error | LegStatus::Timeout)
-        || matches!(semantic_status, LegStatus::Error | LegStatus::Timeout);
+        || matches!(semantic_status, LegStatus::Error | LegStatus::Timeout)
+        || matches!(sparse_status, LegStatus::Error | LegStatus::Timeout);
 
     let semantic_rewritten_weight = if legs_fused == 3 {
         semantic_weight
@@ -323,6 +400,28 @@ pub async fn tool_hybrid_search(
                 "snippet": truncate(&result.chunk_content, 300),
                 "language": result.language,
                 "source": "semantic",
+            }),
+        ));
+        entry.0 += rrf;
+    }
+
+    // Sparse (BGE-M3 SPLADE) leg — keyed by (path, start_line) like the semantic
+    // leg so a chunk surfaced by both dense and sparse retrieval accumulates both
+    // RRF contributions (the entry is shared on an identical key).
+    for (rank, result) in sparse_results.iter().enumerate() {
+        let key = format!("sparse:{}:{}", result.relative_path, result.start_line);
+        let rrf = rrf_score(sparse_weight, RRF_K, rank);
+        let entry = rrf_scores.entry(key).or_insert((
+            0.0,
+            serde_json::json!({
+                "path": result.path,
+                "relative_path": result.relative_path,
+                "project_name": result.project_name,
+                "start_line": result.start_line,
+                "end_line": result.end_line,
+                "snippet": truncate(&result.chunk_content, 300),
+                "language": result.language,
+                "source": "sparse",
             }),
         ));
         entry.0 += rrf;
@@ -433,10 +532,12 @@ pub async fn tool_hybrid_search(
         "fetch_window": limit * 2,
         "bm25_weight": bm25_weight,
         "semantic_weight": semantic_weight,
+        "sparse_weight": sparse_weight,
         "wfst_lm_weight": wfst_lm_weight,
         "max_query_edit_distance": max_query_edit_distance,
         "text_results": text_results.len(),
         "semantic_results": semantic_results.len(),
+        "sparse_results": sparse_results.len(),
         "wfst_rewritten_results": wfst_rewritten_results.len(),
         "wfst_rewritten_query": wfst_rewritten_query,
         "legs_fused": legs_fused,
@@ -444,6 +545,7 @@ pub async fn tool_hybrid_search(
         "leg_status": {
             "text": text_status.label(),
             "semantic": semantic_status.label(),
+            "sparse": sparse_status.label(),
             "wfst": wfst_status.label(),
         },
         "fused_count": fused.len(),
@@ -451,8 +553,11 @@ pub async fn tool_hybrid_search(
         "guidance": "RRF combines keyword precision with semantic recall. \
                      Increase bm25_weight for exact-match queries (error messages, function names). \
                      Increase semantic_weight for conceptual queries (design patterns, workflows). \
-                     A third leg (WFST lattice + HybridLM-rescored query) activates when \
-                     wfst_lm_weight > 0 and the per-project HybridLM model file is present. \
+                     The sparse leg (BGE-M3 learned-sparse / SPLADE, sparse_weight) recovers \
+                     exact-identifier / rare-keyword hits that dense embeddings blur — raise it \
+                     when a symbol name matters; it self-skips until chunks are sparse-backfilled. \
+                     A WFST leg (lattice + HybridLM-rescored query) activates when wfst_lm_weight \
+                     > 0 and the per-project HybridLM model file is present. \
                      Legs run independently: when `degraded` is true a leg errored or timed out \
                      (see `leg_status`) and the results are partial — retry shortly.",
     });

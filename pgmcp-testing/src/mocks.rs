@@ -473,6 +473,21 @@ impl DbClient for MockDbClient {
         Ok(self.semantic_search_results.clone())
     }
 
+    async fn sparse_search(
+        &self,
+        _sparse: &pgvector::SparseVector,
+        _limit: i32,
+        _language: Option<&str>,
+        _project: Option<&str>,
+        _ef_search: i32,
+        _dedupe_worktrees: bool,
+    ) -> Result<Vec<SearchResult>, sqlx::Error> {
+        // The mock has no sparse index; the leg contributes nothing (the RRF
+        // fusion tolerates an empty leg). Tests that need a populated sparse leg
+        // exercise it against a real DB.
+        Ok(Vec::new())
+    }
+
     async fn text_search(
         &self,
         _query: &str,

@@ -29,6 +29,16 @@ pub struct HybridSearchParams {
     /// Weight for semantic search (default: 0.5)
     #[schemars(description = "Weight for semantic search results (default: 0.5)")]
     pub semantic_weight: Option<f64>,
+    /// Weight for the BGE-M3 learned-sparse (SPLADE) RRF leg (default: 0.5)
+    #[schemars(
+        description = "Weight for the sparse (BGE-M3 learned-sparse / SPLADE) RRF leg \
+                       (default: 0.5). This leg excels at exact-identifier / rare-keyword \
+                       matches that dense embeddings blur together. Set 0.0 to disable it. \
+                       Activates only when the backbone ships a sparse head AND chunks have \
+                       been sparse-backfilled (file_chunks.sparse_v2); until then it \
+                       contributes nothing rather than erroring."
+    )]
+    pub sparse_weight: Option<f64>,
     /// Collapse cross-worktree duplicates
     #[schemars(
         description = "If true, collapse cross-worktree duplicates (see semantic_search). \

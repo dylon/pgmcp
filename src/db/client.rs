@@ -183,6 +183,17 @@ pub trait DbClient: Send + Sync {
         ef_search: i32,
         dedupe_worktrees: bool,
     ) -> Result<Vec<SearchResult>, sqlx::Error>;
+    /// BGE-M3 learned-sparse (SPLADE) ANN over `file_chunks.sparse_v2` — the
+    /// fourth `hybrid_search` RRF leg. See `queries::sparse_search`.
+    async fn sparse_search(
+        &self,
+        sparse: &pgvector::SparseVector,
+        limit: i32,
+        language: Option<&str>,
+        project: Option<&str>,
+        ef_search: i32,
+        dedupe_worktrees: bool,
+    ) -> Result<Vec<SearchResult>, sqlx::Error>;
     async fn text_search(
         &self,
         query: &str,

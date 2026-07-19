@@ -26,7 +26,7 @@ use std::sync::atomic::Ordering;
 
 use pgvector::Vector;
 use sqlx::PgPool;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::config::EmbeddingsConfig;
 use crate::db::queries;
@@ -810,6 +810,156 @@ async fn backfill_file_chunks_sparse_batch(
     }
     tx.commit().await?;
     Ok(count)
+}
+
+/// Batches drained per admission cycle in [`drain_sparse_backlog`]. Each cycle
+/// holds ONE resident-embedder permit; a larger value amortises the per-cycle
+/// model load over more work, a smaller value releases the GPU slot back to the
+/// always-on query pool more often. 128 × `batch_size` (≈8k chunks) balances the
+/// two: ~90 cycles to drain the initial ~752k backlog, each a few seconds of GPU.
+const SPARSE_DRAIN_BATCHES_PER_CYCLE: usize = 128;
+
+/// One-shot: drain the ENTIRE learned-sparse backlog — every dense-embedded
+/// `file_chunks` row that still lacks `sparse_v2` — then build the HNSW index so
+/// the sparse RRF leg is fast. This is the "local daemon, admission-gated"
+/// backfill (P6b): it MUST run in-process because the query side encodes with
+/// pgmcp's own candle SPLADE head, and the document side has to match that head
+/// bit-for-bit or the sparse leg fuses vectors from two different spaces.
+///
+/// Admission is cycled, not held: each cycle takes one resident-embedder permit,
+/// builds the embedder, drains up to [`SPARSE_DRAIN_BATCHES_PER_CYCLE`] batches,
+/// then drops the permit so the query pool can reclaim the GPU slot between
+/// cycles (a single multi-hour hold would cap the pool at budget−1 for the whole
+/// drain). `FOR UPDATE SKIP LOCKED` in the batch query makes this safe to run
+/// alongside the interval cron. Returns the total rows backfilled.
+pub async fn drain_sparse_backlog(
+    pool: &PgPool,
+    stats: &StatsTracker,
+    config: &EmbeddingMigrationConfig,
+) -> Result<u64, sqlx::Error> {
+    if !sparse_head_available() {
+        // Benign, by-design: a dense-only checkpoint ships no `sparse_linear.pt`,
+        // so there is nothing to backfill (ADR-021 warn! for a "not configured"
+        // no-op, not an error).
+        warn!(
+            "sparse-backfill: backbone has no learned-sparse head (sparse_linear.pt absent); \
+             nothing to drain"
+        );
+        return Ok(0);
+    }
+    let initial = sparse_backlog_count(pool).await?;
+    if initial == 0 {
+        // Column already fully populated; still make sure the index exists (a
+        // prior drain may have been interrupted before it built one).
+        if let Err(e) = ensure_sparse_hnsw_index(pool).await {
+            error!(error = %e, "sparse-backfill: HNSW index ensure failed; sparse leg will seq-scan");
+        }
+        return Ok(0);
+    }
+    info!(
+        backlog = initial,
+        "sparse-backfill: draining learned-sparse backlog (admission-gated)"
+    );
+
+    let mut total: u64 = 0;
+    // Cycle cap: a generous backstop so a pathological non-draining loop can't
+    // spin forever (each cycle drains ≥1 batch or breaks on a drained/deferred
+    // condition). 100k cycles ≫ the ~90 a full corpus needs.
+    for _cycle in 0..100_000usize {
+        if sparse_backlog_count(pool).await? == 0 {
+            break;
+        }
+        // One resident-embedder permit for this cycle. If the pool is saturated,
+        // back off and retry rather than pile a third BGE-M3 onto a full GPU.
+        let _permit = match admission::try_acquire_owned() {
+            admission::Admission::Disabled => None, // CPU mode → unguarded
+            admission::Admission::Granted(p) => Some(p),
+            admission::Admission::Deferred => {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+        let embedder = match Embedder::new(&config.embeddings) {
+            Ok(e) => Arc::new(e),
+            Err(e) => {
+                error!(error = %e, "sparse-backfill: failed to construct BGE-M3 embedder");
+                stats
+                    .embeddings_migration_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(sqlx::Error::Configuration(e.to_string().into()));
+            }
+        };
+        let mut cycle_drained: u64 = 0;
+        for _ in 0..SPARSE_DRAIN_BATCHES_PER_CYCLE {
+            match backfill_file_chunks_sparse_batch(pool, &embedder, config.batch_size).await {
+                Ok(n) if n > 0 => {
+                    cycle_drained += n;
+                    total += n;
+                }
+                Ok(_) => break, // this cycle's slice is drained
+                Err(e) => {
+                    error!(error = %e, "sparse-backfill batch failed");
+                    stats
+                        .embeddings_migration_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+        if cycle_drained > 0 {
+            let remaining = sparse_backlog_count(pool).await.unwrap_or(-1);
+            info!(drained = total, remaining, "sparse-backfill: progress");
+        }
+        // `_permit` + `embedder` drop here → GPU slot released between cycles.
+    }
+
+    // Build the HNSW index now the column is populated — build-after-load is far
+    // cheaper than maintaining the index through every backfill UPDATE. Non-fatal:
+    // the sparse leg still works via seq-scan if the build fails (e.g. a chunk
+    // exceeding pgvector's sparsevec index nnz limit), just slower.
+    if let Err(e) = ensure_sparse_hnsw_index(pool).await {
+        error!(error = %e, "sparse-backfill: HNSW index build failed; sparse leg will seq-scan");
+    }
+    info!(total, "sparse-backfill: drained; HNSW index ensured");
+    Ok(total)
+}
+
+/// Ensure the HNSW index over `file_chunks.sparse_v2` exists, using the
+/// inner-product opclass (`sparsevec_ip_ops`) that matches the `<#>` operator the
+/// sparse leg ranks by. Built `CONCURRENTLY` (never blocks writes on the live
+/// table) via autocommit — `CREATE INDEX CONCURRENTLY` forbids a wrapping
+/// transaction, the same discipline as the v72 FK-index migration. Idempotent
+/// and INVALID-index-safe: a VALID index short-circuits; an INVALID leftover from
+/// an aborted prior build is dropped and rebuilt; an absent one is created. This
+/// deliberately does NOT unconditionally `DROP` (that would rebuild the good
+/// index on every daemon start).
+async fn ensure_sparse_hnsw_index(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let existing_valid: Option<bool> = sqlx::query_scalar(
+        "SELECT i.indisvalid
+           FROM pg_class c
+           JOIN pg_index i ON i.indexrelid = c.oid
+          WHERE c.relname = 'ix_file_chunks_sparse_v2_hnsw'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    match existing_valid {
+        Some(true) => return Ok(()), // already built and valid — nothing to do
+        Some(false) => {
+            // Aborted prior CONCURRENTLY build left an INVALID index; clear it so
+            // the rebuild converges.
+            sqlx::query("DROP INDEX IF EXISTS ix_file_chunks_sparse_v2_hnsw")
+                .execute(pool)
+                .await?;
+        }
+        None => {} // absent → create below
+    }
+    sqlx::query(
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_file_chunks_sparse_v2_hnsw \
+         ON file_chunks USING hnsw (sparse_v2 sparsevec_ip_ops)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Drain up to `batch_size` `file_chunks` with a dense `embedding_v2` but no

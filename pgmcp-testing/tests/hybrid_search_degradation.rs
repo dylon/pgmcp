@@ -69,6 +69,7 @@ fn params() -> HybridSearchParams {
         limit: Some(10),
         bm25_weight: Some(0.5),
         semantic_weight: Some(0.5),
+        sparse_weight: None,
         dedupe_worktrees: Some(false),
         // No project + zero WFST weight → the third leg never runs (skipped),
         // isolating the text/semantic degradation behavior under test.

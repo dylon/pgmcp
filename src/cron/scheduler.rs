@@ -2396,6 +2396,39 @@ pub fn schedule_maintenance_jobs(
         );
     }
 
+    // P6b — one-shot learned-sparse backfill on startup (independent of the
+    // interval cron above). Drains the entire `sparse_v2` backlog and builds the
+    // HNSW index so the sparse RRF leg works, then stays a cheap no-op on later
+    // boots. Detached (never delays serving-readiness) and admission-gated (yields
+    // the GPU to the query pool between cycles); self-skips with no sparse head or
+    // an already-drained backlog. `false` in `[cron] sparse_backfill_on_start`
+    // opts out. This is the mechanism that finally populates `sparse_v2`, which
+    // the default-off interval cron never reached (P6b root cause).
+    if config.sparse_backfill_on_start {
+        let db_sparse = Arc::clone(&db);
+        let stats_sparse = Arc::clone(&stats);
+        let sparse_cfg = crate::cron::embedding_migration::EmbeddingMigrationConfig::new(
+            embeddings_config.clone(),
+            config.embedding_migration_batch_size,
+            config.embedding_migration_max_batches,
+        );
+        rt.spawn(async move {
+            let Some(pool) = db_sparse.pool().cloned() else {
+                tracing::warn!("sparse-backfill: DbClient has no pool; skipping startup drain");
+                return;
+            };
+            if let Err(e) = crate::cron::embedding_migration::drain_sparse_backlog(
+                &pool,
+                &stats_sparse,
+                &sparse_cfg,
+            )
+            .await
+            {
+                tracing::error!(error = %e, "sparse-backfill: startup drain failed");
+            }
+        });
+    }
+
     // ngram-lm-train cron — per-project HybridLM training (n-gram +
     // subword embedding) used by the third RRF leg of
     // `tool_hybrid_search` and by `tool_correct_query`. Off when
