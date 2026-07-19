@@ -811,6 +811,7 @@ impl McpServer {
             "semantic_search"        => semantic_search(SemanticSearchParams),
             "text_search"            => text_search(TextSearchParams),
             "grep"                   => grep(GrepParams),
+            "route_query"            => route_query(RouteQueryParams),
             "hybrid_search"          => hybrid_search(HybridSearchParams),
             "search_commits"         => search_commits(SearchCommitsParams),
             // Pattern knowledge — all share the `tool_software_patterns` module.

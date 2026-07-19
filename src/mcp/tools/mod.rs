@@ -137,6 +137,7 @@ pub mod tool_recommend_module_split;
 pub mod tool_refactoring_report;
 pub mod tool_reindex;
 pub mod tool_reviewer_recommender;
+pub mod tool_route_query;
 pub mod tool_runtime_deadlock_reconcile;
 pub mod tool_search_commits;
 pub mod tool_search_mandates;

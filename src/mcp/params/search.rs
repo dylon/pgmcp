@@ -10,6 +10,17 @@ use rmcp::schemars;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RouteQueryParams {
+    #[schemars(
+        description = "The search query to classify. `route_query` returns the recommended \
+                       pgmcp tool(s) + rationale for this query's intent (symbol / path / regex / \
+                       keyword / conceptual / graph), so you pick the right index in one shot \
+                       instead of probing several tools."
+    )]
+    pub query: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SemanticSearchParams {
     #[schemars(description = "Search query text")]
     pub query: String,

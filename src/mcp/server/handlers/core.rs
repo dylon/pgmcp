@@ -90,6 +90,29 @@ chunks) — finds typo'd / near-miss identifiers exact regex would miss; bound t
     }
 
     #[tool(
+        description = "Classify a search query's intent and recommend the cheapest sufficient \
+pgmcp tool(s) — symbol / path / regex / keyword / conceptual / graph — so you pick the right index \
+in ONE shot instead of probing grep → semantic_search → fuzzy in turn. Advisory: returns a \
+recommendation + rationale, never dispatches. Deterministic (rule-based over query features, no \
+model)."
+    )]
+    async fn route_query(
+        &self,
+        Parameters(params): Parameters<RouteQueryParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "route_query",
+            30,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_route_query::tool_route_query(self.ctx(), params),
+        )
+        .await
+    }
+
+    #[tool(
         description = "Read an indexed file by absolute path, returning its content along with \
 indexing metadata. \
 USE WHEN: reading a file that is part of an indexed project AND you want the metadata \
