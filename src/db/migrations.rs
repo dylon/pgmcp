@@ -5293,6 +5293,20 @@ pub async fn ensure_file_chunks_diskann_index(pool: &PgPool) -> Result<(), sqlx:
         sqlx::query("SET maintenance_work_mem = '2GB'")
             .execute(&mut conn)
             .await?;
+        // The pool's after-connect sets a bounded statement_timeout + lock_timeout on
+        // EVERY connection (so no single query can wedge the daemon). A StreamingDiskANN
+        // build over ~740k vectors takes minutes and MUST NOT be canceled by them —
+        // without this the CREATE INDEX CONCURRENTLY dies with "canceling statement due
+        // to statement timeout" and the cleanup DROP with "lock timeout". This is a
+        // detached, build-only connection (discarded on drop), so clearing the timeouts
+        // here can never leak back into the shared pool. (Second half of the crash-loop
+        // fix: parallel-disable stops the XID error, timeout-disable lets the build run.)
+        sqlx::query("SET statement_timeout = 0")
+            .execute(&mut conn)
+            .await?;
+        sqlx::query("SET lock_timeout = 0")
+            .execute(&mut conn)
+            .await?;
         // Clear any INVALID remnant from a previously-aborted CONCURRENTLY build so
         // a re-run converges. The interpolated names are compile-time consts (no
         // user input), so AssertSqlSafe is sound.
