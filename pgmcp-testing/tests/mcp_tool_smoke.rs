@@ -285,6 +285,7 @@ async fn semantic_search_pipeline_with_mock_embedder_and_db() {
     // Pretend the DB returns three matching chunks for any vector query.
     mock.semantic_search_results.push(SearchResult {
         chunk_id: None,
+        chunk_summary: None,
         path: "/ws/p/foo.rs".into(),
         relative_path: "foo.rs".into(),
         language: "rust".into(),
@@ -296,6 +297,7 @@ async fn semantic_search_pipeline_with_mock_embedder_and_db() {
     });
     mock.semantic_search_results.push(SearchResult {
         chunk_id: None,
+        chunk_summary: None,
         path: "/ws/p/bar.rs".into(),
         relative_path: "bar.rs".into(),
         language: "rust".into(),
@@ -307,6 +309,7 @@ async fn semantic_search_pipeline_with_mock_embedder_and_db() {
     });
     mock.semantic_search_results.push(SearchResult {
         chunk_id: None,
+        chunk_summary: None,
         path: "/ws/p/baz.rs".into(),
         relative_path: "baz.rs".into(),
         language: "rust".into(),
@@ -629,6 +632,7 @@ async fn hybrid_search_merges_semantic_and_text_results() {
     let mut mock = MockDbClient::new();
     mock.semantic_search_results.push(SearchResult {
         chunk_id: None,
+        chunk_summary: None,
         path: "/ws/p/sem.rs".into(),
         relative_path: "sem.rs".into(),
         language: "rust".into(),
@@ -1336,6 +1340,7 @@ async fn semantic_search_with_project_filter_forwards_param() {
     let mut mock = MockDbClient::new();
     mock.semantic_search_results.push(SearchResult {
         chunk_id: None,
+        chunk_summary: None,
         path: "/w/p/x.rs".into(),
         relative_path: "x.rs".into(),
         language: "rust".into(),

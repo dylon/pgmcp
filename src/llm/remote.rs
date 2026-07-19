@@ -41,20 +41,33 @@ pub struct RemoteOpenAiExtractor {
 }
 
 impl RemoteOpenAiExtractor {
-    /// Construct from explicit values.
+    /// Construct from explicit values, reading the per-request timeout from
+    /// `PGMCP_LLM_TIMEOUT_SECS` (default [`DEFAULT_TIMEOUT_SECS`]).
     pub fn new(
         base_url: impl Into<String>,
         model: impl Into<String>,
         api_key: impl Into<String>,
     ) -> Self {
-        let base_url = base_url.into();
-        let model = model.into();
         let timeout = std::env::var("PGMCP_LLM_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(DEFAULT_TIMEOUT_SECS);
+        Self::with_timeout(base_url, model, api_key, timeout)
+    }
+
+    /// Construct with an explicit per-request timeout (seconds). Lets a caller
+    /// (e.g. the P6c chunk-summary batch) drive the timeout from config instead of
+    /// the process-global `PGMCP_LLM_TIMEOUT_SECS` env var.
+    pub fn with_timeout(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        timeout_secs: u64,
+    ) -> Self {
+        let base_url = base_url.into();
+        let model = model.into();
         let client = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(timeout))
+            .timeout(Duration::from_secs(timeout_secs))
             .build();
         // Intern a &'static provenance signature (one small, bounded leak per
         // long-lived extractor singleton — the &'static the trait requires).
@@ -87,6 +100,16 @@ impl RemoteOpenAiExtractor {
         // stack) ignore the key; default to a non-empty placeholder.
         let api_key = std::env::var("PGMCP_LLM_API_KEY").unwrap_or_else(|_| "pgmcp".to_string());
         Ok(Self::new(base_url, model, api_key))
+    }
+
+    /// Public single-turn completion primitive: send `prompt`, return the
+    /// assistant message content. Thin pass-through to [`Self::invoke`] so callers
+    /// outside the `LlmExtractor` trait (e.g. the P6c chunk-summary batch) can
+    /// reuse the same hardened HTTP round-trip + response parsing without a
+    /// hardwired prompt. Synchronous (`ureq`); callers own their own concurrency
+    /// (wrap in `spawn_blocking`) and retry.
+    pub fn complete(&self, prompt: String, max_tokens: usize) -> Result<String> {
+        self.invoke(prompt, max_tokens)
     }
 
     /// One chat-completions round trip; returns the assistant message content.

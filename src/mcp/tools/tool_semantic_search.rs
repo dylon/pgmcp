@@ -96,6 +96,9 @@ pub async fn tool_semantic_search(
         results = order.into_iter().map(|i| results[i].clone()).collect();
     }
     results.truncate(limit.max(0) as usize);
+    // P6c: opt-in `body="summary"` swaps each hit's body for its precomputed
+    // extractive summary (transparent fallback to the body when a chunk has none).
+    crate::mcp::tools::result_shaping::apply_summary_body(&mut results, params.body.as_deref());
     let count = results.len();
     // Shadow-ASR channel (Phase D2b): project-scoped effect distribution.
     let effect_breakdown = match ctx.db().pool() {

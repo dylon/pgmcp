@@ -129,6 +129,116 @@ pub struct Config {
     /// Pure coordination/MEMORY; no shell, no user-file writes.
     #[serde(default)]
     pub tape: TapeConfig,
+    /// `[summary]` — P6c per-chunk extractive summaries. A BATCH job
+    /// (`src/cron/chunk_summary.rs`) drains `file_chunks.chunk_summary` through a
+    /// remote OpenAI-compatible LLM (the `sparky` DGX — off the contended local
+    /// GPU), so `semantic_search` / `hybrid_search` can serve a 1–2 line "what
+    /// this chunk is" summary in place of the full body when the caller passes
+    /// `body="summary"` (10–40× fewer tokens/hit). Disabled by default: it needs
+    /// a reachable `base_url` + `model` (deployment config), so a stock install
+    /// stays inert and the serving path simply falls back to the body.
+    #[serde(default)]
+    pub summary: SummaryConfig,
+}
+
+/// `[summary]` — P6c per-chunk extractive-summary generation. See the field docs
+/// on [`Config::summary`]. All generation is a background BATCH against a remote
+/// OpenAI-compatible endpoint; the live search path only READS the precomputed
+/// `chunk_summary` column locally, never calls the LLM.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryConfig {
+    /// Master switch. `false` (default) → the summary batch/cron never runs and
+    /// no LLM is contacted. Must be `true` AND `base_url`/`model` set for the
+    /// startup backfill or interval cron to do anything.
+    #[serde(default)]
+    pub enabled: bool,
+    /// OpenAI-compatible base URL for the summary LLM (e.g.
+    /// `http://localhost:8001/v1` for sparky DeepSeek over an SSH tunnel, or
+    /// `http://localhost:11434/v1` for a local ollama). Empty (default) → the
+    /// batch refuses with a clear warning even when `enabled = true`.
+    #[serde(default)]
+    pub base_url: String,
+    /// Model name the endpoint serves (e.g. `deepseek-v4-flash`, `qwen3:14b`).
+    #[serde(default)]
+    pub model: String,
+    /// API key. Local servers ignore it; defaults to a non-empty placeholder.
+    #[serde(default = "default_summary_api_key")]
+    pub api_key: String,
+    /// Max concurrent in-flight summary requests to the endpoint. Bounds load on
+    /// the remote box (each request is a blocking `ureq` call on a `spawn_blocking`
+    /// task). Default 8.
+    #[serde(default = "default_summary_concurrency")]
+    pub concurrency: usize,
+    /// Rows claimed per drain batch. Default 64.
+    #[serde(default = "default_summary_batch_size")]
+    pub batch_size: usize,
+    /// Backfill the WHOLE summary backlog once on daemon start (detached,
+    /// non-blocking). Default `true` — self-skips when disabled/unconfigured or
+    /// the backlog is drained, so it is a cheap no-op once complete.
+    #[serde(default = "default_true")]
+    pub backfill_on_start: bool,
+    /// Interval (seconds) for the periodic `chunk-summary` cron that keeps NEW /
+    /// content-changed chunks summarized after the initial backfill. `0` (default)
+    /// disables the recurring pass (the startup backfill still runs).
+    #[serde(default)]
+    pub interval_secs: u64,
+    /// Max characters of a chunk's content sent to the LLM (truncated with a
+    /// marker). Bounds prompt cost / latency on pathologically large chunks.
+    /// Default 8000.
+    #[serde(default = "default_summary_max_input_chars")]
+    pub max_input_chars: usize,
+    /// Max output tokens per summary — a 1–2 line extractive summary needs few.
+    /// Default 160.
+    #[serde(default = "default_summary_max_output_tokens")]
+    pub max_output_tokens: usize,
+    /// Per-request timeout (seconds). Default 60.
+    #[serde(default = "default_summary_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Max retry attempts per chunk on a transient remote error (timeout / 5xx /
+    /// transport). Default 3.
+    #[serde(default = "default_summary_max_retries")]
+    pub max_retries: u32,
+}
+
+impl Default for SummaryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            model: String::new(),
+            api_key: default_summary_api_key(),
+            concurrency: default_summary_concurrency(),
+            batch_size: default_summary_batch_size(),
+            backfill_on_start: default_true(),
+            interval_secs: 0,
+            max_input_chars: default_summary_max_input_chars(),
+            max_output_tokens: default_summary_max_output_tokens(),
+            timeout_secs: default_summary_timeout_secs(),
+            max_retries: default_summary_max_retries(),
+        }
+    }
+}
+
+fn default_summary_api_key() -> String {
+    "pgmcp".into()
+}
+fn default_summary_concurrency() -> usize {
+    8
+}
+fn default_summary_batch_size() -> usize {
+    64
+}
+fn default_summary_max_input_chars() -> usize {
+    8000
+}
+fn default_summary_max_output_tokens() -> usize {
+    160
+}
+fn default_summary_timeout_secs() -> u64 {
+    60
+}
+fn default_summary_max_retries() -> u32 {
+    3
 }
 
 /// `[tape]` — defaults for the context-tape paging control plane

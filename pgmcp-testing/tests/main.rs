@@ -23,6 +23,7 @@ mod categorical_lint;
 mod category2;
 mod category3;
 mod cge_target_file_cascade;
+mod chunk_summary_invalidation;
 mod claude_chunker_nul_bytes;
 mod cli_subcommands_smoke;
 mod config_watcher_e2e;

@@ -183,6 +183,7 @@ async fn third_leg_pulls_candidates_from_persistent_trie() {
         return_type_tags: None,
         effects: None,
         scope_kind: None,
+        body: None,
     };
     let result = tool_hybrid_search(&ctx, params).await.expect("call");
     let json_text = result

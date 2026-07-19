@@ -18,7 +18,31 @@
 
 use serde_json::Value;
 
+use crate::db::queries::SearchResult;
 use crate::mcp::client_profile::RenderCtx;
+
+/// P6c: when `body == Some("summary")`, replace each hit's `chunk_content` with
+/// its precomputed extractive `chunk_summary` (when present + non-empty) IN
+/// PLACE, so downstream serialization / snippet-building ships the compact
+/// summary instead of the code body — the opt-in 10–40×-fewer-tokens lever. A
+/// chunk with no summary keeps its body, so the fallback is transparent and the
+/// response shape is identical to `body="full"` (the summary is never a separate
+/// field — see `SearchResult::chunk_summary`'s `skip_serializing`). Any other
+/// `body` value (including the `None` default) is a no-op → full body. Applied
+/// AFTER rerank/trim so only the returned hits are rewritten.
+pub fn apply_summary_body(results: &mut [SearchResult], body: Option<&str>) {
+    if body.map(str::trim) != Some("summary") {
+        return;
+    }
+    for hit in results.iter_mut() {
+        if let Some(summary) = hit.chunk_summary.as_deref() {
+            let trimmed = summary.trim();
+            if !trimmed.is_empty() {
+                hit.chunk_content = trimmed.to_string();
+            }
+        }
+    }
+}
 
 /// Default snippet length (chars of content) applied to `default_brief` clients
 /// when they do not pass an explicit `snippet_length`.
@@ -316,5 +340,59 @@ mod tests {
         let trunc = &env["truncated"];
         assert_eq!(trunc["hits_omitted"].as_u64().unwrap() as usize, 500 - kept);
         assert!(trunc.get("hint").is_some());
+    }
+
+    fn hit(content: &str, summary: Option<&str>) -> SearchResult {
+        SearchResult {
+            path: "/ws/p/f.rs".into(),
+            relative_path: "f.rs".into(),
+            language: "rust".into(),
+            chunk_content: content.into(),
+            start_line: 1,
+            end_line: 2,
+            score: None,
+            project_name: "p".into(),
+            chunk_id: None,
+            chunk_summary: summary.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn summary_body_swaps_only_when_requested_and_present() {
+        // Default (None) → full body, no swap.
+        let mut hits = vec![hit("fn f() {}", Some("defines f"))];
+        apply_summary_body(&mut hits, None);
+        assert_eq!(hits[0].chunk_content, "fn f() {}");
+
+        // body="summary" with a present summary → swap in the summary.
+        apply_summary_body(&mut hits, Some("summary"));
+        assert_eq!(hits[0].chunk_content, "defines f");
+
+        // body="summary" but no summary → transparent fallback to the body.
+        let mut absent = vec![hit("fn g() {}", None)];
+        apply_summary_body(&mut absent, Some("summary"));
+        assert_eq!(absent[0].chunk_content, "fn g() {}");
+
+        // body="summary" with a blank summary → also falls back to the body.
+        let mut blank = vec![hit("fn h() {}", Some("   \n "))];
+        apply_summary_body(&mut blank, Some("summary"));
+        assert_eq!(blank[0].chunk_content, "fn h() {}");
+
+        // Any other body value is a no-op (full body).
+        let mut other = vec![hit("fn k() {}", Some("defines k"))];
+        apply_summary_body(&mut other, Some("full"));
+        assert_eq!(other[0].chunk_content, "fn k() {}");
+    }
+
+    #[test]
+    fn summary_is_never_serialized_directly() {
+        // `chunk_summary` is skip_serializing: it must not leak as its own field.
+        let h = hit("fn f() {}", Some("defines f"));
+        let v = serde_json::to_value(&h).expect("serialize");
+        assert!(
+            v.get("chunk_summary").is_none(),
+            "chunk_summary must be skip_serializing (source-only), got {v:#}"
+        );
+        assert_eq!(v["chunk_content"], "fn f() {}");
     }
 }

@@ -2,6 +2,7 @@
 pub mod a2a_reflect;
 #[allow(dead_code)]
 pub mod call_graph;
+pub mod chunk_summary;
 #[allow(dead_code)]
 pub mod code_raptor;
 pub mod concurrency_scan;

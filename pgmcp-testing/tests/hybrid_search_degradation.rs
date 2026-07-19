@@ -49,6 +49,7 @@ fn one_semantic_hit() -> SearchResult {
         score: Some(0.9),
         project_name: "degr".to_string(),
         chunk_id: None,
+        chunk_summary: None,
     }
 }
 
@@ -78,6 +79,7 @@ fn params() -> HybridSearchParams {
         return_type_tags: None,
         effects: None,
         scope_kind: None,
+        body: None,
     }
 }
 

@@ -92,6 +92,7 @@ mod v71_toolbox_wolfram_fv;
 mod v72_symbol_occ_fk_indexes;
 mod v73_backfill_content_recoverable;
 mod v74_purge_notification_prompts;
+mod v75_chunk_summary;
 mod v7_cge_orphan_cleanup;
 mod v8_csm_protocols;
 mod v9_quality_report_history;
@@ -3105,6 +3106,18 @@ pub async fn run_migrations(
         v74_purge_notification_prompts::PURGE_NOTIFICATION_PROMPTS,
         v74_purge_notification_prompts::PURGE_NOTIFICATION_PROMPTS_NAME,
         || v74_purge_notification_prompts::apply(pool),
+    )
+    .await?;
+
+    // Step 75 — add the `file_chunks.chunk_summary` + `chunk_summary_sig` columns
+    // (P6c). Nullable; the summary batch (src/cron/chunk_summary.rs) fills them.
+    // See `src/db/migrations/v75_chunk_summary.rs`.
+    // ================================================================
+    apply_step(
+        pool,
+        v75_chunk_summary::CHUNK_SUMMARY,
+        v75_chunk_summary::CHUNK_SUMMARY_NAME,
+        || v75_chunk_summary::apply(pool),
     )
     .await?;
 

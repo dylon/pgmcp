@@ -174,6 +174,10 @@ pub struct StatsTracker {
     pub embeddings_migrated_memory_observations: AtomicU64,
     pub embeddings_migration_errors: AtomicU64,
 
+    // P6c per-chunk extractive-summary batch counters
+    pub chunk_summaries_generated: AtomicU64,
+    pub chunk_summary_errors: AtomicU64,
+
     // Memory-server Phase 3 (official-compat CRUD) counters
     pub memory_entities_created: AtomicU64,
     pub memory_relations_created: AtomicU64,
@@ -872,6 +876,8 @@ impl StatsTracker {
             embeddings_migrated_session_prompts: AtomicU64::new(0),
             embeddings_migrated_memory_observations: AtomicU64::new(0),
             embeddings_migration_errors: AtomicU64::new(0),
+            chunk_summaries_generated: AtomicU64::new(0),
+            chunk_summary_errors: AtomicU64::new(0),
             memory_entities_created: AtomicU64::new(0),
             memory_relations_created: AtomicU64::new(0),
             memory_observations_added: AtomicU64::new(0),
@@ -1425,6 +1431,8 @@ impl StatsTracker {
             "embeddings_migrated_session_prompts": self.embeddings_migrated_session_prompts.load(Ordering::Acquire),
             "embeddings_migrated_memory_observations": self.embeddings_migrated_memory_observations.load(Ordering::Acquire),
             "embeddings_migration_errors": self.embeddings_migration_errors.load(Ordering::Acquire),
+            "chunk_summaries_generated": self.chunk_summaries_generated.load(Ordering::Acquire),
+            "chunk_summary_errors": self.chunk_summary_errors.load(Ordering::Acquire),
             "memory_entities_created": self.memory_entities_created.load(Ordering::Acquire),
             "memory_relations_created": self.memory_relations_created.load(Ordering::Acquire),
             "memory_observations_added": self.memory_observations_added.load(Ordering::Acquire),

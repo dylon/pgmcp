@@ -314,7 +314,7 @@ pub async fn tool_hybrid_search(
 
     let (
         (text_results, text_status),
-        ((semantic_results, semantic_status), (sparse_results, sparse_status)),
+        ((mut semantic_results, semantic_status), (mut sparse_results, sparse_status)),
     ) = tokio::join!(text_fut, semantic_sparse_fut);
 
     // Third RRF leg — WFST lattice + per-project HybridLM rescoring.
@@ -326,7 +326,7 @@ pub async fn tool_hybrid_search(
     // reported as `skipped` (never an error — this preserves the "no
     // per-project model" baseline). It runs after the join because it depends
     // on neither leg's results.
-    let (wfst_rewritten_results, wfst_rewritten_query, legs_fused, wfst_status) =
+    let (mut wfst_rewritten_results, wfst_rewritten_query, legs_fused, wfst_status) =
         if let Some(project_name) = project.as_deref().filter(|_| wfst_lm_weight > 0.0) {
             match try_third_leg(
                 ctx,
@@ -362,6 +362,18 @@ pub async fn tool_hybrid_search(
     } else {
         0.0
     };
+
+    // P6c: opt-in `body="summary"` swaps each SearchResult-bearing leg's body for
+    // its precomputed extractive summary BEFORE the snippet is built below, so the
+    // fused hits carry summaries (transparent fallback to the body per chunk). The
+    // BM25 text leg is file-level (TextSearchResult, no chunk summary) and is left
+    // as-is.
+    {
+        let body = params.body.as_deref();
+        crate::mcp::tools::result_shaping::apply_summary_body(&mut semantic_results, body);
+        crate::mcp::tools::result_shaping::apply_summary_body(&mut sparse_results, body);
+        crate::mcp::tools::result_shaping::apply_summary_body(&mut wfst_rewritten_results, body);
+    }
 
     // Reciprocal Rank Fusion. See `RRF_K` and `rrf_score` above.
     let mut rrf_scores: std::collections::HashMap<String, (f64, serde_json::Value)> =

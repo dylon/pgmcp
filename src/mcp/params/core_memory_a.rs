@@ -77,6 +77,13 @@ pub struct HybridSearchParams {
                        matches (e.g. \"function\", \"trait\", \"class\"). Optional."
     )]
     pub scope_kind: Option<String>,
+    #[schemars(
+        description = "Hit body mode. \"full\" (default) returns the chunk snippet. \
+                       \"summary\" returns the precomputed 1–2 line extractive summary (P6c) \
+                       when available (far fewer tokens per hit), falling back to the snippet \
+                       for not-yet-summarized chunks."
+    )]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

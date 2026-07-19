@@ -115,6 +115,7 @@ async fn legs_fused_two_when_wfst_lm_weight_is_zero() {
         return_type_tags: None,
         effects: None,
         scope_kind: None,
+        body: None,
     };
     let result = tool_hybrid_search(&ctx, params).await.expect("call");
     let json = extract_text(&result);
@@ -183,6 +184,7 @@ async fn legs_fused_two_when_no_lm_model_file_present() {
         return_type_tags: None,
         effects: None,
         scope_kind: None,
+        body: None,
     };
     let result = tool_hybrid_search(&ctx, params).await.expect("call");
     let json = extract_text(&result);

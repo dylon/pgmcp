@@ -37,7 +37,17 @@ pub async fn insert_chunk(
             start_line = EXCLUDED.start_line,
             end_line = EXCLUDED.end_line,
             embedding_v2 = EXCLUDED.embedding_v2,
-            embedding_signature = EXCLUDED.embedding_signature",
+            embedding_signature = EXCLUDED.embedding_signature,
+            -- P6c: a content change invalidates any precomputed summary so the
+            -- summary batch re-generates it; identical content preserves it
+            -- (IS DISTINCT FROM handles NULLs). This chunk row's content just
+            -- changed under it, so its summary is stale.
+            chunk_summary = CASE
+                WHEN file_chunks.content IS DISTINCT FROM EXCLUDED.content
+                THEN NULL ELSE file_chunks.chunk_summary END,
+            chunk_summary_sig = CASE
+                WHEN file_chunks.content IS DISTINCT FROM EXCLUDED.content
+                THEN NULL ELSE file_chunks.chunk_summary_sig END",
     )
     .bind(file_id)
     .bind(chunk_index)
@@ -160,7 +170,15 @@ pub async fn replace_indexed_file(
                     start_line = EXCLUDED.start_line,
                     end_line = EXCLUDED.end_line,
                     embedding_v2 = EXCLUDED.embedding_v2,
-                    embedding_signature = EXCLUDED.embedding_signature",
+                    embedding_signature = EXCLUDED.embedding_signature,
+                    -- P6c: invalidate a stale summary on content change (see the
+                    -- single-chunk upsert above for the rationale).
+                    chunk_summary = CASE
+                        WHEN file_chunks.content IS DISTINCT FROM EXCLUDED.content
+                        THEN NULL ELSE file_chunks.chunk_summary END,
+                    chunk_summary_sig = CASE
+                        WHEN file_chunks.content IS DISTINCT FROM EXCLUDED.content
+                        THEN NULL ELSE file_chunks.chunk_summary_sig END",
             )
             .bind(file_id)
             .bind(chunk.chunk_index)
@@ -270,7 +288,15 @@ pub async fn insert_chunks_batch(
                     start_line = EXCLUDED.start_line,
                     end_line = EXCLUDED.end_line,
                     embedding_v2 = EXCLUDED.embedding_v2,
-                    embedding_signature = EXCLUDED.embedding_signature";
+                    embedding_signature = EXCLUDED.embedding_signature,
+                    -- P6c: invalidate a stale summary on content change (see the
+                    -- single-chunk upsert above for the rationale).
+                    chunk_summary = CASE
+                        WHEN file_chunks.content IS DISTINCT FROM EXCLUDED.content
+                        THEN NULL ELSE file_chunks.chunk_summary END,
+                    chunk_summary_sig = CASE
+                        WHEN file_chunks.content IS DISTINCT FROM EXCLUDED.content
+                        THEN NULL ELSE file_chunks.chunk_summary_sig END";
         match sqlx::query(sql)
             .bind(file_id)
             .bind(chunk.chunk_index)

@@ -66,6 +66,15 @@ pub struct SemanticSearchParams {
                        \"score\"]). Omit to return all fields."
     )]
     pub fields: Option<Vec<String>>,
+    #[schemars(
+        description = "Hit body mode. \"full\" (default) returns the chunk's code/text. \
+                       \"summary\" returns the precomputed 1–2 line extractive summary \
+                       (P6c) when the chunk has one — 10–40× fewer tokens per hit — and \
+                       transparently falls back to the full body for chunks not yet \
+                       summarized. Use \"summary\" for wide surveying passes where you \
+                       only need to know what each hit IS before drilling in."
+    )]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

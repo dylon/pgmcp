@@ -40,6 +40,16 @@ pub struct SearchResult {
     /// queries (semantic_search) that don't select it default to None.
     #[sqlx(default)]
     pub chunk_id: Option<i64>,
+    /// Precomputed 1–2 line extractive summary of the chunk (P6c). Decode-only —
+    /// `#[serde(skip_serializing)]` keeps it OUT of the response body: it is the
+    /// SOURCE the serving layer swaps into `chunk_content` under `body="summary"`,
+    /// never a separate emitted field (so the JSON shape is identical in both body
+    /// modes and full-body hits pay no extra tokens). `#[sqlx(default)]` ⇒ readers
+    /// that don't select `c.chunk_summary` (the `/api/search` SQL-RRF, grep)
+    /// default to None and simply serve the body.
+    #[sqlx(default)]
+    #[serde(skip_serializing)]
+    pub chunk_summary: Option<String>,
 }
 
 /// Semantic search using vector similarity.
@@ -93,7 +103,8 @@ pub async fn semantic_search(
                 "SELECT f.path, f.relative_path, f.language,
                         c.content as chunk_content, c.start_line, c.end_line,
                         1 - (c.{col} <=> $1) as score,
-                        p.name as project_name
+                        p.name as project_name,
+                        c.chunk_summary
                  FROM file_chunks c
                  JOIN indexed_files f ON f.id = c.file_id
                  JOIN projects p ON p.id = f.project_id
@@ -119,7 +130,8 @@ pub async fn semantic_search(
                 "SELECT f.path, f.relative_path, f.language,
                         c.content as chunk_content, c.start_line, c.end_line,
                         1 - (c.{col} <=> $1) as score,
-                        p.name as project_name
+                        p.name as project_name,
+                        c.chunk_summary
                  FROM file_chunks c
                  JOIN indexed_files f ON f.id = c.file_id
                  JOIN projects p ON p.id = f.project_id
@@ -144,7 +156,8 @@ pub async fn semantic_search(
                 "SELECT f.path, f.relative_path, f.language,
                         c.content as chunk_content, c.start_line, c.end_line,
                         1 - (c.{col} <=> $1) as score,
-                        p.name as project_name
+                        p.name as project_name,
+                        c.chunk_summary
                  FROM file_chunks c
                  JOIN indexed_files f ON f.id = c.file_id
                  JOIN projects p ON p.id = f.project_id
@@ -169,7 +182,8 @@ pub async fn semantic_search(
                 "SELECT f.path, f.relative_path, f.language,
                         c.content as chunk_content, c.start_line, c.end_line,
                         1 - (c.{col} <=> $1) as score,
-                        p.name as project_name
+                        p.name as project_name,
+                        c.chunk_summary
                  FROM file_chunks c
                  JOIN indexed_files f ON f.id = c.file_id
                  JOIN projects p ON p.id = f.project_id
@@ -230,7 +244,8 @@ pub async fn sparse_search(
         "SELECT f.path, f.relative_path, f.language,
                 c.content as chunk_content, c.start_line, c.end_line,
                 (-(c.sparse_v2 <#> $1))::float8 as score,
-                p.name as project_name
+                p.name as project_name,
+                c.chunk_summary
          FROM file_chunks c
          JOIN indexed_files f ON f.id = c.file_id
          JOIN projects p ON p.id = f.project_id

@@ -162,6 +162,7 @@ async fn third_leg_activates_with_trained_lm_and_misspelled_query() {
         return_type_tags: None,
         effects: None,
         scope_kind: None,
+        body: None,
     };
     let result = tool_hybrid_search(&ctx, params)
         .await

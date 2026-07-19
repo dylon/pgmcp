@@ -2429,6 +2429,72 @@ pub fn schedule_maintenance_jobs(
         });
     }
 
+    // P6c — per-chunk extractive-summary batch (remote LLM on sparky). Two
+    // triggers, both gated by `[summary] enabled`:
+    //   1. a one-shot startup drain (`backfill_on_start`, default true), detached
+    //      so it never delays serving-readiness — mirrors the sparse backfill; and
+    //   2. an optional recurring `chunk-summary` cron (`interval_secs > 0`) that
+    //      keeps NEW / content-changed chunks summarized without a restart.
+    // Both self-skip when disabled/unconfigured or the backlog is drained. The
+    // remote LLM runs OFF the local GPU, so there is no admission gating here.
+    let summary_cfg = system_ctx.config().load().summary.clone();
+    if summary_cfg.enabled && summary_cfg.backfill_on_start {
+        let db_summary = Arc::clone(&db);
+        let stats_summary = Arc::clone(&stats);
+        let cfg_summary = summary_cfg.clone();
+        rt.spawn(async move {
+            let Some(pool) = db_summary.pool().cloned() else {
+                tracing::warn!("chunk-summary: DbClient has no pool; skipping startup drain");
+                return;
+            };
+            if let Err(e) = crate::cron::chunk_summary::drain_chunk_summary_backlog(
+                &pool,
+                &stats_summary,
+                &cfg_summary,
+            )
+            .await
+            {
+                tracing::error!(error = %e, "chunk-summary: startup drain failed");
+            }
+        });
+    }
+    if summary_cfg.enabled && summary_cfg.interval_secs > 0 {
+        let summary_interval_ms = summary_cfg.interval_secs * 1000;
+        let db_summary_cron = Arc::clone(&db);
+        let stats_summary_cron = Arc::clone(&stats);
+        let rt_summary_cron = rt.clone();
+        let cfg_summary_cron = summary_cfg.clone();
+        register_heavy_cron(
+            handle,
+            &lifecycle,
+            &cron_pool,
+            &heavy_cron_lock,
+            &stats,
+            system_ctx.cron_history(),
+            "chunk-summary",
+            initial_delay("chunk-summary", summary_interval_ms),
+            summary_interval_ms,
+            // Honor-settle cooldown (ADR-018): a short fixed trampoline, not the
+            // full interval — the drain is idempotent and cursor-bounded.
+            60_000,
+            move |run| {
+                let stats = Arc::clone(&stats_summary_cron);
+                let db = db_summary_cron.clone();
+                let rt = rt_summary_cron.clone();
+                let cfg = cfg_summary_cron.clone();
+                let Some(pool) = db.pool().cloned() else {
+                    tracing::warn!(job = "chunk-summary", "skipping run: DbClient has no pool");
+                    run.noop();
+                    return;
+                };
+                rt.block_on(async move {
+                    crate::cron::chunk_summary::run_or_log(Arc::new(pool), stats, cfg).await;
+                });
+                run.ok();
+            },
+        );
+    }
+
     // ngram-lm-train cron — per-project HybridLM training (n-gram +
     // subword embedding) used by the third RRF leg of
     // `tool_hybrid_search` and by `tool_correct_query`. Off when
