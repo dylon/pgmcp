@@ -21,7 +21,10 @@ async fn tool_route_query_classifies_ok() {
     let db = require_test_db!();
     let server = server_with_pool(db.pool().clone());
     let result = server
-        .call_tool_cli("route_query", json!({"query": "how does the embedding cache work"}))
+        .call_tool_cli(
+            "route_query",
+            json!({"query": "how does the embedding cache work"}),
+        )
         .await
         .expect("route_query must return Ok");
     let v: serde_json::Value = serde_json::from_str(&text_of(&result)).expect("json");
