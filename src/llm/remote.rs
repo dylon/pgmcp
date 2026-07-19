@@ -142,7 +142,7 @@ impl RemoteOpenAiExtractor {
         let parsed: ChatCompletionResponse = serde_json::from_str(&text).with_context(|| {
             format!(
                 "parse remote OpenAI response: {}",
-                &text.chars().take(300).collect::<String>()
+                text.chars().take(300).collect::<String>()
             )
         })?;
         let content = parsed

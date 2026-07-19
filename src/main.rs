@@ -25,6 +25,7 @@ mod code_analysis;
 mod concurrency;
 mod config;
 mod context;
+mod cpg;
 mod cron;
 mod csm;
 mod daemon;

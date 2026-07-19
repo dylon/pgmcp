@@ -59,7 +59,7 @@ pub async fn tool_cross_project_cve_exposure(
     // For each project, walk its transitive dependencies; if a reached project
     // has direct exposure, it contributes severity × min-confidence-along-path.
     let mut results: Vec<ExposureRow> = Vec::new();
-    for (&p, _) in names.iter() {
+    for &p in names.keys() {
         let (direct_pkgs, direct_sev) = direct.get(&p).cloned().unwrap_or((Vec::new(), 0));
         let mut inherited_sev = 0.0f64;
         let mut via: Vec<serde_json::Value> = Vec::new();

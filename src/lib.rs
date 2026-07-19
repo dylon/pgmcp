@@ -31,6 +31,7 @@ pub mod code_analysis;
 pub mod concurrency;
 pub mod config;
 pub mod context;
+pub mod cpg;
 pub mod cron;
 pub mod csm;
 pub mod daemon;

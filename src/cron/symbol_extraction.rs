@@ -669,7 +669,7 @@ impl ImportClassifier {
     /// `(is_external, target_project_id)` for an import's `target_raw`.
     fn classify(&self, target_raw: &str) -> (bool, Option<i32>) {
         let root = target_raw
-            .split(|c| c == ':' || c == '.' || c == '/')
+            .split([':', '.', '/'])
             .find(|s| !s.is_empty())
             .unwrap_or("");
         let internal =
@@ -933,13 +933,13 @@ async fn extract_and_persist_file(
     // calls stay `unresolved` — never falsely `external`. The bindings themselves
     // (bound_name → target_raw) are language-agnostic and feed the resolver's
     // exact-via-binding phase for every language.
-    if language == "rust" {
-        if let Some(cls) = classifier {
-            for b in bindings.iter_mut() {
-                let (is_external, target_project_id) = cls.classify(&b.target_raw);
-                b.is_external = is_external;
-                b.target_project_id = target_project_id;
-            }
+    if language == "rust"
+        && let Some(cls) = classifier
+    {
+        for b in bindings.iter_mut() {
+            let (is_external, target_project_id) = cls.classify(&b.target_raw);
+            b.is_external = is_external;
+            b.target_project_id = target_project_id;
         }
     }
     queries::replace_file_bindings(pool, file_id, &bindings).await?;

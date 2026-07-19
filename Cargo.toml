@@ -29,6 +29,13 @@ sse-stream = "0.2"
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "uuid"] }
 pgvector = { version = "0.4.2", features = ["sqlx"] }
 
+# Code Property Graph substrate (P7b, ADR-039). Path dep on the workspace-local
+# libcpg (git-tagged v0.1.0). Bring-up feature set = lang-rust only (pgmcp parses
+# Rust with syn, so there is zero tree-sitter-rust grammar overlap → no
+# duplicate-C-symbol link error); Mode-B languages (python/js/…) are added later.
+# `serde` enables bincode of the CodePropertyGraph for the cpg_cache blob.
+libcpg = { path = "/home/dylon/Workspace/f1r3fly.io/libcpg", features = ["lang-rust", "design-patterns", "algorithm-detection", "serde"] }
+
 # Embeddings — direct candle stack. Pure Rust BERT inference; uses cudarc
 # (already a direct dep) for CUDA. No ONNX Runtime, no fastembed, no
 # pyke-distributed CUDA-12 native bundle.

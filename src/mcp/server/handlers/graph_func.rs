@@ -332,4 +332,71 @@ root traverses — to place caching/validation/boundaries or assess blast radius
         )
         .await
     }
+    #[tool(
+        description = "Program slice (Weiser) over the Code Property Graph's Program Dependence Graph. \
+USE WHEN: you need every statement that affects (backward) or is affected by (forward) a value at \
+file:line[:col] — statement-granularity change impact, tracing a wrong value's provenance, or carving \
+a minimal reproducer. Rust files only at bring-up; each sliced node is anchored to file:line:col with \
+its control_dependence / data_dependence reason."
+    )]
+    async fn program_slice(
+        &self,
+        Parameters(params): Parameters<ProgramSliceParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "program_slice",
+            60,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_program_slice::tool_program_slice(self.ctx(), params),
+        )
+        .await
+    }
+    #[tool(
+        description = "Data-flow reachability over the CPG's Data Flow Graph: does a value at `from` \
+flow to `to`? USE WHEN: confirming a definition reaches a use, or sensitive/tainted data reaches a sink, \
+within one Rust file. Returns a witness path anchored to file:line:col with the def-use / reaching-def \
+edge kinds along the way."
+    )]
+    async fn data_flow_query(
+        &self,
+        Parameters(params): Parameters<DataFlowQueryParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "data_flow_query",
+            60,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_data_flow_query::tool_data_flow_query(self.ctx(), params),
+        )
+        .await
+    }
+    #[tool(
+        description = "Structural pattern search via VF2 subgraph isomorphism over the CPG. USE WHEN: \
+finding code shaped like a given AST/CFG/DFG pattern (nested if, double-checked locking, a call guarded \
+by a check, …) across a file, a symbol's span, or a bounded whole-project scan. Supply nodes (by kind) + \
+typed edges; each match is anchored to file:line:col. Rust only at bring-up."
+    )]
+    async fn structural_pattern_search(
+        &self,
+        Parameters(params): Parameters<StructuralPatternSearchParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "structural_pattern_search",
+            60,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_structural_pattern_search::tool_structural_pattern_search(
+                self.ctx(),
+                params,
+            ),
+        )
+        .await
+    }
 }

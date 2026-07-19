@@ -72,6 +72,7 @@ pub mod tool_cross_language_api_equivalents;
 pub mod tool_cross_project_coupling;
 pub mod tool_cross_project_cve_exposure;
 pub mod tool_cross_project_topic_redundancy;
+pub mod tool_data_flow_query;
 pub mod tool_dependency_graph;
 pub mod tool_dependency_health;
 pub mod tool_design_metrics;
@@ -120,6 +121,7 @@ pub mod tool_pattern_search;
 pub mod tool_pr_scope;
 pub mod tool_presburger_decide;
 pub mod tool_profile_ingest;
+pub mod tool_program_slice;
 pub mod tool_project_dependencies;
 pub mod tool_project_dependents;
 pub mod tool_project_groups;
@@ -191,6 +193,7 @@ pub mod tool_ktruss_analysis;
 pub mod tool_motif_census;
 pub mod tool_personalized_pagerank;
 pub mod tool_structural_holes;
+pub mod tool_structural_pattern_search;
 
 // SOTA Phase 3 — information theory
 pub mod tool_cochange_mutual_information;

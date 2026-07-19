@@ -413,7 +413,7 @@ fn last_path_segment(path: &str) -> String {
         .trim_end_matches('.')
         .trim_end_matches('/');
     trimmed
-        .rsplit(|c| c == ':' || c == '.' || c == '/')
+        .rsplit([':', '.', '/'])
         .find(|s| !s.is_empty())
         .unwrap_or(trimmed)
         .to_string()

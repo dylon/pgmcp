@@ -924,6 +924,10 @@ impl McpServer {
             "articulation_points"    => articulation_points(ArticulationPointsParams),
             "hits"                   => hits(HitsParams),
             "dominator_tree"         => dominator_tree(DominatorTreeParams),
+            // P7b — Code Property Graph tools (libcpg-backed; src/cpg/).
+            "program_slice"              => program_slice(ProgramSliceParams),
+            "data_flow_query"            => data_flow_query(DataFlowQueryParams),
+            "structural_pattern_search"  => structural_pattern_search(StructuralPatternSearchParams),
             // Graph-roadmap Phase 3-4 — connectivity / spectral / DSM / CK /
             // graph-aware retrieval (file or call graph).
             "graph_connectivity"     => graph_connectivity(GraphConnectivityParams),
