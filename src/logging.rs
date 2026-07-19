@@ -30,6 +30,72 @@ fn build_env_filter(level: &str, targets: &BTreeMap<String, String>) -> EnvFilte
     filter
 }
 
+/// Field visitor that captures a tracing event's `message` field into a
+/// `String`, used by [`DropPgrxTupleDescLeak`] to inspect notice text.
+#[derive(Default)]
+struct MessageGrab(Option<String>);
+
+impl tracing::field::Visit for MessageGrab {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = Some(format!("{value:?}"));
+        }
+    }
+}
+
+/// A global [`Layer`](tracing_subscriber::Layer) whose sole job is to DROP the
+/// benign pgrx warning that pgvectorscale 0.9.0 emits on every StreamingDiskANN
+/// index scan of `file_chunks`:
+///
+/// ```text
+/// resource was not closed: TupleDesc 0x… (17176,-1)   [target = sqlx::postgres::notice]
+/// ```
+///
+/// pgvectorscale (built with the pgrx framework) pins the `file_chunks`
+/// composite rowtype TupleDesc (OID 17176) during a diskann scan and does not
+/// release it through pgrx's API; PostgreSQL then emits this WARNING *at
+/// ResourceOwner release* — i.e. exactly when it is already freeing the
+/// descriptor at statement end. The condition is therefore benign and
+/// self-healing (bounded, no memory growth), but it fired ~650×/min and drowned
+/// the daemon log after P6g adopted diskann. `client_min_messages = warning`
+/// does not suppress it (it is WARNING-level, not NOTICE), so we drop it here.
+///
+/// A *global* `Layer` (added via `.with(...)` with no per-layer filter) that
+/// returns `false` from [`event_enabled`] suppresses the event for the ENTIRE
+/// subscriber — the [`Layered`] combinator ANDs every layer's `event_enabled` —
+/// so one `.with(DropPgrxTupleDescLeak)` removes it from every output while the
+/// existing `EnvFilter` level/target gating is untouched. The check is gated on
+/// the `sqlx::postgres::notice` target so the per-event field visit never runs
+/// for ordinary events, and the substring is unique to this pgrx warning:
+/// pgmcp's own logs never contain it, and other sqlx notices (e.g. the
+/// pgvectorscale "neighbor cache is full" build hint) are preserved. Remove this
+/// once a fixed pgvectorscale ships (tracked upstream).
+///
+/// [`event_enabled`]: tracing_subscriber::Layer::event_enabled
+/// [`Layered`]: tracing_subscriber::layer::Layered
+struct DropPgrxTupleDescLeak;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DropPgrxTupleDescLeak {
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        // Cheap gate: only pgvectorscale's relayed Postgres notices can carry
+        // this pgrx message, so ordinary events skip the field visit entirely.
+        if event.metadata().target() != "sqlx::postgres::notice" {
+            return true;
+        }
+        let mut grab = MessageGrab::default();
+        event.record(&mut grab);
+        !grab
+            .0
+            .as_deref()
+            .unwrap_or_default()
+            .contains("resource was not closed")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RotatingFileAppender
 // ---------------------------------------------------------------------------
@@ -277,6 +343,7 @@ pub fn init_cli_with_config(config: Option<&Config>) {
             .with_thread_ids(false);
         let file_layer = make_format_layer(&cfg.logging.format, Mutex::new(file));
         let _ = tracing_subscriber::registry()
+            .with(DropPgrxTupleDescLeak)
             .with(filter)
             .with(stderr_layer)
             .with(file_layer)
@@ -289,6 +356,7 @@ pub fn init_cli_with_config(config: Option<&Config>) {
 
     let filter = build_env_filter(level, targets);
     let _ = tracing_subscriber::registry()
+        .with(DropPgrxTupleDescLeak)
         .with(filter)
         .with(
             fmt::layer()
@@ -306,6 +374,7 @@ pub fn init_foreground(config: &Config) {
     let filter = build_env_filter(&config.logging.level, &config.logging.targets);
 
     tracing_subscriber::registry()
+        .with(DropPgrxTupleDescLeak)
         .with(filter)
         .with(
             fmt::layer()
@@ -397,7 +466,10 @@ pub fn init_daemon(config: &Config) {
     let filter = build_env_filter(&config.logging.level, &config.logging.targets);
     let main_layer = make_format_layer(&config.logging.format, main_appender);
 
-    let registry = tracing_subscriber::registry().with(filter).with(main_layer);
+    let registry = tracing_subscriber::registry()
+        .with(DropPgrxTupleDescLeak)
+        .with(filter)
+        .with(main_layer);
 
     if let Some(access_path) = config.logging.access_log.as_deref() {
         let access_appender =
@@ -464,5 +536,69 @@ mod tests {
     #[test]
     fn never_rotation_has_no_period() {
         assert!(RotatingFileAppender::period_string_for(&RotationPeriod::Never).is_none());
+    }
+
+    /// A capturing `Layer` that records each event's message text, so a test can
+    /// assert which events survived the subscriber's filters.
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut g = MessageGrab::default();
+            event.record(&mut g);
+            self.0
+                .lock()
+                .expect("capture lock")
+                .push(g.0.unwrap_or_default());
+        }
+    }
+
+    /// `DropPgrxTupleDescLeak`, composed exactly as the init paths compose it
+    /// (`registry().with(DropPgrxTupleDescLeak).with(EnvFilter).with(output)`),
+    /// must drop ONLY the benign pgvectorscale/pgrx "resource was not closed"
+    /// notice and leave every other event — including other `sqlx::postgres::notice`
+    /// events and unrelated warnings — untouched.
+    #[test]
+    fn drops_only_the_pgrx_tupledesc_leak_notice() {
+        let cap = Capture::default();
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        let subscriber = tracing_subscriber::registry()
+            .with(DropPgrxTupleDescLeak)
+            .with(build_env_filter("info", &empty))
+            .with(cap.clone());
+
+        tracing::subscriber::with_default(subscriber, || {
+            // The 64k/scan pgvectorscale diskann leak — must be dropped.
+            tracing::warn!(
+                target: "sqlx::postgres::notice",
+                "resource was not closed: TupleDesc 0x1 (17176,-1)"
+            );
+            // A genuinely useful pgvectorscale build notice on the SAME target — kept.
+            tracing::warn!(
+                target: "sqlx::postgres::notice",
+                "Builder neighbor cache is full after processing 470940 vectors"
+            );
+            // An unrelated pgmcp warning — kept.
+            tracing::warn!(target: "pgmcp::db", "a genuine warning");
+        });
+
+        let msgs = cap.0.lock().expect("capture lock").clone();
+        assert!(
+            !msgs.iter().any(|m| m.contains("resource was not closed")),
+            "the benign pgrx TupleDesc-leak notice was not suppressed: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.contains("Builder neighbor cache")),
+            "over-suppressed a useful sqlx::postgres::notice by target: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.contains("a genuine warning")),
+            "dropped an unrelated real warning: {msgs:?}"
+        );
     }
 }
