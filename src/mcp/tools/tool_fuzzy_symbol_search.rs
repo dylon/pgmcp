@@ -39,14 +39,22 @@ pub async fn run(
     let max_d = bounded_max_distance(params.max_distance);
     let limit = bounded_limit(params.limit);
     let phonetic = params.phonetic.unwrap_or(false);
+    let prefix_mode = params.prefix.unwrap_or(false);
 
+    // Prefix mode: O(|query|) exact autocompletion straight from the persistent
+    // trie (all terms starting with `query`); distance is 0 by construction.
     // Edit mode (default): the persistent trie returns (term, distance, value)
     // via a Damerau-Levenshtein transducer. Phonetic mode: a composed
     // phonetic∘edit search over the same vocabulary (query+terms normalized by
-    // the project's phonetic rules, matched in normalized space). Both apply an
-    // articulatory re-rank tiebreaker so phonetically similar matches surface
-    // above arbitrary substitutions at the same edit distance.
-    let mut hits: Vec<(String, usize, f64)> = if phonetic {
+    // the project's phonetic rules, matched in normalized space). Edit/phonetic
+    // apply an articulatory re-rank tiebreaker so phonetically similar matches
+    // surface above arbitrary substitutions at the same edit distance.
+    let mut hits: Vec<(String, usize, f64)> = if prefix_mode {
+        idx.prefix(&params.query, limit)
+            .into_iter()
+            .map(|(term, _value)| (term, 0usize, 0.0f64))
+            .collect()
+    } else if phonetic {
         let terms = idx.iter_strings();
         let phon = ctx.phonetics_for(Some(&params.project));
         phon.phonetic_search(terms.iter(), &params.query, max_d)
@@ -75,7 +83,7 @@ pub async fn run(
         "query": params.query,
         "project": params.project,
         "max_distance": max_d,
-        "mode": if phonetic { "phonetic" } else { "edit" },
+        "mode": if prefix_mode { "prefix" } else if phonetic { "phonetic" } else { "edit" },
         "vocabulary_size": idx.len(),
         "hits": hits.into_iter().map(|(term, distance, articulatory_distance)| json!({
             "term": term,

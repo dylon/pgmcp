@@ -3,6 +3,7 @@ pub mod completions;
 pub mod logging;
 pub mod resources;
 pub mod server;
+pub mod session_dedup;
 pub mod tasks;
 pub mod tool_domains;
 pub mod tool_policy;

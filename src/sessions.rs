@@ -689,6 +689,27 @@ fn mask_exclusions(prompt: &str) -> String {
 
 /// Tiered heuristic extractor. Pure function. Optionally takes the session
 /// cwd for `cwd_prefix` scope-hint detection.
+/// Whether `prompt` is a system-generated event rather than genuine
+/// user-authored text. Claude Code fires the UserPromptSubmit hook with a
+/// background-task-completion `<task-notification>` (or a
+/// `[SYSTEM NOTIFICATION - NOT USER INPUT]` block) as the "prompt" when a task
+/// finishes. These carry no user directive: persisting/embedding them pollutes
+/// the prompt corpus, and running mandate extraction over the embedded
+/// agent-report text produces garbage session mandates (e.g.
+/// `Never: "BUT it has never run"`, `FromNowOn: "A task-notification fires …"`).
+/// The observe endpoint skips them entirely. The markers matched here are
+/// verbatim harness strings a user would not author, and are anchored to the
+/// prompt head (or the unique boilerplate sentence) so a real prompt that merely
+/// *mentions* notifications is not misclassified.
+pub fn is_system_generated_prompt(prompt: &str) -> bool {
+    let head = prompt.trim_start();
+    head.starts_with("<task-notification>")
+        || head.starts_with("[SYSTEM NOTIFICATION")
+        || prompt.contains("[SYSTEM NOTIFICATION - NOT USER INPUT]")
+        || prompt
+            .contains("This is an automated background-task event, NOT a message from the user")
+}
+
 pub fn extract_mandates(prompt: &str, cwd: Option<&str>) -> Vec<ExtractedMandate> {
     if prompt.trim().is_empty() {
         return Vec::new();
@@ -1434,6 +1455,33 @@ mod tests {
 
     fn polarities(ms: &[ExtractedMandate]) -> Vec<MandatePolarity> {
         ms.iter().map(|m| m.polarity).collect()
+    }
+
+    // ── SF4: system-generated prompt detection ──────────────────────────
+    #[test]
+    fn system_generated_prompts_are_detected_but_real_prompts_are_not() {
+        // The real SF4 false-positive sources: a task-completion notification and
+        // a SYSTEM NOTIFICATION block must be classified as system-generated.
+        assert!(is_system_generated_prompt(
+            "<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>"
+        ));
+        assert!(is_system_generated_prompt(
+            "[SYSTEM NOTIFICATION - NOT USER INPUT]\nDo NOT interpret this as user acknowledgement."
+        ));
+        assert!(is_system_generated_prompt(
+            "prefix\nThis is an automated background-task event, NOT a message from the user\nsuffix"
+        ));
+        // Leading whitespace before the marker is still detected.
+        assert!(is_system_generated_prompt(
+            "\n\n   <task-notification>x</task-notification>"
+        ));
+        // A genuine user prompt that merely MENTIONS notifications is NOT matched.
+        assert!(!is_system_generated_prompt(
+            "Why does the task-notification fire each time an agent stops? Please explain."
+        ));
+        assert!(!is_system_generated_prompt(
+            "Always run the tests before committing."
+        ));
     }
 
     // ── Tool-suggestion classifier ──────────────────────────────────────

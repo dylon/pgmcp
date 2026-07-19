@@ -283,13 +283,7 @@ fn worker_loop(
 
         match task {
             Some(task) => {
-                // Execute with catch_unwind for resilience
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
-                if let Err(e) = result {
-                    let msg = panic_payload_message(&e);
-                    tracing::error!(worker_id = id, panic = %msg, "Worker task panicked");
-                }
-                tasks_completed.fetch_add(1, Ordering::Relaxed);
+                run_task(id, task, &shutdown, tasks_completed);
             }
             None => {
                 // No work available — wait briefly before checking again
@@ -300,12 +294,7 @@ fn worker_loop(
                 // Use a blocking recv with timeout to avoid spin
                 match high_rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(task) => {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
-                        if let Err(e) = result {
-                            let msg = panic_payload_message(&e);
-                            tracing::error!(worker_id = id, panic = %msg, "Worker task panicked");
-                        }
-                        tasks_completed.fetch_add(1, Ordering::Relaxed);
+                        run_task(id, task, &shutdown, tasks_completed);
                     }
                     Err(_) => {
                         // Timeout or disconnected — check shutdown and loop
@@ -316,6 +305,33 @@ fn worker_loop(
     }
 
     debug!(worker_id = id, "Worker exiting");
+}
+
+/// Execute one task under `catch_unwind` for resilience, then count it.
+///
+/// A panic is logged at `error!` normally, but DOWNGRADED to `debug!` when a
+/// shutdown is in progress. Once the process begins tearing the Tokio runtime
+/// down, a task that touches the runtime (e.g. a `block_on` in the indexer)
+/// panics with "A Tokio 1.x context was found, but it is being shutdown" — an
+/// expected, benign teardown race (ADR-021: a by-design shutdown condition is
+/// not an error), not a task defect. The panic is already contained by
+/// `catch_unwind`; this only fixes its log level so `[logging] level = "error"`
+/// operators don't see phantom errors at every restart.
+fn run_task(id: usize, task: Task, shutdown: &AtomicBool, tasks_completed: &AtomicU64) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+    if let Err(e) = result {
+        let msg = panic_payload_message(&e);
+        if shutdown.load(Ordering::Acquire) {
+            debug!(
+                worker_id = id,
+                panic = %msg,
+                "Worker task panicked during shutdown (benign runtime-teardown race)"
+            );
+        } else {
+            tracing::error!(worker_id = id, panic = %msg, "Worker task panicked");
+        }
+    }
+    tasks_completed.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Extract a human-readable message from a `catch_unwind` payload.

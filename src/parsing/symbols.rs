@@ -12,6 +12,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::parsing::type_tags::TypeShape;
 
+/// Maximum UTF-8 byte length of an identifier `name` that we will persist to a
+/// `name`-indexed column (`file_symbols.name`, `symbol_occurrences.name`).
+///
+/// PostgreSQL's btree caps a single index tuple at 2704 bytes (`index row size N
+/// exceeds btree version 4 maximum 2704`). A `name` longer than that fails the
+/// **entire** insert for the file — observed live on minified / generated files
+/// (e.g. a cljs-runtime `.js` blob yielded a single 3648-byte "identifier"),
+/// which recurred every extraction pass. A real identifier is never this long;
+/// a multi-KB `name` is always a tokenizer artifact on generated code and
+/// carries no search value. We cap well under the 2704-byte hard limit so the
+/// bound also holds for composite btrees that include `name`
+/// (`file_symbols`'s `UNIQUE (file_id, kind, name, start_line)` and
+/// `ix_symbol_occ_def`), where `name` shares the tuple with other columns.
+pub const MAX_SYMBOL_NAME_BYTES: usize = 1024;
+
+/// Whether `name` is short enough to store in a `name`-indexed column without
+/// overflowing PostgreSQL's btree tuple limit. Names failing this are dropped at
+/// the persistence boundary (`bulk_insert_file_symbols` /
+/// `replace_file_occurrences`) rather than truncated — truncation would fabricate
+/// a false identifier that pollutes `name`-equality search. Byte length (not char
+/// count) is what the btree limit is expressed in.
+#[inline]
+pub fn name_is_indexable(name: &str) -> bool {
+    name.len() <= MAX_SYMBOL_NAME_BYTES
+}
+
 /// What kind of symbol this is. Maps 1:1 to `file_symbols.kind` text values.
 ///
 /// The `Block`, `Impl`, `Lambda`, `Namespace`, `Macro` variants were added in

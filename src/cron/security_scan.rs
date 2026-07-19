@@ -267,6 +267,22 @@ static SCANNERS: &[ScannerSpec] = &[
         parse: parse_bandit,
     },
     ScannerSpec {
+        // Fast, no-compile Python linter (astral `ruff`). Unlike a compile-based
+        // linter (e.g. `cargo clippy`, deliberately NOT added — a full per-project
+        // compile does not fit this fast static-scan sweep), ruff is a pure static
+        // pass, so it is cheap enough for the periodic all-projects cron.
+        slug: "ruff",
+        bin: "ruff",
+        presence_bin: None,
+        version_args: &["--version"],
+        network: false,
+        output_is_stderr: false,
+        is_sbom: false,
+        applies: applies_python,
+        build_args: args_ruff,
+        parse: parse_ruff,
+    },
+    ScannerSpec {
         slug: "cppcheck",
         bin: "cppcheck",
         presence_bin: None,
@@ -1174,6 +1190,49 @@ fn parse_semgrep(out: &str) -> Vec<RawFinding> {
     findings
 }
 
+fn args_ruff(_: &ProjectFacts) -> Vec<String> {
+    // `check .` scans the project recursively; JSON output for the parser;
+    // `--exit-zero` so "violations found" (ruff's non-zero exit) is not treated
+    // as a scanner error. The project's own `ruff.toml`/`pyproject.toml` ruleset
+    // is respected when present, else ruff's defaults.
+    vec![
+        "check".into(),
+        "--output-format=json".into(),
+        "--exit-zero".into(),
+        ".".into(),
+    ]
+}
+
+fn parse_ruff(out: &str) -> Vec<RawFinding> {
+    // ruff emits a top-level JSON array of violation objects.
+    let Some(start) = out.find('[') else {
+        return Vec::new();
+    };
+    let v: Value = serde_json::from_str(out[start..].trim()).unwrap_or(Value::Null);
+    let mut findings = Vec::new();
+    if let Some(arr) = v.as_array() {
+        for r in arr {
+            let code = js(r, "code");
+            findings.push(RawFinding {
+                // ruff findings are style / lint (not vulnerabilities); its own
+                // `severity` field says "error" for ordinary violations, so pin a
+                // Low security severity rather than inflating the finding stream.
+                rule_id: code.clone(),
+                severity: Severity::Low,
+                file_path: js(r, "filename"),
+                line: r.pointer("/location/row").and_then(Value::as_i64),
+                title: code
+                    .clone()
+                    .or_else(|| js(r, "name"))
+                    .unwrap_or_else(|| "ruff finding".into()),
+                message: js(r, "message"),
+                raw: r.clone(),
+            });
+        }
+    }
+    findings
+}
+
 fn parse_trivy(out: &str) -> Vec<RawFinding> {
     let v: Value = serde_json::from_str(slice_object(out)).unwrap_or(Value::Null);
     let mut findings = Vec::new();
@@ -1519,6 +1578,18 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].severity, Severity::Critical);
         assert_eq!(f[0].rule_id.as_deref(), Some("CVE-2021-1"));
+    }
+
+    #[test]
+    fn ruff_parser_extracts_violations() {
+        let out = r#"[{"code":"F401","filename":"pkg/mod.py","location":{"row":1,"column":8},"message":"`os` imported but unused","name":"unused-import","severity":"error"}]"#;
+        let f = parse_ruff(out);
+        assert_eq!(f.len(), 1);
+        // ruff is a lint pass → pinned Low regardless of ruff's own "error" label.
+        assert_eq!(f[0].severity, Severity::Low);
+        assert_eq!(f[0].rule_id.as_deref(), Some("F401"));
+        assert_eq!(f[0].file_path.as_deref(), Some("pkg/mod.py"));
+        assert_eq!(f[0].line, Some(1));
     }
 
     #[test]

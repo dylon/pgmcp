@@ -56,5 +56,22 @@ pub async fn tool_project_tree(
     );
 
     let tree = paths.join("\n");
+    // O4: skip re-sending a byte-identical tree to the same session within a short
+    // window. The tree content IS the freshness key (hashed by the cache), so a
+    // changed tree — files added/removed, project re-scanned — always sends in
+    // full; only an identical repeat is compacted. The short TTL means a later
+    // re-derivation (e.g. after a context compaction) still returns the full tree.
+    let session = crate::mcp::server::current_mcp_session();
+    let params_key = format!("{}|{}", params.project, depth);
+    if let Some(compact) = crate::mcp::session_dedup::global().check_or_record(
+        session.as_deref(),
+        "project_tree",
+        &params_key,
+        &tree,
+        std::time::Duration::from_secs(180),
+        false,
+    ) {
+        return crate::mcp::tools::sota_helpers::json_result(&compact);
+    }
     Ok(CallToolResult::success(vec![Content::text(tree)]))
 }

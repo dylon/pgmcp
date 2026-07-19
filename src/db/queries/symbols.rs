@@ -39,7 +39,18 @@ pub async fn list_files_for_symbol_extraction(
          FROM indexed_files
          WHERE project_id = $1
            AND language = ANY($2::text[])
-           AND ($3::timestamptz IS NULL OR modified_at > $3)
+           AND (
+                 ($3::timestamptz IS NULL OR modified_at > $3)
+                 -- Self-healing arm: always (re)list a file whose text is
+                 -- recoverable from disk but was never successfully extracted,
+                 -- regardless of the watermark. Without this an unchanged file
+                 -- below the watermark that got stranded — e.g. by the v73
+                 -- recoverable-flag backfill, or any transient Phase-B failure —
+                 -- would never be picked up again. A file leaves this arm as soon
+                 -- as extraction records its `extracted_content_hash`, so in
+                 -- steady state it matches nothing.
+                 OR (content_recoverable_from_disk AND extracted_content_hash IS NULL)
+               )
          ORDER BY id",
     )
     .bind(project_id)
@@ -156,9 +167,26 @@ pub async fn bulk_insert_file_symbols(
     pool: &PgPool,
     file_id: i64,
     symbols: &[crate::parsing::symbols::Symbol],
-) -> Result<Vec<i64>, sqlx::Error> {
+) -> Result<(Vec<i64>, usize), sqlx::Error> {
     if symbols.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
+    }
+
+    // Drop identifier names too long for a `name`-indexed btree tuple (minified /
+    // generated tokenizer artifacts): a >2704-byte tuple fails the WHOLE insert
+    // for the file. Keep each surviving symbol's ORIGINAL index so the returned
+    // id vector stays 1:1 with the caller's `symbols` — a dropped symbol keeps a
+    // 0 in its slot, which `extract_and_persist_file`'s nonzero filter already
+    // treats as "not inserted" (identical to the ON CONFLICT-no-row case).
+    let orig_len = symbols.len();
+    let kept_idx: Vec<usize> = (0..orig_len)
+        .filter(|&i| crate::parsing::symbols::name_is_indexable(&symbols[i].name))
+        .collect();
+    let dropped = orig_len - kept_idx.len();
+    let symbols: Vec<&crate::parsing::symbols::Symbol> =
+        kept_idx.iter().map(|&i| &symbols[i]).collect();
+    if symbols.is_empty() {
+        return Ok((vec![0i64; orig_len], dropped));
     }
 
     let names: Vec<String> = symbols.iter().map(|s| s.name.clone()).collect();
@@ -282,13 +310,17 @@ pub async fn bulk_insert_file_symbols(
     .fetch_all(pool)
     .await?;
 
-    let mut ids: Vec<i64> = vec![0i64; symbols.len()];
+    let mut ids: Vec<i64> = vec![0i64; orig_len];
     for (ord, id) in rows {
-        if let Some(slot) = ids.get_mut(ord as usize) {
+        // `ord` indexes the kept array; map it back to the original slot so the
+        // returned vector aligns 1:1 with the caller's input `symbols`.
+        if let Some(&orig_i) = kept_idx.get(ord as usize)
+            && let Some(slot) = ids.get_mut(orig_i)
+        {
             *slot = id;
         }
     }
-    Ok(ids)
+    Ok((ids, dropped))
 }
 
 /// Bulk-insert the structured parameter rows that go with each symbol.
@@ -1266,7 +1298,7 @@ pub async fn replace_file_occurrences(
     pool: &PgPool,
     file_id: i64,
     rows: &[ResolvedOccurrence],
-) -> Result<u64, sqlx::Error> {
+) -> Result<(u64, usize), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL statement_timeout = '15s'")
         .execute(&mut *tx)
@@ -1275,9 +1307,19 @@ pub async fn replace_file_occurrences(
         .bind(file_id)
         .execute(&mut *tx)
         .await?;
+    // Drop occurrence names too long for the `name` btree (`ix_symbol_occ_name` /
+    // `ix_symbol_occ_def`): a single >2704-byte tuple fails the whole file insert.
+    // These are tokenizer artifacts on minified/generated code with no search
+    // value; dropping (not truncating) avoids fabricating a false identifier.
+    let orig_len = rows.len();
+    let rows: Vec<&ResolvedOccurrence> = rows
+        .iter()
+        .filter(|r| crate::parsing::symbols::name_is_indexable(&r.name))
+        .collect();
+    let dropped = orig_len - rows.len();
     if rows.is_empty() {
         tx.commit().await?;
-        return Ok(0);
+        return Ok((0, dropped));
     }
     let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
     let slines: Vec<i32> = rows.iter().map(|r| r.start_line).collect();
@@ -1305,7 +1347,68 @@ pub async fn replace_file_occurrences(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(rows.len() as u64)
+    Ok((rows.len() as u64, dropped))
+}
+
+/// Per-project distribution of `symbol_references.resolution_kind` — a proxy for
+/// call-graph precision that `orient` surfaces so an agent can gauge how far to
+/// trust graph-shaped answers (`change_impact_analysis`, `dead_code_reachability`,
+/// `centrality`) before relying on them. `exact_*` / `bare_name_unique` / cross-
+/// project `external` edges are trustworthy; `bare_name_ambiguous` picks an
+/// ARBITRARY same-name symbol; and `unresolved` references are dropped from the
+/// call graph entirely. Returns `null` when the project has no references yet.
+pub async fn call_graph_precision(pool: &PgPool, project_id: i32) -> serde_json::Value {
+    use crate::parsing::resolution_kind::ResolutionKind as RK;
+    let rows: Vec<(String, i64)> = match sqlx::query_as(
+        "SELECT sr.resolution_kind, COUNT(*)::int8
+           FROM symbol_references sr
+           JOIN indexed_files f ON f.id = sr.source_file_id
+          WHERE f.project_id = $1
+          GROUP BY sr.resolution_kind",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => return serde_json::Value::Null,
+    };
+    if rows.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let total: i64 = rows.iter().map(|(_, c)| *c).sum();
+    let count_of = |k: RK| -> i64 {
+        rows.iter()
+            .find(|(kind, _)| kind == k.as_db_str())
+            .map(|(_, c)| *c)
+            .unwrap_or(0)
+    };
+    let exact = count_of(RK::ExactInFile)
+        + count_of(RK::ExactViaImport)
+        + count_of(RK::BareNameUnique)
+        + count_of(RK::External);
+    let ambiguous = count_of(RK::BareNameAmbiguous);
+    let unresolved = count_of(RK::Unresolved);
+    let pct = |n: i64| -> i64 { if total > 0 { 100 * n / total } else { 0 } };
+    let exact_pct = pct(exact);
+    serde_json::json!({
+        "total_refs": total,
+        "exact_pct": exact_pct,
+        "ambiguous_pct": pct(ambiguous),
+        "unresolved_pct": pct(unresolved),
+        "by_kind": rows
+            .iter()
+            .map(|(k, c)| serde_json::json!({ "kind": k, "count": c }))
+            .collect::<Vec<_>>(),
+        "note": if exact_pct < 50 {
+            "LOW call-graph precision (<50% exact): many references are ambiguous (an arbitrary \
+             same-name pick) or unresolved (dropped), so change_impact_analysis / \
+             dead_code_reachability / centrality may miss or fabricate edges — corroborate graph \
+             answers with grep/read before relying on them."
+        } else {
+            "Acceptable call-graph precision."
+        },
+    })
 }
 
 /// One occurrence row for read-back (LSP references / document_highlight).

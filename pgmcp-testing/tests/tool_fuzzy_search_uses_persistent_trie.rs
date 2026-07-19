@@ -136,6 +136,7 @@ async fn lazy_warm_from_empty() {
             max_distance: Some(0),
             limit: Some(10),
             phonetic: None,
+            prefix: None,
         },
     )
     .await
@@ -204,6 +205,7 @@ async fn persistent_trie_beats_stale_pg() {
             max_distance: Some(20),
             limit: Some(20),
             phonetic: None,
+            prefix: None,
         },
     )
     .await
@@ -275,6 +277,7 @@ async fn request_bounds_are_clamped_before_querying_persistent_trie() {
             max_distance: Some(u32::MAX),
             limit: Some(0),
             phonetic: None,
+            prefix: None,
         },
     )
     .await

@@ -43,7 +43,7 @@ tape**.
 |-------|-------|----------------|
 | **Data plane** | the sibling **`context-tape` crate** (`/home/dylon/Workspace/f1r3fly.io/context-tape/src/`) — CPU-only, no pgmcp dependency | The tape itself: `PageAddress` (the random-access handle), `Page` (the unit of paging), `TapeStore` (a `PathMap`-backed hot tier + dirty model + addressing-index portfolio), the **out-of-core overlay** (`OocOverlay`, mmap spill), and `checkpoint`/`restore`. |
 | **Control plane** | **`pgmcp/src/tape/`** | The *mechanical residency decision*: the `PagingEngine` (`page_in` / `evict_to_fit` / the demotion ladder), the in-memory `WorkingSet` + **logical clock**, the read-only corpus **hydration** bridge, the per-tree store **registry**, and durable persistence to `working_set_pages` / `working_set_config`. |
-| **Verb surface** | **`pgmcp/src/mcp/{params,tools,server}/…tape…`** | The agent-facing tools: the **nine black-box-legal** verbs `tape_get` · `tape_put` · `tape_peek` · `tape_slice` · `tape_grep` · `tape_fuzzy` · `tape_semantic` · `tape_list` · `tape_stat`; the **white-box** `tape_repl`; and the pre-registration tool `experiment_preregister_context_tape`. |
+| **Verb surface** | **`pgmcp/src/mcp/{params,tools,server}/…tape…`** | The agent-facing tools: the **ten black-box-legal** verbs `tape_get` · `tape_put` · `tape_peek` · `tape_excerpt` · `tape_slice` · `tape_grep` · `tape_fuzzy` · `tape_semantic` · `tape_list` · `tape_stat`; the **white-box** `tape_repl`; and the pre-registration tool `experiment_preregister_context_tape`. |
 
 The control plane **owns the residency decision**; the data plane **only moves
 bytes**; the verb surface is **analytical** (no shell, no code execution, never

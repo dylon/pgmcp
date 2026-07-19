@@ -435,47 +435,22 @@ pub async fn search(
     // candidate pool in place, so a subsequent cross-encoder pass operates on
     // the improved order. Any failure (no ColBERT head, embed error) leaves the
     // RRF order untouched — never hard-fail the hook.
+    // ColBERT late-interaction rerank via the shared `colbert_rerank_order` helper
+    // (the same one the MCP `semantic_search` / `hybrid_search` tools use). It
+    // reorders the top-`colbert_candidates` by MaxSim and keeps the tail in RRF
+    // order, degrading to the RRF order on any failure (no ColBERT head / embed
+    // error) — reranking must never hard-fail the hook.
     let mut colbert_used = false;
     if colbert_enabled && results.len() > 1 {
-        let n = (colbert_candidates as usize).min(results.len());
-        // [query, cand_0, .., cand_{n-1}] share one forward pass.
-        let mut texts: Vec<String> = Vec::with_capacity(n + 1);
-        texts.push(req.query.clone());
-        texts.extend(results[..n].iter().map(|r| r.chunk_content.clone()));
-        match state.query_embedder.embed_colbert_batch(texts).await {
-            Ok(mats) => {
-                // mats[0] = query tokens; mats[1..=n] = candidate tokens.
-                match mats.split_first() {
-                    Some((Some(query_tokens), cand_mats)) => {
-                        // Score each candidate; missing matrices sort last.
-                        let mut scored: Vec<(usize, f32)> = (0..n)
-                            .map(|i| {
-                                let score = cand_mats
-                                    .get(i)
-                                    .and_then(|m| m.as_ref())
-                                    .map(|doc| {
-                                        crate::embed::model::colbert_maxsim(query_tokens, doc)
-                                    })
-                                    .unwrap_or(f32::NEG_INFINITY);
-                                (i, score)
-                            })
-                            .collect();
-                        // Descending by MaxSim; stable so RRF order breaks ties.
-                        scored.sort_by(|a, b| {
-                            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        // Reorder the top-n in place; the tail keeps RRF order.
-                        let head: Vec<_> = scored
-                            .into_iter()
-                            .map(|(i, _)| results[i].clone())
-                            .collect();
-                        results.splice(..n, head);
-                        colbert_used = true;
-                    }
-                    _ => tracing::debug!("ColBERT rerank skipped: backbone has no ColBERT head"),
-                }
-            }
-            Err(e) => tracing::error!(error = %e, "ColBERT rerank failed; using RRF order"),
+        let src = crate::embed::EmbedSource::Pool(state.query_embedder.clone());
+        let order = {
+            let docs: Vec<&str> = results.iter().map(|r| r.chunk_content.as_str()).collect();
+            crate::embed::colbert_rerank_order(&src, &req.query, &docs, colbert_candidates as usize)
+                .await
+        };
+        if let Some(order) = order {
+            results = order.into_iter().map(|i| results[i].clone()).collect();
+            colbert_used = true;
         }
     }
 
@@ -968,6 +943,25 @@ pub async fn session_observe(
     State(state): State<ApiState>,
     Json(req): Json<ObserveRequest>,
 ) -> Result<Json<ObserveResponse>, (StatusCode, String)> {
+    // Skip system-generated "prompts". Claude Code fires the UserPromptSubmit
+    // hook with a background-task-completion `<task-notification>` (or a
+    // `[SYSTEM NOTIFICATION]` block) as the prompt when a task finishes. These are
+    // not user-authored: persisting + embedding them pollutes the prompt corpus,
+    // and mandate extraction over the embedded agent-report text produced garbage
+    // session mandates (SF4). Short-circuit with a neutral response before any
+    // DB / embedder work, and do NOT spool to the outbox (there is nothing worth
+    // replaying).
+    if crate::sessions::is_system_generated_prompt(&req.prompt) {
+        return Ok(Json(ObserveResponse {
+            session_id: req.session_id,
+            prompt_id: -1,
+            extracted: Vec::new(),
+            active_mandates: Vec::new(),
+            rag_hits: Vec::new(),
+            additional_context: String::new(),
+        }));
+    }
+
     // DB-availability breaker (src/health): if the database is unreachable,
     // spool the raw request to the outbox (replayed on recovery via re-POST to
     // this same endpoint) and return a neutral response, rather than stalling on

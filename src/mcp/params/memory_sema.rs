@@ -329,6 +329,10 @@ pub struct FuzzySymbolSearchParams {
         description = "If true, match in phonetic-normalized space (composed phonetic∘edit) instead of raw edit distance. Default false. For a richer phonetic result with kind/visibility, use phonetic_symbol_search."
     )]
     pub phonetic: Option<bool>,
+    #[schemars(
+        description = "If true, treat `query` as a PREFIX and return exact autocompletions in O(|query|) (e.g. `Chunk` → `ChunkerInput`, `ChunkerOutput`) instead of an edit-distance fuzzy match. Default false. Ideal when you know how an identifier starts but not its exact spelling — avoids a grep-then-reread loop."
+    )]
+    pub prefix: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -345,6 +349,10 @@ pub struct FuzzyPathSearchParams {
     pub max_distance: Option<u32>,
     #[schemars(description = "Result limit (default 20).")]
     pub limit: Option<u32>,
+    #[schemars(
+        description = "If true, treat `query` as a PREFIX and return exact path autocompletions in O(|query|) instead of an edit-distance fuzzy match. Default false."
+    )]
+    pub prefix: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

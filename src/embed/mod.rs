@@ -82,6 +82,35 @@ impl EmbedSource {
         }
     }
 
+    /// ColBERT late-interaction token embeddings for a batch of texts (the query
+    /// and its candidate documents share ONE forward pass). Each entry is
+    /// `Some(token_matrix)` when the backbone carries a ColBERT head, else `None`
+    /// (⇒ no rerank possible — a safe degradation, never an error). This is the
+    /// same primitive the `/api/search` ColBERT rerank uses; exposing it here lets
+    /// the MCP search tools late-interaction-rerank without a second model or any
+    /// extra VRAM (it reuses the resident embedder).
+    pub async fn embed_colbert_batch(
+        &self,
+        texts: Vec<String>,
+    ) -> Result<Vec<Option<Vec<Vec<f32>>>>> {
+        match self {
+            Self::Pool(embedder) => embedder.embed_colbert_batch(texts).await,
+            Self::Lazy { cell, config } => {
+                let model_arc = cell
+                    .get_or_try_init(|| async {
+                        let m = Embedder::new(config)?;
+                        Ok::<_, PgmcpError>(Arc::new(parking_lot::Mutex::new(m)))
+                    })
+                    .await?;
+                let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
+                let guard = model_arc.lock();
+                guard.embed_colbert(&refs)
+            }
+            // Test/deterministic backends have no ColBERT head.
+            Self::Backend(_) => Ok(texts.iter().map(|_| None).collect()),
+        }
+    }
+
     /// True when a query will be embedded promptly. The daemon `Pool` variant
     /// gates on worker readiness — so search surfaces can 503 / early-return
     /// during cold-start warmup instead of parking the request in the bounded
@@ -93,4 +122,47 @@ impl EmbedSource {
             Self::Lazy { .. } | Self::Backend(_) => true,
         }
     }
+}
+
+/// ColBERT late-interaction reordering of the top-`n` of `docs` by MaxSim against
+/// `query`. Returns a new order over ALL `docs` indices: the first `n` reordered
+/// by descending MaxSim (a *stable* sort, so the caller's prior order breaks
+/// ties), then `n..` in their original order. Returns `None` on any failure —
+/// `n <= 1`, no ColBERT head on the backbone, or an embed error — so the caller
+/// keeps its original ordering; reranking must never hard-fail a search. Shared
+/// by `/api/search` and the MCP search tools so the late-interaction stage has a
+/// single implementation.
+pub async fn colbert_rerank_order(
+    embed: &EmbedSource,
+    query: &str,
+    docs: &[&str],
+    n: usize,
+) -> Option<Vec<usize>> {
+    let n = n.min(docs.len());
+    if n <= 1 {
+        return None;
+    }
+    // [query, cand_0, .., cand_{n-1}] share one forward pass.
+    let mut texts = Vec::with_capacity(n + 1);
+    texts.push(query.to_string());
+    texts.extend(docs[..n].iter().map(|s| s.to_string()));
+    let mats = embed.embed_colbert_batch(texts).await.ok()?;
+    let (query_tokens, cand_mats) = match mats.split_first() {
+        Some((Some(q), rest)) => (q, rest),
+        _ => return None, // backbone has no ColBERT head
+    };
+    let mut scored: Vec<(usize, f32)> = (0..n)
+        .map(|i| {
+            let score = cand_mats
+                .get(i)
+                .and_then(|m| m.as_ref())
+                .map(|doc| crate::embed::model::colbert_maxsim(query_tokens, doc))
+                .unwrap_or(f32::NEG_INFINITY);
+            (i, score)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut order: Vec<usize> = scored.into_iter().map(|(i, _)| i).collect();
+    order.extend(n..docs.len());
+    Some(order)
 }

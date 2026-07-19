@@ -46,8 +46,25 @@ pub async fn tool_list_projects(ctx: &SystemContext) -> Result<CallToolResult, M
     })
     .await;
 
+    // Lean roster: agents overwhelmingly want name → file_count → path. The
+    // verbose per-project fields (the duplicate workspace_path, git_common_dir,
+    // git_root_commits, discovered_at, last_scanned_at) were the bulk of the
+    // ~12.8k-token payload and are available per-project via `project_tree` /
+    // `file_info` / `orient`, so omitting them here loses no capability.
+    let lean: Vec<serde_json::Value> = projects
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "path": p.path,
+                "file_count": p.file_count,
+            })
+        })
+        .collect();
+
     let envelope = serde_json::json!({
-        "projects": projects,
+        "projects": lean,
         "effect_breakdown": effect_breakdown,
     });
 

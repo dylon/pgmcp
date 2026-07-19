@@ -125,6 +125,7 @@ async fn symbol_search_with_project_excludes_other_projects_symbols() {
             max_distance: Some(8),
             limit: Some(50),
             phonetic: None,
+            prefix: None,
         },
     )
     .await
@@ -177,6 +178,7 @@ async fn path_search_with_project_excludes_other_projects_paths() {
             project: "path_filter_alpha".to_string(),
             max_distance: Some(0),
             limit: Some(50),
+            prefix: None,
         },
     )
     .await

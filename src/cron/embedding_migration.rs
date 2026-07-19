@@ -144,8 +144,22 @@ pub async fn run_embedding_migration_pass(
     // checkpoint and rebuild the embedder for a no-op every tick.
     let dense_backlog = full_backlog_counts(pool).await?.total();
     let contextual_backlog = contextual_backlog_count(pool).await?;
-    if dense_backlog == 0 && contextual_backlog == 0 {
-        debug!("embedding-migration: dense + contextual backlog empty; skipping pass");
+    // Include the sparse backlog in the short-circuit ONLY when the backbone
+    // actually ships a learned-sparse head (`sparse_linear.pt`), probed cheaply
+    // (once, cached) WITHOUT constructing the embedder. Gate rationale: on a
+    // dense-only checkpoint the head is absent and the sparse backlog can never
+    // drain, so counting it would keep the pass alive forever and rebuild the
+    // embedder for a no-op every tick. When the head IS present, the OLD guard
+    // was the bug — once the dense + contextual backlog drained (which it has),
+    // this returned on every tick and the sparse-backfill leg below was never
+    // reached, leaving `sparse_v2` 100% NULL and the SPLADE RRF leg dead.
+    let sparse_backlog = if sparse_head_available() {
+        sparse_backlog_count(pool).await?
+    } else {
+        0
+    };
+    if dense_backlog == 0 && contextual_backlog == 0 && sparse_backlog == 0 {
+        debug!("embedding-migration: dense + contextual + sparse backlog empty; skipping pass");
         return Ok(MigrationPassReport::default());
     }
 
@@ -727,6 +741,32 @@ async fn migrate_file_chunks_batch(
 /// (graph-roadmap Phase 2.3). Returns the number backfilled (0 = drained).
 /// Every BGE-M3 chunk gets a vector (empty when no salient tokens) so it is not
 /// re-scanned. `FOR UPDATE SKIP LOCKED` makes concurrent passes safe.
+/// Cheaply probe (once, cached) whether the BGE-M3 checkpoint ships a
+/// learned-sparse head (`sparse_linear.pt`), so the short-circuit guard can tell
+/// whether the sparse backlog is drainable at all — without constructing the
+/// GPU-resident embedder. `bge_m3_model_dir()` touches the HF-hub cache, so the
+/// result is memoized for the process lifetime.
+fn sparse_head_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        crate::embed::model::bge_m3_model_dir()
+            .map(|dir| dir.join("sparse_linear.pt").exists())
+            .unwrap_or(false)
+    })
+}
+
+/// Count of `file_chunks` that are dense-embedded but still lack a learned-sparse
+/// vector — the sparse-backfill backlog. Mirrors `backfill_file_chunks_sparse_batch`'s
+/// `WHERE sparse_v2 IS NULL AND embedding_v2 IS NOT NULL` so the guard's
+/// drained-check and the leg's work-selection agree.
+async fn sparse_backlog_count(pool: &PgPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM file_chunks WHERE sparse_v2 IS NULL AND embedding_v2 IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 async fn backfill_file_chunks_sparse_batch(
     pool: &PgPool,
     embedder: &Arc<Embedder>,

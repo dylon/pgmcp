@@ -130,16 +130,24 @@ pub struct GrepParams {
                        (e.g. \"rust\", \"pdf\", \"latex\")")]
     pub language: Option<String>,
     #[schemars(
-        description = "Lines of context to show BEFORE each match (default: 0). Returns at most \
+        description = "Lines of context to show BEFORE each match (default: 2). Returns at most \
                        this many extra lines from the matching chunk to anchor the hit; \
-                       cross-chunk context-line stitching is not performed."
+                       cross-chunk context-line stitching is not performed. Pass 0 for the \
+                       matching line only."
     )]
     pub before_context: Option<i32>,
     #[schemars(
-        description = "Lines of context to show AFTER each match (default: 0). See \
+        description = "Lines of context to show AFTER each match (default: 2). See \
                        `before_context` for caveats."
     )]
     pub after_context: Option<i32>,
+    #[schemars(
+        description = "If true, return each hit's ENTIRE chunk instead of just the matching line \
+                       + context window. Off by default (the default returns the match line ± \
+                       `before_context`/`after_context`); whole-chunk output can be very large on \
+                       minified/generated files. Applies to exact (non-fuzzy) grep."
+    )]
+    pub whole_chunk: Option<bool>,
     #[schemars(description = "If true, ignore case (`~*` regex op). Default false.")]
     pub case_insensitive: Option<bool>,
     #[schemars(

@@ -394,6 +394,23 @@ pub async fn tool_hybrid_search(
         params.scope_kind.as_deref(),
     )
     .await;
+    // ColBERT late-interaction rerank of the RRF-fused candidates BEFORE trimming
+    // to `limit` — reorders the fused pool by query↔document token similarity
+    // (reusing the resident embedder; degrades to the RRF order when there is no
+    // ColBERT head). Every leg emits a `snippet`, so the doc texts are uniform.
+    // Uses the ORIGINAL query, not the WFST-rewritten one. `docs` is scoped so the
+    // reorder below can move out of `fused`.
+    let colbert_order = {
+        let docs: Vec<&str> = fused
+            .iter()
+            .map(|v| v["snippet"].as_str().unwrap_or(""))
+            .collect();
+        let n = (limit as usize).saturating_mul(3).clamp(limit as usize, 40);
+        crate::embed::colbert_rerank_order(ctx.embed(), &params.query, &docs, n).await
+    };
+    if let Some(order) = colbert_order {
+        fused = order.into_iter().map(|i| fused[i].clone()).collect();
+    }
     fused.truncate(limit as usize);
 
     // Shadow-ASR channel (Phase D2b): project-scoped effect distribution.

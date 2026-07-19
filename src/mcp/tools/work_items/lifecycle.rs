@@ -18,6 +18,7 @@ use crate::mcp::server::WorkItemSetStatusParams;
 use crate::mcp::tools::sota_helpers::{json_result, pool_or_err};
 use crate::tracker::status::WorkItemStatus;
 use crate::tracker::transition::Actor;
+use tracing::error;
 
 // ============================================================================
 // work_item_set_status
@@ -44,7 +45,13 @@ pub async fn tool_work_item_set_status(
     // Resolve the target item by public_id.
     let row = get_work_item_by_public_id(pool, public_id)
         .await
-        .map_err(|e| McpError::internal_error(format!("db error: {e}"), None))?
+        .map_err(|e| {
+            // ADR-021: a returned DB error MUST be logged at error! — otherwise it
+            // vanishes into the client response and is undiagnosable server-side
+            // (exactly why the tracker's `internal` error spikes left no trace).
+            error!(tool = "work_item_set_status", public_id, error = %e, "db error resolving work item");
+            McpError::internal_error(format!("db error: {e}"), None)
+        })?
         .ok_or_else(|| McpError::invalid_params(format!("no work item '{public_id}'"), None))?;
 
     // Parse the requested status against the closed lifecycle vocabulary.
@@ -73,7 +80,11 @@ pub async fn tool_work_item_set_status(
             WorkItemOpError::Transition(_) | WorkItemOpError::NotFound => {
                 McpError::invalid_params(e.to_string(), None)
             }
-            WorkItemOpError::Db(_) => McpError::internal_error(e.to_string(), None),
+            WorkItemOpError::Db(_) => {
+                // ADR-021: log the (already retry-exhausted) DB error at error!.
+                error!(tool = "work_item_set_status", public_id, error = %e, "db error setting work item status");
+                McpError::internal_error(e.to_string(), None)
+            }
         })?;
 
     ctx.stats()

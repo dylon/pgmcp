@@ -215,6 +215,9 @@ pub async fn tool_orient(
     // (all Ca=Ce=0), so coupling_cohesion_report / architecture_quality
     // loose_coupling are unreliable until symbol-extraction + graph-analysis run.
     let coupling_degenerate = crate::db::queries::coupling_degenerate(pool, project.id).await;
+    // P7e: call-graph precision (resolution_kind distribution) so an agent can
+    // gauge how far to trust graph-shaped answers before relying on them.
+    let call_graph_precision = crate::db::queries::call_graph_precision(pool, project.id).await;
     // Effective signature folds the active engine so a graph-vs-FCM mismatch or an
     // engine switch is detected, not only a label-pipeline version bump. Compute
     // the owned string before the await so no config guard is held across it.
@@ -300,6 +303,7 @@ pub async fn tool_orient(
             "topics_stale": topics_stale,
             "topics_degenerate": topics_degenerate,
             "coupling_degenerate": coupling_degenerate,
+            "call_graph_precision": call_graph_precision,
             // Corpus freshness: compare THIS to disk mtimes (not `indexed_at`)
             // to gauge index staleness without the git-touch false positive.
             "last_verified_at": max_verified,
@@ -331,6 +335,20 @@ pub async fn tool_orient(
                 "All derived data current."
             },
         },
+        // Under-used high-value capabilities, surfaced here because agents rarely
+        // discover them on their own (telemetry: the context-tape offload sat
+        // unused for weeks). Kept terse to respect the orient token budget.
+        "tips": [
+            "Large intermediate result (big command output, a file body, an analysis table)? \
+             `tape_put` it for a small handle instead of pasting it into context, then page back \
+             only what you need via `tape_excerpt` / `tape_peek` / `tape_slice`.",
+            "Need an exact symbol or path? `fuzzy_symbol_search` / `fuzzy_path_search` resolve a \
+             misspelled or partial name directly (pass `prefix: true` for O(|query|) exact \
+             autocomplete, e.g. `Chunk` → `ChunkerInput`), avoiding a grep-then-reread loop; \
+             `correct_query` and `hybrid_search` already auto-repair query typos.",
+            "`semantic_search` / `hybrid_search` now ColBERT-rerank a wider candidate pool and \
+             return the requested top-`limit`, so a smaller `limit` (e.g. 5) is usually enough."
+        ],
     });
 
     debug!(
@@ -339,9 +357,24 @@ pub async fn tool_orient(
         "MCP tool completed",
     );
 
-    Ok(CallToolResult::success(vec![Content::text(
-        body.to_string(),
-    )]))
+    let rendered = body.to_string();
+    // O4: skip re-sending a byte-identical orientation to the same session within
+    // a short window. The rendered body IS the freshness key (hashed by the
+    // cache), so any change to the project's state re-orients in full; only an
+    // identical repeat is compacted. Short TTL so a later re-orientation (e.g.
+    // after a context compaction) still returns the full body.
+    let session = crate::mcp::server::current_mcp_session();
+    if let Some(compact) = crate::mcp::session_dedup::global().check_or_record(
+        session.as_deref(),
+        "orient",
+        project_name,
+        &rendered,
+        std::time::Duration::from_secs(180),
+        false,
+    ) {
+        return crate::mcp::tools::sota_helpers::json_result(&compact);
+    }
+    Ok(CallToolResult::success(vec![Content::text(rendered)]))
 }
 
 /// Workspace-global availability of the under-adopted tool families, with a

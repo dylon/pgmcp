@@ -191,11 +191,37 @@ async fn stitch_chunks(
             .get_chunks_in_index_range(path, 0, i32::MAX)
             .await
             .map_err(|e| McpError::internal_error(format!("Chunk fetch failed: {}", e), None))?;
-        let stitched = chunks
-            .iter()
-            .map(|c| c.content.as_str())
-            .collect::<Vec<&str>>()
-            .join("\n\n");
+        // Fail-fast size bound. A content-NULL file only reaches this path because
+        // it exceeded the index inline-size cap (it is an OVERSIZED file), so
+        // stitching every chunk can materialize a multi-MB string — the source of
+        // the pathological read_file tail latency and a token-budget sink. Cap the
+        // stitched bytes and direct the caller to a ranged read for the remainder.
+        // The first chunk is always included so a lone huge chunk still returns
+        // something actionable.
+        const MAX_STITCH_BYTES: usize = 1024 * 1024; // 1 MiB
+        let mut stitched = String::new();
+        let mut truncated_at: Option<i32> = None;
+        for c in chunks.iter() {
+            let addition = c.content.len() + if stitched.is_empty() { 0 } else { 2 };
+            if !stitched.is_empty() && stitched.len() + addition > MAX_STITCH_BYTES {
+                truncated_at = Some(c.chunk_index);
+                break;
+            }
+            if !stitched.is_empty() {
+                stitched.push_str("\n\n");
+            }
+            stitched.push_str(&c.content);
+        }
+        if let Some(idx) = truncated_at {
+            stitched.push_str(&format!(
+                "\n\n[read_file: content truncated at ~{} KiB (stopped before chunk {} of {}). \
+                 This file exceeds the inline-size cap; request a specific range with \
+                 start_line/end_line or chunk_index_start/chunk_index_end to read the rest.]",
+                MAX_STITCH_BYTES / 1024,
+                idx,
+                summary.chunk_count
+            ));
+        }
         file.content = Some(stitched);
     }
     Ok(file)

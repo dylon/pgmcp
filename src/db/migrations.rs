@@ -89,6 +89,9 @@ mod v69_memory_pressure_skip_reason;
 mod v6_unified_graph;
 mod v70_toolbox_discopy;
 mod v71_toolbox_wolfram_fv;
+mod v72_symbol_occ_fk_indexes;
+mod v73_backfill_content_recoverable;
+mod v74_purge_notification_prompts;
 mod v7_cge_orphan_cleanup;
 mod v8_csm_protocols;
 mod v9_quality_report_history;
@@ -3056,6 +3059,52 @@ pub async fn run_migrations(
         v71_toolbox_wolfram_fv::TOOLBOX_WOLFRAM_FV,
         v71_toolbox_wolfram_fv::TOOLBOX_WOLFRAM_FV_NAME,
         || v71_toolbox_wolfram_fv::apply(pool),
+    )
+    .await?;
+
+    // Step 72 — add the missing referencing-side FK indexes into `file_symbols`.
+    // `symbol_occurrences.resolved_target_id` (a ~20M-row ON DELETE SET NULL FK)
+    // had no index, so every `DELETE FROM file_symbols` in the symbol-extraction
+    // cron did a full seq scan per deleted symbol row (~384ms each, EXPLAIN-proven)
+    // and hit the 15s statement_timeout — the root cause of the daily
+    // extraction-failure storm. Built CONCURRENTLY (no wrapping tx; autocommit),
+    // idempotent + invalid-index-safe. See
+    // `src/db/migrations/v72_symbol_occ_fk_indexes.rs`.
+    // ================================================================
+    apply_step(
+        pool,
+        v72_symbol_occ_fk_indexes::SYMBOL_OCC_FK_INDEXES,
+        v72_symbol_occ_fk_indexes::SYMBOL_OCC_FK_INDEXES_NAME,
+        || v72_symbol_occ_fk_indexes::apply(pool),
+    )
+    .await?;
+
+    // Step 73 — backfill `content_recoverable_from_disk = true` for code /
+    // plain-text rows the column-add (DEFAULT FALSE, no backfill) stranded at
+    // `false`. Those content-NULL rows had their disk-fallback refused, silently
+    // dropping symbols/references for ~8k files. Precisely targets the mis-flagged
+    // rows (content NULL, not truncated, real content_hash); genuinely oversized
+    // (truncated) rows stay non-recoverable. See
+    // `src/db/migrations/v73_backfill_content_recoverable.rs`.
+    // ================================================================
+    apply_step(
+        pool,
+        v73_backfill_content_recoverable::BACKFILL_CONTENT_RECOVERABLE,
+        v73_backfill_content_recoverable::BACKFILL_CONTENT_RECOVERABLE_NAME,
+        || v73_backfill_content_recoverable::apply(pool),
+    )
+    .await?;
+
+    // Step 74 — one-time purge of system-generated `<task-notification>` /
+    // `[SYSTEM NOTIFICATION]` "prompts" the observe endpoint persisted before the
+    // SF4 guard, cascading away the garbage session mandates derived from them.
+    // See `src/db/migrations/v74_purge_notification_prompts.rs`.
+    // ================================================================
+    apply_step(
+        pool,
+        v74_purge_notification_prompts::PURGE_NOTIFICATION_PROMPTS,
+        v74_purge_notification_prompts::PURGE_NOTIFICATION_PROMPTS_NAME,
+        || v74_purge_notification_prompts::apply(pool),
     )
     .await?;
 

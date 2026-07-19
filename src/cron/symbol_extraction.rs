@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::db::DbClient;
 use crate::db::disk_read::{DiskReadOutcome, read_disk_verified};
@@ -277,6 +277,11 @@ async fn extract_project_symbols(
     // until a forced full re-scan). Incremental-skips of unchanged files are
     // NOT failures and do not hold the watermark back.
     let mut min_skipped: Option<DateTime<Utc>> = None;
+    // Count of files skipped because their content is NULL and PERMANENTLY
+    // not-recoverable from disk. Reported once per project below (not per file),
+    // and deliberately NOT allowed to pin the watermark (see the NotRecoverable
+    // arm) — a permanent skip must not force a full re-scan every pass.
+    let mut not_recoverable_count: u64 = 0;
 
     for batch_ids in file_ids.chunks(CONTENT_BATCH_SIZE) {
         let batch = queries::fetch_file_content_batch(pool, project_id, batch_ids).await?;
@@ -346,12 +351,27 @@ async fn extract_project_symbols(
                         stats
                             .symbol_extraction_disk_not_recoverable
                             .fetch_add(1, Ordering::Relaxed);
-                        error!(
-                            project = %project_name,
-                            file = %file.relative_path,
-                            "Symbol extraction: content NULL and not recoverable from disk; skipping — symbols will be incomplete for this file"
-                        );
-                        min_skipped = min_modified(min_skipped, file.modified_at);
+                        not_recoverable_count += 1;
+                        // PERMANENT condition (content is NULL and the file is
+                        // flagged not-recoverable-from-disk), unlike the transient
+                        // disk skips above. Two changes from the old behavior,
+                        // which turned every 2h pass into a full re-scan:
+                        //   1. Do NOT pin the watermark. A permanent skip would
+                        //      rewind it every pass forever (the reprocessing
+                        //      storm) — the watermark must be free to advance past
+                        //      files that can never succeed until re-indexed.
+                        //   2. Reconcile this content version: record its hash as
+                        //      the extracted hash so the incremental-skip
+                        //      short-circuits it next pass (even if another skip
+                        //      rewinds the watermark and re-lists it) until its
+                        //      content actually changes. When P2b repopulates the
+                        //      missing content, that re-index resets this marker so
+                        //      the file is re-extracted.
+                        // Per-file logging is dropped in favor of one aggregated
+                        // per-project summary below (ADR-021: a benign, by-design
+                        // skip, not an error).
+                        queries::set_extracted_content_hash(pool, file.file_id, file.content_hash)
+                            .await?;
                         continue;
                     }
                 },
@@ -394,6 +414,17 @@ async fn extract_project_symbols(
         resolve_ms = resolve_start.elapsed().as_millis() as u64,
         "Symbol-reference target resolution complete"
     );
+
+    // Aggregated per-project advisory for the permanently-unextractable files
+    // (content NULL + not recoverable). ADR-021: an expected, by-design degraded
+    // coverage — warn, not error, and once per project rather than per file.
+    if not_recoverable_count > 0 {
+        warn!(
+            project = %project_name,
+            files = not_recoverable_count,
+            "Symbol extraction: files with NULL content not recoverable from disk were skipped (symbols incomplete for them until re-indexed with content)"
+        );
+    }
 
     // F1 — advance the watermark to just before the earliest SKIPPED file's
     // `modified_at`, so every file we failed to extract is re-listed next run
@@ -665,7 +696,8 @@ async fn extract_and_persist_file(
     tx.commit().await?;
 
     // Bulk-insert symbols (returns ids in input order so we can resolve parent_id).
-    let symbol_ids = queries::bulk_insert_file_symbols(pool, file_id, &symbols).await?;
+    let (symbol_ids, dropped_syms) =
+        queries::bulk_insert_file_symbols(pool, file_id, &symbols).await?;
     debug_assert_eq!(symbol_ids.len(), symbols.len());
 
     // Persist the shadow-ASR rows (`symbol_parameters`, `symbol_effects`).
@@ -774,7 +806,22 @@ async fn extract_and_persist_file(
                 resolved_target_id: resolved,
             });
         }
-        queries::replace_file_occurrences(pool, file_id, &occ_rows).await?;
+        let (_, dropped_occ) = queries::replace_file_occurrences(pool, file_id, &occ_rows).await?;
+        // Aggregate the btree-unsafe name drops (symbols + occurrences) into one
+        // per-file signal. Debug level: an expected, benign hygiene event on
+        // generated/minified files — not an error, and per-name logging would be
+        // noise at scale.
+        let dropped_names = dropped_syms + dropped_occ;
+        if dropped_names > 0 {
+            stats
+                .symbol_extraction_oversize_names_dropped
+                .fetch_add(dropped_names as u64, Ordering::Relaxed);
+            debug!(
+                file_id,
+                dropped = dropped_names,
+                "Symbol extraction: dropped over-long identifier name(s) too large for a name btree tuple (generated/minified artifact)"
+            );
+        }
     }
 
     // Temporal effect-drift (v15): diff the freshly-extracted effect sets

@@ -51,12 +51,17 @@ pub async fn tool_semantic_search(
         McpError::internal_error(format!("Embedding failed: {}", e), None)
     })?;
 
+    // Fetch a wider candidate pool than requested so the ColBERT late-interaction
+    // reranker below has something to reorder: reranking a wider ANN pool and
+    // returning the requested top-`limit` lifts precision (MRR) without changing
+    // the count the caller asked for.
     let ef_search = ctx.config().load().vector.ef_search;
+    let rerank_pool = limit.max(1).saturating_mul(3).clamp(limit, 40);
     let results = ctx
         .db()
         .semantic_search(
             &embedding,
-            limit,
+            rerank_pool,
             params.language.as_deref(),
             params.project.as_deref(),
             ef_search,
@@ -70,7 +75,7 @@ pub async fn tool_semantic_search(
 
     // Shadow-ASR Pattern D filter: post-filter the result set against
     // the enclosing-symbol's return_type_tags / effects / scope_kind.
-    let filtered_results = crate::mcp::tools::sema_helpers::filters::enclosing_symbol_filter_pass(
+    let mut results = crate::mcp::tools::sema_helpers::filters::enclosing_symbol_filter_pass(
         ctx.db().pool(),
         results,
         params.return_type_tags.as_deref(),
@@ -78,8 +83,20 @@ pub async fn tool_semantic_search(
         params.scope_kind.as_deref(),
     )
     .await;
-    let count = filtered_results.len();
-    let results = filtered_results;
+
+    // ColBERT late-interaction rerank of the candidate pool, then trim to the
+    // requested `limit`. Reuses the resident embedder (no extra VRAM) and
+    // degrades to the ANN order when the backbone has no ColBERT head. The `docs`
+    // borrow is scoped so the subsequent reorder can move out of `results`.
+    let order = {
+        let docs: Vec<&str> = results.iter().map(|r| r.chunk_content.as_str()).collect();
+        crate::embed::colbert_rerank_order(ctx.embed(), &params.query, &docs, docs.len()).await
+    };
+    if let Some(order) = order {
+        results = order.into_iter().map(|i| results[i].clone()).collect();
+    }
+    results.truncate(limit.max(0) as usize);
+    let count = results.len();
     // Shadow-ASR channel (Phase D2b): project-scoped effect distribution.
     let effect_breakdown = match ctx.db().pool() {
         Some(pool) => {

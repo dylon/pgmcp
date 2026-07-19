@@ -47,8 +47,13 @@ pub async fn tool_grep(
     ctx.stats().grep_searches.fetch_add(1, Ordering::Relaxed);
 
     let limit = params.limit.unwrap_or(10);
-    let before = params.before_context.unwrap_or(0).max(0);
-    let after = params.after_context.unwrap_or(0).max(0);
+    // Default to a small symmetric window (match line ± 2) rather than the whole
+    // chunk. Returning the entire chunk per hit was the grep token blow-up — 10
+    // hits × whole chunks (minified/large files) reached multi-million-token
+    // responses. The full chunk is still one param away (`whole_chunk: true`).
+    let before = params.before_context.unwrap_or(2).max(0);
+    let after = params.after_context.unwrap_or(2).max(0);
+    let whole_chunk = params.whole_chunk.unwrap_or(false);
     let case_insensitive = params.case_insensitive.unwrap_or(false);
 
     // Fuzzy mode: approximate matching over indexed chunks via TokenGrep.
@@ -88,7 +93,16 @@ pub async fn tool_grep(
 
     let hits: Vec<GrepHit> = chunks
         .into_iter()
-        .map(|m| build_hit(m, &params.pattern, before, after, case_insensitive))
+        .map(|m| {
+            build_hit(
+                m,
+                &params.pattern,
+                before,
+                after,
+                whole_chunk,
+                case_insensitive,
+            )
+        })
         .collect();
 
     // Shadow-ASR Pattern D filter — restrict hits to enclosing-symbol facets.
@@ -138,18 +152,19 @@ pub async fn tool_grep(
 }
 
 /// Given a matching chunk and the pattern, find the first match line
-/// within the chunk and return the requested context window. When
-/// `before == 0 && after == 0`, the entire chunk is returned (the
-/// previous behavior was whole-file; this is still a ~10-100x token
-/// reduction for typical document matches).
+/// within the chunk and return the requested context window (match line ±
+/// `before`/`after`). When `whole_chunk` is set, the entire chunk is returned
+/// instead — an explicit, large opt-in. With `before == 0 && after == 0` (and
+/// `whole_chunk` off) the window is just the matching line.
 fn build_hit(
     chunk: GrepChunkResult,
     pattern: &str,
     before: i32,
     after: i32,
+    whole_chunk: bool,
     case_insensitive: bool,
 ) -> GrepHit {
-    if before == 0 && after == 0 {
+    if whole_chunk {
         return GrepHit {
             project_name: chunk.project_name,
             path: chunk.path,

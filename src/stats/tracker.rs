@@ -546,6 +546,12 @@ pub struct StatsTracker {
     /// Symbol-extraction skipped a file whose `content_hash` matched the hash at
     /// its last successful extraction (RC2 incremental-skip — no re-parse).
     pub symbol_extraction_unchanged_skips: AtomicU64,
+    /// Symbol-extraction dropped identifier `name`s whose UTF-8 byte length
+    /// exceeded [`crate::parsing::symbols::MAX_SYMBOL_NAME_BYTES`] (btree-unsafe
+    /// tokenizer artifacts on minified/generated files). Counted across both
+    /// `file_symbols` and `symbol_occurrences` inserts; dropping them keeps the
+    /// per-file insert from failing on the 2704-byte btree tuple limit.
+    pub symbol_extraction_oversize_names_dropped: AtomicU64,
     /// `read_file` MCP tool stitched chunks because there was no
     /// inline content and either no recoverable-from-disk flag or
     /// the disk attempt failed/mismatched.
@@ -1011,6 +1017,7 @@ impl StatsTracker {
             symbol_extraction_disk_io_errors: AtomicU64::new(0),
             symbol_extraction_disk_not_recoverable: AtomicU64::new(0),
             symbol_extraction_unchanged_skips: AtomicU64::new(0),
+            symbol_extraction_oversize_names_dropped: AtomicU64::new(0),
             read_file_chunk_stitches: AtomicU64::new(0),
             graph_build_runs: AtomicU64::new(0),
             dependency_graph_scans: AtomicU64::new(0),

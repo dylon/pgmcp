@@ -216,7 +216,7 @@ pub struct SecurityScanConfig {
     /// Scanner allow-list: when non-empty, only these scanners run. Empty
     /// (default) = every applicable scanner that is installed. Names match the
     /// tool-card slugs (gitleaks, trufflehog, detect-secrets, semgrep, bandit,
-    /// cppcheck, clang-tidy, cargo-audit, cargo-deny, grype, trivy, hadolint, syft).
+    /// cppcheck, clang-tidy, cargo-audit, cargo-deny, grype, trivy, hadolint, syft, ruff).
     #[serde(default)]
     pub tools: Vec<String>,
     /// Per-scanner, per-project wall-clock timeout in seconds (default 300). A

@@ -30,14 +30,23 @@ pub async fn run(
     let max_d = bounded_max_distance(params.max_distance);
     let limit = bounded_limit(params.limit);
 
-    let mut hits: Vec<(String, usize, f64)> = idx
-        .query(&params.query, max_d)
-        .into_iter()
-        .map(|(path, distance, _value)| {
-            let art = articulatory_distance_score(&params.query, &path);
-            (path, distance, art)
-        })
-        .collect();
+    let prefix_mode = params.prefix.unwrap_or(false);
+    // Prefix mode: O(|query|) exact path autocompletion from the persistent trie
+    // (distance 0 by construction). Edit mode (default): Damerau-Levenshtein.
+    let mut hits: Vec<(String, usize, f64)> = if prefix_mode {
+        idx.prefix(&params.query, limit)
+            .into_iter()
+            .map(|(path, _value)| (path, 0usize, 0.0f64))
+            .collect()
+    } else {
+        idx.query(&params.query, max_d)
+            .into_iter()
+            .map(|(path, distance, _value)| {
+                let art = articulatory_distance_score(&params.query, &path);
+                (path, distance, art)
+            })
+            .collect()
+    };
     hits.sort_by(|a, b| {
         a.1.cmp(&b.1)
             .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))

@@ -580,6 +580,29 @@ pub async fn fetch_bug_details(
 /// `negotiation_id` authorize `→verified` / `→deferred` respectively and are
 /// recorded in the history row.
 #[allow(clippy::too_many_arguments)]
+/// SQLSTATE classes that mark a *transient* failure: the same transaction,
+/// retried after a short backoff, may succeed. Hardening the hot tracker write
+/// path against these turns the DB-contention spikes — which surfaced to agents
+/// as opaque `internal` errors (the observed 18% failure rate on
+/// `work_item_set_status`, driven by the RC1 delete-storm saturating the DB) —
+/// into successful retries. Covers serialization / deadlock / lock-wait and the
+/// `statement_timeout` cancel, plus a pool-acquisition timeout.
+fn is_transient_db_error(e: &sqlx::Error) -> bool {
+    if matches!(e, sqlx::Error::PoolTimedOut) {
+        return true;
+    }
+    matches!(
+        e,
+        sqlx::Error::Database(db) if matches!(
+            db.code().as_deref(),
+            Some("40001")   // serialization_failure
+                | Some("40P01") // deadlock_detected
+                | Some("55P03") // lock_not_available
+                | Some("57014") // query_canceled (statement_timeout)
+        )
+    )
+}
+
 pub async fn set_work_item_status(
     pool: &PgPool,
     id: i64,
@@ -590,27 +613,59 @@ pub async fn set_work_item_status(
     evidence_id: Option<i64>,
     negotiation_id: Option<i64>,
 ) -> Result<WorkItemRow, WorkItemOpError> {
-    let mut tx = pool.begin().await?;
-    let res = set_work_item_status_in_tx(
-        &mut tx,
-        id,
-        to,
-        actor,
-        actor_id,
-        reason,
-        evidence_id,
-        negotiation_id,
-    )
-    .await;
+    // Bounded retry on transient DB contention (lock waits / statement_timeout /
+    // serialization). The WHOLE transaction is replayed — `set_work_item_status_in_tx`
+    // re-reads the row `FOR UPDATE` and re-checks the transition from the freshly
+    // observed status, so a retry is correct (it respects any concurrent change),
+    // not just hopeful, and no failed attempt leaves a partial history row (each
+    // rolls back). A terminal error (Transition / NotFound, or a non-transient DB
+    // error) returns immediately. Escalating fixed backoff; this is a low-QPS tool
+    // so jitter is unnecessary.
+    const MAX_ATTEMPTS: u32 = 3;
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        let mut tx = match pool.begin().await {
+            Ok(tx) => tx,
+            Err(e) if is_transient_db_error(&e) && attempt < MAX_ATTEMPTS => {
+                tokio::time::sleep(std::time::Duration::from_millis(20 * attempt as u64)).await;
+                continue;
+            }
+            Err(e) => return Err(WorkItemOpError::Db(e)),
+        };
 
-    match res {
-        Ok(updated) => {
-            tx.commit().await?;
-            Ok(updated)
-        }
-        Err(e) => {
-            let _ = tx.rollback().await;
-            Err(e)
+        let res = set_work_item_status_in_tx(
+            &mut tx,
+            id,
+            to,
+            actor,
+            actor_id,
+            reason,
+            evidence_id,
+            negotiation_id,
+        )
+        .await;
+
+        match res {
+            Ok(updated) => match tx.commit().await {
+                Ok(()) => return Ok(updated),
+                Err(e) if is_transient_db_error(&e) && attempt < MAX_ATTEMPTS => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20 * attempt as u64)).await;
+                    continue;
+                }
+                Err(e) => return Err(WorkItemOpError::Db(e)),
+            },
+            Err(e) => {
+                let _ = tx.rollback().await;
+                if let WorkItemOpError::Db(ref db_e) = e
+                    && is_transient_db_error(db_e)
+                    && attempt < MAX_ATTEMPTS
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20 * attempt as u64)).await;
+                    continue;
+                }
+                return Err(e);
+            }
         }
     }
 }
