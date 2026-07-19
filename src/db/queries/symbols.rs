@@ -873,6 +873,49 @@ pub async fn resolve_symbol_reference_targets(
     );
     let phase2 = run_resolution_phase(pool, project_id, &phase2_sql).await?;
 
+    // Phase 2.5: exact_via_binding (P7a). The callee name is bound in this file's
+    // import scope (`use foo::Bar` / `use foo::Bar as B`) to a qualified target;
+    // resolve that target to a UNIQUE in-project symbol. Because this runs BEFORE
+    // phase 3's project-wide `proj_counts`, a name that is ambiguous project-wide
+    // but unique in *this file's* import scope is resolved exactly here and never
+    // reaches the arbitrary-pick `bare_name_ambiguous` tier. `is_external = FALSE`
+    // excludes bindings to third-party/cross-project targets (those are handled by
+    // phase 3.7). The `n_cand = 1` window guard keeps only unambiguous matches;
+    // the `IS NULL` gate keeps it monotone (nothing already resolved is touched).
+    let phase25_sql = format!(
+        "WITH cand AS (
+             SELECT sr.id AS ref_id, fs.id AS sym_id, fs.file_id AS sym_file,
+                    fs.scope_path AS sym_path,
+                    COUNT(*) OVER (PARTITION BY sr.id) AS n_cand
+             FROM symbol_references sr
+             JOIN file_bindings b
+                   ON b.file_id = sr.source_file_id
+                  AND b.bound_name = sr.target_raw
+                  AND b.is_external = FALSE
+             JOIN file_symbols fs
+                   ON fs.name = split_part(b.target_raw, '::', -1)
+                  AND (fs.scope_path = b.target_path OR fs.scope_path = b.target_raw)
+             WHERE sr.resolution_kind IS NULL
+               AND EXISTS (
+                   SELECT 1 FROM indexed_files f
+                    WHERE f.id = sr.source_file_id AND f.project_id = $1
+               )
+         )
+         UPDATE symbol_references sr
+            SET target_symbol_id = c.sym_id,
+                target_file_id = c.sym_file,
+                target_path = c.sym_path,
+                resolution_kind = '{kind}',
+                resolution_confidence = {conf}
+           FROM cand c
+          WHERE c.ref_id = sr.id
+            AND c.n_cand = 1
+            AND sr.resolution_kind IS NULL",
+        kind = ResolutionKind::ExactViaBinding.as_db_str(),
+        conf = ResolutionKind::ExactViaBinding.confidence(),
+    );
+    let phase25 = run_resolution_phase(pool, project_id, &phase25_sql).await?;
+
     // Phase 3: bare-name match within the project, now CONFIDENCE-GRADED by
     // ambiguity (graph-roadmap Phase 4.1). The legacy single 0.5 tier matched
     // ANY same-name symbol and picked one arbitrarily, fabricating edges that
@@ -933,6 +976,36 @@ pub async fn resolve_symbol_reference_targets(
     );
     let phase3 = run_resolution_phase(pool, project_id, &phase3_sql).await?;
 
+    // Phase 3.7: external (P7a). The callee is bound to something demonstrably
+    // OUTSIDE this project — a POSITIVE property of the binding computed once at
+    // extraction (`is_external`: the import root is a third-party/stdlib crate,
+    // i.e. not an in-workspace crate; or `target_project_id`: it resolves to
+    // another indexed project). Record it as a retained `external` edge instead of
+    // dropping it as `unresolved`, so `use tokio::spawn; spawn(...)` shows up as an
+    // external dependency edge. This runs BEFORE phase 4, and its predicate is
+    // POSITIVE evidence only — a genuine intra-project resolver gap (callee bound
+    // to nothing, or bound to an in-project target the extractor simply missed)
+    // has no `is_external`/`target_project_id` and correctly falls through to
+    // phase 4's `unresolved`. That is the never-mislabel guarantee (§6.5).
+    let phase37_sql = format!(
+        "UPDATE symbol_references sr
+            SET resolution_kind = '{kind}',
+                resolution_confidence = {conf},
+                target_path = b.target_raw
+           FROM file_bindings b
+          WHERE sr.resolution_kind IS NULL
+            AND b.file_id = sr.source_file_id
+            AND b.bound_name = sr.target_raw
+            AND (b.is_external = TRUE OR b.target_project_id IS NOT NULL)
+            AND EXISTS (
+                SELECT 1 FROM indexed_files f
+                 WHERE f.id = sr.source_file_id AND f.project_id = $1
+            )",
+        kind = ResolutionKind::External.as_db_str(),
+        conf = ResolutionKind::External.confidence(),
+    );
+    let phase37 = run_resolution_phase(pool, project_id, &phase37_sql).await?;
+
     // Phase 4: anything still unresolved within the project's references is
     // marked `unresolved` so tools can distinguish "we tried" from "not yet
     // processed".
@@ -949,7 +1022,7 @@ pub async fn resolve_symbol_reference_targets(
     );
     let phase4 = run_resolution_phase(pool, project_id, &phase4_sql).await?;
 
-    Ok(phase1 + phase2 + phase3 + phase4)
+    Ok(phase1 + phase2 + phase25 + phase3 + phase37 + phase4)
 }
 
 /// Read the symbol-extraction watermark for a project.
@@ -1350,6 +1423,71 @@ pub async fn replace_file_occurrences(
     Ok((rows.len() as u64, dropped))
 }
 
+/// Replace all `file_bindings` rows for one file with `bindings` (P7a):
+/// delete-then-bulk-insert, exactly like [`replace_file_occurrences`]. The
+/// resolver reads these back (phase 2.5 `exact_via_binding`, phase 3.7
+/// `external`). `is_external` / `target_project_id` carry the positive external
+/// evidence the caller computed from the crate layout (§6.5). FK-drift discipline
+/// (memory: long-running jobs): the DELETE is by `file_id` and the CASCADE handles
+/// a file vanishing mid-run; the bulk INSERT is guarded by `WHERE EXISTS` on the
+/// file so a concurrent delete can't orphan a row.
+pub async fn replace_file_bindings(
+    pool: &PgPool,
+    file_id: i64,
+    bindings: &[crate::parsing::symbols::FileBinding],
+) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '15s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM file_bindings WHERE file_id = $1")
+        .bind(file_id)
+        .execute(&mut *tx)
+        .await?;
+    if bindings.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
+    let bound_names: Vec<&str> = bindings.iter().map(|b| b.bound_name.as_str()).collect();
+    let target_raws: Vec<&str> = bindings.iter().map(|b| b.target_raw.as_str()).collect();
+    let kinds: Vec<&str> = bindings
+        .iter()
+        .map(|b| b.binding_kind.as_db_str())
+        .collect();
+    let target_paths: Vec<Option<&str>> =
+        bindings.iter().map(|b| b.target_path.as_deref()).collect();
+    let scope_paths: Vec<Option<&str>> = bindings.iter().map(|b| b.scope_path.as_deref()).collect();
+    let scope_depths: Vec<Option<i32>> = bindings.iter().map(|b| b.scope_depth).collect();
+    let source_lines: Vec<i32> = bindings.iter().map(|b| b.source_line).collect();
+    let is_externals: Vec<bool> = bindings.iter().map(|b| b.is_external).collect();
+    let target_pids: Vec<Option<i32>> = bindings.iter().map(|b| b.target_project_id).collect();
+    sqlx::query(
+        "INSERT INTO file_bindings
+            (file_id, bound_name, target_raw, binding_kind, target_path,
+             scope_path, scope_depth, source_line, is_external, target_project_id)
+         SELECT $1, * FROM UNNEST(
+             $2::text[], $3::text[], $4::text[], $5::text[],
+             $6::text[], $7::int[], $8::int[], $9::bool[], $10::int[]
+         )
+         WHERE EXISTS (SELECT 1 FROM indexed_files WHERE id = $1)
+         ON CONFLICT (file_id, bound_name, source_line, binding_kind) DO NOTHING",
+    )
+    .bind(file_id)
+    .bind(&bound_names)
+    .bind(&target_raws)
+    .bind(&kinds)
+    .bind(&target_paths)
+    .bind(&scope_paths)
+    .bind(&scope_depths)
+    .bind(&source_lines)
+    .bind(&is_externals)
+    .bind(&target_pids)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(bindings.len() as u64)
+}
+
 /// Per-project distribution of `symbol_references.resolution_kind` — a proxy for
 /// call-graph precision that `orient` surfaces so an agent can gauge how far to
 /// trust graph-shaped answers (`change_impact_analysis`, `dead_code_reachability`,
@@ -1385,6 +1523,7 @@ pub async fn call_graph_precision(pool: &PgPool, project_id: i32) -> serde_json:
     };
     let exact = count_of(RK::ExactInFile)
         + count_of(RK::ExactViaImport)
+        + count_of(RK::ExactViaBinding)
         + count_of(RK::BareNameUnique)
         + count_of(RK::External);
     let ambiguous = count_of(RK::BareNameAmbiguous);

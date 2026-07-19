@@ -231,7 +231,7 @@ pub async fn tool_change_impact_analysis(
                      JOIN indexed_files f ON f.id = fs.file_id
                      WHERE sr.target_symbol_id = $1
                        AND sr.source_symbol_id IS NOT NULL
-                       AND sr.resolution_kind IN ('exact_in_file', 'exact_via_import')
+                       AND sr.resolution_kind IN ('exact_in_file', 'exact_via_import', 'exact_via_binding')
                        AND f.project_id = $2",
                 )
                 .bind(sid)

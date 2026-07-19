@@ -170,6 +170,7 @@ mod oracle_work_item_claim;
 mod oracle_work_item_tree;
 mod oracle_work_summary;
 mod oracle_workspace_rollup;
+mod p7a_resolver;
 mod phonetic_naming_consistency_articulatory;
 mod phonetic_pipeline_search;
 mod phonetic_rules_per_project;

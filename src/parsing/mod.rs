@@ -20,6 +20,7 @@
 //! the `symbol-extraction` cron job.
 
 pub mod backend;
+pub mod binding_kind;
 pub mod c_cpp;
 pub mod clojure;
 pub mod complexity;

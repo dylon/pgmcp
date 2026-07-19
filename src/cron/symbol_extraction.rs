@@ -271,6 +271,20 @@ async fn extract_project_symbols(
     let file_ids: Vec<i64> = metas.iter().map(|m| m.file_id).collect();
     let mut counters = ProjectExtractionStats::default();
 
+    // P7a: build the (Rust) import classifier ONCE per project — it reads the
+    // Cargo crate layout, so amortize it across the whole file batch. Used to
+    // stamp `is_external` on Rust files' import bindings (§6.5). `None` if the
+    // project path is unknown; a non-Cargo project yields an empty own-idents set
+    // (still safe — only Rust files are classified in `extract_and_persist_file`).
+    let project_path: Option<String> =
+        sqlx::query_scalar("SELECT path FROM projects WHERE id = $1")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await?;
+    let classifier = project_path
+        .as_deref()
+        .map(ImportClassifier::build_for_project);
+
     // F1 — watermark resilience. Track the smallest `modified_at` among SKIPPED
     // files (disk hash-mismatch / IO error / parse failure) so the watermark is
     // never advanced past a file we failed to extract (which would strand it
@@ -377,7 +391,15 @@ async fn extract_project_symbols(
                 },
             };
 
-            match extract_and_persist_file(pool, file.file_id, &file.language, content, stats).await
+            match extract_and_persist_file(
+                pool,
+                file.file_id,
+                &file.language,
+                content,
+                stats,
+                classifier.as_ref(),
+            )
+            .await
             {
                 Ok((s, r)) => {
                     counters.files_processed += 1;
@@ -489,6 +511,32 @@ fn imports_as_references(
 }
 
 #[cfg(test)]
+mod classifier_tests {
+    use super::ImportClassifier;
+
+    #[test]
+    fn classify_marks_only_out_of_project_roots_external() {
+        let cls = ImportClassifier {
+            own_idents: ["mycrate", "sibling_crate"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        };
+        // Lexical-scope keywords → internal.
+        assert_eq!(cls.classify("crate::foo::Bar"), (false, None));
+        assert_eq!(cls.classify("self::x"), (false, None));
+        assert_eq!(cls.classify("super::y"), (false, None));
+        // Own crate + sibling workspace crate → internal (never mislabeled).
+        assert_eq!(cls.classify("mycrate::a::B"), (false, None));
+        assert_eq!(cls.classify("sibling_crate::Foo"), (false, None));
+        // Third-party / stdlib → external (positive evidence).
+        assert_eq!(cls.classify("tokio::spawn"), (true, None));
+        assert_eq!(cls.classify("std::fs::File"), (true, None));
+        assert_eq!(cls.classify("serde::Serialize"), (true, None));
+    }
+}
+
+#[cfg(test)]
 mod import_ref_tests {
     use super::imports_as_references;
     use crate::parsing::LanguageRegistry;
@@ -588,12 +636,55 @@ fn fold_sync_effects(
     }
 }
 
+/// Positive external-classification for a project's import bindings (P7a §6.5).
+///
+/// Built once per project from its Cargo `CrateLayout`, so it knows the project's
+/// OWN crate idents (including sibling workspace crates). An import root that is
+/// neither a lexical-scope keyword (`crate`/`super`/`self`) nor one of the
+/// project's own crates is **out-of-project** — a third-party/stdlib dependency
+/// (`std`, `tokio`, `serde`) or a cross-project crate — and is classified
+/// `is_external`. Everything else is internal. This is **positive evidence**: a
+/// genuine intra-project resolver gap (a callee bound to an OWN crate that the
+/// extractor simply missed) has an own-crate root and stays internal, so the
+/// resolver's phase 3.7 never mislabels it as external (the never-mislabel
+/// guarantee). Rust-only by construction (Cargo layout); non-Rust files are not
+/// classified — their bindings keep `is_external = false` and their unresolved
+/// calls stay `unresolved`, never falsely `external`.
+///
+/// The precise cross-project `target_project_id` linkage (distinguishing an
+/// in-workspace cross-project crate from a true third-party one) needs the full
+/// `WorkspaceCrateMap`; it is a documented refinement — for now both surface as a
+/// retained `external` edge (strictly better than being dropped as `unresolved`).
+struct ImportClassifier {
+    own_idents: std::collections::HashSet<String>,
+}
+
+impl ImportClassifier {
+    fn build_for_project(project_root: &str) -> Self {
+        let layout = crate::graph::cargo_layout::CrateLayout::build_for_project(project_root);
+        let own_idents = layout.entries().map(|(i, _)| i.to_string()).collect();
+        Self { own_idents }
+    }
+
+    /// `(is_external, target_project_id)` for an import's `target_raw`.
+    fn classify(&self, target_raw: &str) -> (bool, Option<i32>) {
+        let root = target_raw
+            .split(|c| c == ':' || c == '.' || c == '/')
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        let internal =
+            root.is_empty() || matches!(root, "crate" | "super" | "self") || self.own_idents.contains(root);
+        (!internal, None)
+    }
+}
+
 async fn extract_and_persist_file(
     pool: &PgPool,
     file_id: i64,
     language: &str,
     content: &str,
     stats: &Arc<StatsTracker>,
+    classifier: Option<&ImportClassifier>,
 ) -> Result<(u64, u64), sqlx::Error> {
     let backend = match LanguageRegistry::for_language(language) {
         Some(b) => b,
@@ -625,7 +716,17 @@ async fn extract_and_persist_file(
     // `source_file_id` is a placeholder — `bulk_insert_symbol_references` uses
     // the `file_id` argument. Backend-agnostic: every language's
     // `extract_imports` now contributes.
-    references.extend(imports_as_references(backend.extract_imports(content)));
+    let imports = backend.extract_imports(content);
+    // P7a: lower each import to a `file_bindings` row (alias→bound_name) so the
+    // resolver can resolve an aliased/scoped callee exactly and classify external
+    // targets. Built from the SAME imports; external classification (Rust-only)
+    // is applied below just before persistence. Preallocated.
+    let mut bindings: Vec<crate::parsing::symbols::FileBinding> =
+        Vec::with_capacity(imports.len());
+    for imp in &imports {
+        bindings.push(imp.to_binding());
+    }
+    references.extend(imports_as_references(imports));
 
     if symbols.is_empty() && references.is_empty() {
         // Nothing to persist; still scrub stale rows for this file.
@@ -649,6 +750,8 @@ async fn extract_and_persist_file(
         // Scrub stale occurrences too (the file_symbols FK is ON DELETE SET
         // NULL, so it nulls enclosing/target but does not remove the rows).
         queries::replace_file_occurrences(pool, file_id, &[]).await?;
+        // P7a: scrub stale import bindings for a now-empty file.
+        queries::replace_file_bindings(pool, file_id, &[]).await?;
         return Ok((0, 0));
     }
 
@@ -823,6 +926,23 @@ async fn extract_and_persist_file(
             );
         }
     }
+
+    // P7a: classify (Rust-only) + persist this file's import bindings. External
+    // classification applies only to Rust files (the classifier is a Cargo crate
+    // layout); other languages keep `is_external = false`, so their unresolved
+    // calls stay `unresolved` — never falsely `external`. The bindings themselves
+    // (bound_name → target_raw) are language-agnostic and feed the resolver's
+    // exact-via-binding phase for every language.
+    if language == "rust" {
+        if let Some(cls) = classifier {
+            for b in bindings.iter_mut() {
+                let (is_external, target_project_id) = cls.classify(&b.target_raw);
+                b.is_external = is_external;
+                b.target_project_id = target_project_id;
+            }
+        }
+    }
+    queries::replace_file_bindings(pool, file_id, &bindings).await?;
 
     // Temporal effect-drift (v15): diff the freshly-extracted effect sets
     // against the pre-extraction snapshot and append gained/lost transitions.

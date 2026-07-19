@@ -94,6 +94,8 @@ mod v73_backfill_content_recoverable;
 mod v74_purge_notification_prompts;
 mod v75_chunk_summary;
 mod v76_diskann_ann;
+mod v77_file_bindings;
+mod v78_resolution_kind_exact_via_binding;
 mod v7_cge_orphan_cleanup;
 mod v8_csm_protocols;
 mod v9_quality_report_history;
@@ -3132,6 +3134,30 @@ pub async fn run_migrations(
         v76_diskann_ann::DISKANN_ANN,
         v76_diskann_ann::DISKANN_ANN_NAME,
         || v76_diskann_ann::apply(pool),
+    )
+    .await?;
+
+    // Step 77 — `file_bindings` table: per-file import-scope bindings the resolver
+    // uses to resolve aliased callees + classify external targets (P7a).
+    // See `src/db/migrations/v77_file_bindings.rs`.
+    // ================================================================
+    apply_step(
+        pool,
+        v77_file_bindings::FILE_BINDINGS,
+        v77_file_bindings::FILE_BINDINGS_NAME,
+        || v77_file_bindings::apply(pool),
+    )
+    .await?;
+
+    // Step 78 — re-issue chk_symbol_refs_resolution_kind for the widened
+    // vocabulary that adds `exact_via_binding` (P7a). Never edit v14.
+    // See `src/db/migrations/v78_resolution_kind_exact_via_binding.rs`.
+    // ================================================================
+    apply_step(
+        pool,
+        v78_resolution_kind_exact_via_binding::RESOLUTION_KIND_EXACT_VIA_BINDING,
+        v78_resolution_kind_exact_via_binding::RESOLUTION_KIND_EXACT_VIA_BINDING_NAME,
+        || v78_resolution_kind_exact_via_binding::apply(pool),
     )
     .await?;
 

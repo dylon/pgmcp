@@ -342,6 +342,83 @@ pub struct Import {
     pub alias: Option<String>,
 }
 
+/// A name bound in a file's import scope, lowered from an [`Import`] for
+/// persistence into `file_bindings` (P7a). The resolver reads these back to
+/// resolve a bare callee to the qualified target its `use`/`import` names —
+/// turning a name that is ambiguous project-wide into an *exact* resolution when
+/// the file's import scope disambiguates it (`exact_via_binding`), and to emit
+/// `external` for a demonstrably third-party/cross-project target instead of
+/// dropping it. `is_external` / `target_project_id` are **positive external
+/// evidence** filled in by the extraction cron (§6.5); they default to
+/// not-external here so a genuine intra-project resolver gap is never mislabeled.
+#[derive(Debug, Clone)]
+pub struct FileBinding {
+    pub bound_name: String,
+    pub target_raw: String,
+    pub binding_kind: crate::parsing::binding_kind::BindingKind,
+    pub target_path: Option<String>,
+    pub scope_path: Option<String>,
+    pub scope_depth: Option<i32>,
+    pub source_line: i32,
+    pub is_external: bool,
+    pub target_project_id: Option<i32>,
+}
+
+impl Import {
+    /// Lower an import to a [`FileBinding`]. Language-agnostic: the bound name is
+    /// the alias if present, else the last path segment (split on `::` / `.` /
+    /// `/`), or `*` for a glob. External classification is applied later by the
+    /// extraction cron (needs the crate layout); `is_external` defaults false.
+    pub fn to_binding(&self) -> FileBinding {
+        use crate::parsing::binding_kind::BindingKind;
+        let is_glob = self.target_raw.ends_with('*')
+            || self.target_raw.ends_with("::*")
+            || self.target_raw.ends_with(".*");
+        let bound_name = if let Some(a) = self.alias.as_deref().filter(|a| !a.is_empty()) {
+            a.to_string()
+        } else if is_glob {
+            "*".to_string()
+        } else {
+            last_path_segment(&self.target_raw)
+        };
+        let binding_kind = if self.alias.as_deref().is_some_and(|a| !a.is_empty()) {
+            BindingKind::UseAlias
+        } else if is_glob {
+            BindingKind::GlobImport
+        } else {
+            BindingKind::Import
+        };
+        FileBinding {
+            bound_name,
+            target_raw: self.target_raw.clone(),
+            binding_kind,
+            target_path: None,
+            scope_path: None,
+            scope_depth: None,
+            source_line: self.source_line as i32,
+            is_external: false,
+            target_project_id: None,
+        }
+    }
+}
+
+/// Last path segment of a qualified import path, split on `::` (Rust), `.`
+/// (Python/JS/Java), or `/` (JS specifiers). Trailing `*`/`::*`/`.*` (a glob) and
+/// empty segments are ignored; falls back to the whole string when there is no
+/// separator.
+fn last_path_segment(path: &str) -> String {
+    let trimmed = path
+        .trim_end_matches('*')
+        .trim_end_matches(':')
+        .trim_end_matches('.')
+        .trim_end_matches('/');
+    trimmed
+        .rsplit(|c| c == ':' || c == '.' || c == '/')
+        .find(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
 /// What kind of cross-symbol edge this reference is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -706,5 +783,53 @@ mod tests {
             Some("crate::auth::authenticate")
         );
         assert_eq!(parsed.scope_depth, Some(2));
+    }
+
+    #[test]
+    fn last_path_segment_handles_separators_and_globs() {
+        assert_eq!(last_path_segment("foo::bar::Baz"), "Baz");
+        assert_eq!(last_path_segment("foo.bar.baz"), "baz");
+        assert_eq!(last_path_segment("foo/bar/baz"), "baz");
+        assert_eq!(last_path_segment("Bare"), "Bare");
+        assert_eq!(last_path_segment("foo::bar::*"), "bar");
+        assert_eq!(last_path_segment("foo::*"), "foo");
+    }
+
+    #[test]
+    fn to_binding_lowers_alias_glob_and_plain() {
+        use crate::parsing::binding_kind::BindingKind;
+
+        // Aliased use → UseAlias, bound_name = alias.
+        let aliased = Import {
+            target_raw: "foo::Bar".into(),
+            source_line: 3,
+            alias: Some("B".into()),
+        }
+        .to_binding();
+        assert_eq!(aliased.bound_name, "B");
+        assert_eq!(aliased.target_raw, "foo::Bar");
+        assert_eq!(aliased.binding_kind, BindingKind::UseAlias);
+        assert_eq!(aliased.source_line, 3);
+        assert!(!aliased.is_external);
+
+        // Plain use → Import, bound_name = last segment.
+        let plain = Import {
+            target_raw: "foo::Bar".into(),
+            source_line: 1,
+            alias: None,
+        }
+        .to_binding();
+        assert_eq!(plain.bound_name, "Bar");
+        assert_eq!(plain.binding_kind, BindingKind::Import);
+
+        // Glob → GlobImport, bound_name = "*".
+        let glob = Import {
+            target_raw: "foo::*".into(),
+            source_line: 2,
+            alias: None,
+        }
+        .to_binding();
+        assert_eq!(glob.bound_name, "*");
+        assert_eq!(glob.binding_kind, BindingKind::GlobImport);
     }
 }

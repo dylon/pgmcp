@@ -28,6 +28,13 @@ pub enum ResolutionKind {
     /// `target_raw` resolves through an `import` edge to a symbol in another
     /// file within the project (confidence 0.95).
     ExactViaImport,
+    /// `target_raw` is a name bound in this file's import scope (`use foo::Bar`
+    /// / `use foo::Bar as B`) to a qualified target that resolves to exactly one
+    /// in-project symbol — so a name that is ambiguous project-wide is resolved
+    /// *exactly* by its import scope (confidence 0.9). Distinct from
+    /// `ExactViaImport` (which matches a name in an imported *file*): this is
+    /// resolution *because a use-binding disambiguated the callee* (P7a).
+    ExactViaBinding,
     /// Bare-name match with exactly one project-wide candidate — almost
     /// certainly correct (confidence 0.7).
     BareNameUnique,
@@ -49,6 +56,7 @@ impl ResolutionKind {
     pub const ALL: &'static [ResolutionKind] = &[
         Self::ExactInFile,
         Self::ExactViaImport,
+        Self::ExactViaBinding,
         Self::BareNameUnique,
         Self::BareNameAmbiguous,
         Self::External,
@@ -60,6 +68,7 @@ impl ResolutionKind {
         match self {
             Self::ExactInFile => "exact_in_file",
             Self::ExactViaImport => "exact_via_import",
+            Self::ExactViaBinding => "exact_via_binding",
             Self::BareNameUnique => "bare_name_unique",
             Self::BareNameAmbiguous => "bare_name_ambiguous",
             Self::External => "external",
@@ -84,6 +93,7 @@ impl ResolutionKind {
         match self {
             Self::ExactInFile => 1.0,
             Self::ExactViaImport => 0.95,
+            Self::ExactViaBinding => 0.9,
             Self::BareNameUnique => 0.7,
             Self::BareNameAmbiguous => 0.3,
             Self::External | Self::Unresolved => 0.0,
@@ -113,6 +123,7 @@ mod tests {
         let expected: HashSet<&str> = [
             "exact_in_file",
             "exact_via_import",
+            "exact_via_binding",
             "bare_name_unique",
             "bare_name_ambiguous",
             "external",
@@ -123,12 +134,13 @@ mod tests {
         assert_eq!(
             got, expected,
             "ResolutionKind vocabulary drifted from pinned set — update the \
-             v14_resolution_kind_vocab CHECK and resolve_symbol_reference_targets together"
+             latest resolution_kind CHECK migration (v78) and \
+             resolve_symbol_reference_targets together"
         );
-        assert_eq!(ResolutionKind::ALL.len(), 6);
+        assert_eq!(ResolutionKind::ALL.len(), 7);
         assert_eq!(
             got.len(),
-            6,
+            7,
             "duplicate as_db_str() value in ResolutionKind"
         );
     }
@@ -171,6 +183,10 @@ mod tests {
         );
         assert!(
             ResolutionKind::ExactViaImport.confidence()
+                > ResolutionKind::ExactViaBinding.confidence()
+        );
+        assert!(
+            ResolutionKind::ExactViaBinding.confidence()
                 > ResolutionKind::BareNameUnique.confidence()
         );
         assert!(

@@ -77,7 +77,7 @@ pub async fn forward_reachability(
          FROM symbol_references
          WHERE source_symbol_id IS NOT NULL
            AND target_symbol_id IS NOT NULL
-           AND resolution_kind IN ('exact_in_file', 'exact_via_import')",
+           AND resolution_kind IN ('exact_in_file', 'exact_via_import', 'exact_via_binding')",
     )
     .fetch_all(pool)
     .await?;
@@ -99,7 +99,7 @@ pub async fn reverse_reachability(
          FROM symbol_references
          WHERE source_symbol_id IS NOT NULL
            AND target_symbol_id IS NOT NULL
-           AND resolution_kind IN ('exact_in_file', 'exact_via_import')",
+           AND resolution_kind IN ('exact_in_file', 'exact_via_import', 'exact_via_binding')",
     )
     .fetch_all(pool)
     .await?;
