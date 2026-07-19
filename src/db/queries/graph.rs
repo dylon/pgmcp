@@ -243,6 +243,46 @@ pub async fn list_function_nodes_for_project(
     .await
 }
 
+/// Like [`FunctionNodeRow`] but carrying the symbol's `[start_line, end_line]`
+/// span — the anchor P7c's CPG summarizer needs to join a `file_symbols` row to
+/// the enclosing `libcpg` `Function` node (`crate::cpg::anchor::function_node`).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct FunctionNodeRangeRow {
+    pub symbol_id: i64,
+    pub file_id: i64,
+    pub name: String,
+    pub relative_path: String,
+    pub language: String,
+    pub start_line: i32,
+    pub end_line: i32,
+    pub parent_id: Option<i64>,
+}
+
+/// Fetch every function symbol in a project *with its line span* (P7c). Identical
+/// to [`list_function_nodes_for_project`] plus `fs.start_line, fs.end_line`; a
+/// sibling query so existing callers of the ranged-free variant are undisturbed.
+pub async fn list_function_nodes_with_ranges_for_project(
+    pool: &PgPool,
+    project_id: i32,
+) -> Result<Vec<FunctionNodeRangeRow>, sqlx::Error> {
+    sqlx::query_as::<_, FunctionNodeRangeRow>(
+        "SELECT fs.id as symbol_id,
+                fs.file_id,
+                fs.name,
+                f.relative_path,
+                f.language,
+                fs.start_line,
+                fs.end_line,
+                fs.parent_id
+         FROM file_symbols fs
+         JOIN indexed_files f ON fs.file_id = f.id
+         WHERE f.project_id = $1 AND fs.kind = 'function'",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await
+}
+
 /// One raw call edge for the call-graph cron — sourced from `symbol_references`
 /// rows where `ref_kind='call'` and the source is inside a known function.
 #[derive(Debug, Clone, sqlx::FromRow)]

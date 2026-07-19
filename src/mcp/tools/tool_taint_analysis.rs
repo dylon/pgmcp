@@ -21,8 +21,10 @@ use std::sync::atomic::Ordering;
 use futures::TryStreamExt;
 
 use crate::code_analysis::taint_dataflow::{TaintFinding, analyze_function};
-use crate::code_analysis::taint_interproc::{InterprocFinding, analyze_file};
+use crate::code_analysis::taint_interproc::{InterprocFinding, analyze_file, analyze_project};
+use crate::code_analysis::taint_spec::TaintSpec;
 use crate::context::SystemContext;
+use crate::cpg::CpgService;
 use crate::mcp::server::TaintAnalysisParams;
 use crate::mcp::tools::sema_helpers::effects::symbols_with_any_effect_limited;
 use crate::mcp::tools::sota_helpers::{json_result, pool_or_err, project_id_or_err};
@@ -191,6 +193,66 @@ pub async fn tool_taint_analysis(
         })
         .collect();
 
+    // Whole-project IFDS (scope="project"): additive `cross_file_findings` over
+    // the CPG + resolved call graph. Default "file" preserves today's behavior
+    // and cost. A project-scope failure degrades gracefully (ADR-021: error!),
+    // preserving the file-scope findings above rather than failing the tool.
+    let scope = params
+        .scope
+        .as_deref()
+        .unwrap_or("file")
+        .trim()
+        .to_ascii_lowercase();
+    let mut cross_file_findings: Vec<serde_json::Value> = Vec::new();
+    let mut cross_file_note: Option<String> = None;
+    if scope == "project" {
+        let mut spec = TaintSpec::default();
+        if let Some(mc) = params.min_confidence {
+            spec.min_conf = mc;
+        }
+        match analyze_project(pool, &CpgService, project_id, &spec, limit).await {
+            Ok(findings) => {
+                cross_file_findings = findings
+                    .iter()
+                    .map(|f| {
+                        json!({
+                            "caller_symbol_id": f.caller_symbol_id,
+                            "caller": f.caller,
+                            "caller_file": f.caller_file,
+                            "source_kind": f.source_kind,
+                            "source_line": f.source_line,
+                            "call_line": f.call_line,
+                            "callee_symbol_id": f.callee_symbol_id,
+                            "callee": f.callee,
+                            "callee_file": f.callee_file,
+                            "callee_project": f.callee_project,
+                            "param_index": f.param_index,
+                            "sink_kind": f.sink_kind,
+                            "sink_line": f.sink_line,
+                            "witness": f.witness.iter().map(|h| json!({
+                                "symbol": h.symbol, "file": h.file, "line": h.line,
+                            })).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                if cross_file_findings.is_empty() {
+                    cross_file_note = Some(
+                        "No cross-file taint flows found (or no Rust CPG-backed callers). \
+                         Parsed-code def-use sharpens as the libcpg DFG enrichment lands."
+                            .to_string(),
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "project-scope taint analysis failed; \
+                    returning file-scope findings only");
+                cross_file_note = Some(format!(
+                    "project-scope analysis failed: {e}; file-scope results stand"
+                ));
+            }
+        }
+    }
+
     // Regex source/sink co-occurrence for languages without a def-use backend.
     let source_re = Regex::new(
         r"(?m)\b(req\.body|req\.params|req\.query|request\.json|request\.form|request\.args|argv|env::var|std::env::var|getenv|input\(\)|stdin)\b",
@@ -263,10 +325,13 @@ pub async fn tool_taint_analysis(
 
     json_result(&json!({
         "project": project,
+        "scope": scope,
         "limit": limit,
         "effect_symbol_limit": effect_symbol_limit,
         "dataflow_findings": dataflow_findings,
         "interprocedural_findings": interprocedural_findings,
+        "cross_file_findings": cross_file_findings,
+        "cross_file_note": cross_file_note,
         "heuristic_findings": heuristic_findings,
         "io_effect_symbols": io_symbols,
         "guidance": "`dataflow_findings` are REAL intraprocedural source→sink flows (Rust): a value from a \
@@ -275,8 +340,13 @@ pub async fn tool_taint_analysis(
             this ACROSS function boundaries within a file: a source-tainted argument reaches a sink inside a \
             called helper (via the callee's param→sink summary, bounded IFDS) — `caller` passes the tainted arg \
             at `call_line` into `callee` param `param_index`, which routes it to a `sink_kind` sink. \
-            `heuristic_findings` are the older regex source/sink *co-occurrence* in one file (languages without a \
-            def-use backend yet): review candidates, not confirmed flows. `io_effect_symbols` lists symbols \
-            carrying network/filesystem/database/crypto effects."
+            `cross_file_findings` (P7c, only when `scope=\"project\"`) are WHOLE-PROJECT interprocedural flows: \
+            IFDS over P7b's Code Property Graph (SSA-grade def-use) + P7a's resolved call graph, so a source in \
+            one file reaches a sink in ANOTHER file through the call graph — each carries the caller/callee \
+            `file:line`, `param_index`, `sink_kind`, and a `witness` chain; `callee_symbol_id = -1` marks an \
+            opaque/external callee modeled by the configurable taint spec. `scope=\"file\"` (default) preserves \
+            the within-file behavior and cost. `heuristic_findings` are the older regex source/sink \
+            *co-occurrence* in one file (languages without a def-use backend yet): review candidates, not \
+            confirmed flows. `io_effect_symbols` lists symbols carrying network/filesystem/database/crypto effects."
     }))
 }

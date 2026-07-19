@@ -400,6 +400,16 @@ pub struct TaintAnalysisParams {
     pub project: String,
     #[schemars(description = "Max findings (default: 30)")]
     pub limit: Option<i32>,
+    #[schemars(
+        description = "Analysis scope: \"file\" (within-file interproc, default) or \"project\" \
+            (whole-project IFDS across the resolved call graph, adding `cross_file_findings`)"
+    )]
+    pub scope: Option<String>,
+    #[schemars(
+        description = "Min call-edge resolution confidence for the project spine (default 0.7); \
+            only consulted when scope=\"project\""
+    )]
+    pub min_confidence: Option<f32>,
 }
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SecretDetectionParams {
