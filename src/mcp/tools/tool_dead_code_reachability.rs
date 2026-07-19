@@ -100,6 +100,18 @@ pub async fn tool_dead_code_reachability(
     // modeled correctly. Bare-name-resolved edges are admitted only
     // when explicitly opted in via params.include_bare_name (default
     // false) — keeps the dead-code report's false-positive rate low.
+    //
+    // The bare-name tier is BOTH graded kinds `bare_name_unique` (0.7) and
+    // `bare_name_ambiguous` (0.3). The v14 migration split the single legacy
+    // `bare_name_in_project` value into these two and UPDATEd every old row to
+    // NULL, so the pre-v14 predicate this replaced (`= 'bare_name_in_project'`)
+    // matched ZERO rows — the `include_bare_name` toggle was silently dead,
+    // admitting no extra edges and leaving symbols reached only via a bare-name
+    // call falsely flagged dead even when the caller opted in. Admitting both
+    // tiers restores the toggle's documented behavior. Dead-code detection is
+    // conservative in the safe direction: MORE edges → fewer false "dead"
+    // verdicts, at the cost of possibly missing some genuinely-dead code — which
+    // is exactly what opting into lower-confidence edges should trade.
     let edges: Vec<(i64, i64)> = sqlx::query_as::<_, (i64, i64)>(
         "SELECT sr.source_symbol_id, sr.target_symbol_id
          FROM symbol_references sr
@@ -118,7 +130,7 @@ pub async fn tool_dead_code_reachability(
            AND (sr.target_file_id IS NULL OR sr.target_file_id = ts.file_id)
            AND (
                 sr.resolution_kind IN ('exact_in_file', 'exact_via_import')
-                OR ($2::bool AND sr.resolution_kind = 'bare_name_in_project')
+                OR ($2::bool AND sr.resolution_kind IN ('bare_name_unique', 'bare_name_ambiguous'))
            )",
     )
     .bind(project_id)

@@ -27,7 +27,9 @@ async fn insert_call(
 ) {
     let confidence = match resolution_kind {
         "exact_in_file" | "exact_via_import" => 1.0_f32,
-        "bare_name_in_project" => 0.5_f32,
+        // Post-v14 graded bare-name tiers (see ResolutionKind::confidence).
+        "bare_name_unique" => 0.7_f32,
+        "bare_name_ambiguous" => 0.3_f32,
         _ => 0.0_f32,
     };
     sqlx::query(
@@ -95,16 +97,7 @@ async fn dead_code_reachability_rejects_stale_edges_and_clamps_limit() {
         "exact_in_file",
     )
     .await;
-    insert_call(
-        pool,
-        file,
-        root,
-        via_bare,
-        "via_bare",
-        21,
-        "bare_name_in_project",
-    )
-    .await;
+    insert_call(pool, file, root, via_bare, "via_bare", 21, "bare_name_unique").await;
 
     // Two stale rows that previously allowed BFS to walk out through another
     // project's symbol and back into this project, incorrectly hiding `dead`.
@@ -175,16 +168,7 @@ async fn dead_code_reachability_include_flags_are_exact() {
         "exact_in_file",
     )
     .await;
-    insert_call(
-        pool,
-        file,
-        root,
-        bare_only,
-        "bare_only",
-        11,
-        "bare_name_in_project",
-    )
-    .await;
+    insert_call(pool, file, root, bare_only, "bare_only", 11, "bare_name_unique").await;
 
     let server = server_with_pool(pool.clone());
     let strict = server

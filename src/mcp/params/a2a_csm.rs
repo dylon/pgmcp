@@ -29,11 +29,12 @@ pub struct DeadCodeReachabilityParams {
     #[schemars(description = "Max dead candidates (default: 50)")]
     pub limit: Option<i32>,
     #[schemars(
-        description = "Include bare-name-resolved call edges (resolution_kind = 'bare_name_in_project') \
-                       in the reachability walk. Default false: only high-confidence \
-                       (exact_in_file / exact_via_import) edges are used, which produces a more \
-                       precise dead-code report. Set true to inflate the reachable set with \
-                       ambiguous-name matches (reduces dead candidates but accepts more noise)."
+        description = "Include bare-name-resolved call edges (resolution_kind \
+                       'bare_name_unique' / 'bare_name_ambiguous') in the reachability walk. \
+                       Default false: only high-confidence (exact_in_file / exact_via_import) \
+                       edges are used, which produces a more precise dead-code report. Set true \
+                       to inflate the reachable set with bare-name matches (reduces dead \
+                       candidates but accepts more noise)."
     )]
     pub include_bare_name: Option<bool>,
 }

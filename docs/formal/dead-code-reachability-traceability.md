@@ -35,10 +35,14 @@ Correction: the same test-file predicate now scopes both roots and candidate
 enumeration.
 
 When `include_bare_name=true`, the edge query admitted every resolved call edge
-with a target symbol, not just exact plus `bare_name_in_project`.
+with a target symbol, not just exact plus the bare-name tiers.
 
 Correction: traversal accepts `exact_in_file | exact_via_import` by default and
-adds only `bare_name_in_project` when explicitly requested.
+adds the graded bare-name tiers `bare_name_unique | bare_name_ambiguous` only when
+explicitly requested. (These two replaced the single pre-v14 `bare_name_in_project`
+value; the migration UPDATEd every old row to NULL, so a predicate still matching
+the removed value admitted nothing — the toggle was silently inert until this
+correction. See `docs/decisions/…` / migration `v14_resolution_kind_vocab.rs`.)
 
 The call-edge query scoped rows through `symbol_references.source_file_id`, but
 did not verify that `source_symbol_id` and `target_symbol_id` also belonged to

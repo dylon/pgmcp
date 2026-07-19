@@ -15,14 +15,23 @@ ProjectModes == {"unique", "blank", "missing", "duplicate"}
 LimitModes == {"default", "huge", "negative"}
 Outcomes == {"ok", "rejected", "soft_fail"}
 Reasons == {"none", "invalid_project", "no_symbols"}
-Names == {"main", "reachable", "via_bare", "dead", "test_entry", "test_only", "foreign"}
+Names == {"main", "reachable", "via_bare", "via_ambiguous", "dead",
+          "test_entry", "test_only", "foreign"}
 
 Symbols ==
     { [name |-> "main", project |-> 1, is_test |-> FALSE,
        is_root |-> TRUE, is_candidate |-> TRUE],
       [name |-> "reachable", project |-> 1, is_test |-> FALSE,
        is_root |-> FALSE, is_candidate |-> TRUE],
+      \* Reached only via a `bare_name_unique` (0.7) edge — the high-confidence
+      \* bare-name tier. Excluded unless include_bare.
       [name |-> "via_bare", project |-> 1, is_test |-> FALSE,
+       is_root |-> FALSE, is_candidate |-> TRUE],
+      \* Reached only via a `bare_name_ambiguous` (0.3) edge — the low-confidence
+      \* arbitrary-pick tier. Also excluded unless include_bare. Both graded tiers
+      \* the v14 split produced must be admitted together, or the fixed toggle is
+      \* only half-modeled.
+      [name |-> "via_ambiguous", project |-> 1, is_test |-> FALSE,
        is_root |-> FALSE, is_candidate |-> TRUE],
       [name |-> "dead", project |-> 1, is_test |-> FALSE,
        is_root |-> FALSE, is_candidate |-> TRUE],
@@ -41,7 +50,11 @@ Edges ==
       [source |-> "main", target |-> "via_bare",
        source_project |-> 1, source_file_project |-> 1,
        target_project |-> 1, target_file_project |-> 1,
-       kind |-> "bare_name_in_project"],
+       kind |-> "bare_name_unique"],
+      [source |-> "main", target |-> "via_ambiguous",
+       source_project |-> 1, source_file_project |-> 1,
+       target_project |-> 1, target_file_project |-> 1,
+       kind |-> "bare_name_ambiguous"],
       [source |-> "test_entry", target |-> "test_only",
        source_project |-> 1, source_file_project |-> 1,
        target_project |-> 1, target_file_project |-> 1,
@@ -115,7 +128,7 @@ EdgeAccepted(r, e) ==
     /\ e.target_project = ProjectFor(r)
     /\ e.target_file_project = ProjectFor(r)
     /\ (e.kind \in {"exact_in_file", "exact_via_import"} \/
-        (r.include_bare /\ e.kind = "bare_name_in_project"))
+        (r.include_bare /\ e.kind \in {"bare_name_unique", "bare_name_ambiguous"}))
 
 AcceptedEdgesFor(r) ==
     {e \in Edges : EdgeAccepted(r, e)}
@@ -211,7 +224,17 @@ TestRootsOptIn ==
 
 BareNameOptIn ==
     response.outcome = "ok" /\ ~req.include_bare =>
-        "via_bare" \notin response.reached
+        /\ "via_bare" \notin response.reached
+        /\ "via_ambiguous" \notin response.reached
+
+\* The dual of BareNameOptIn: when the caller DOES opt in, BOTH graded bare-name
+\* tiers become reachable. Guards the v14-vocabulary regression directly — the
+\* pre-fix predicate matched the removed `bare_name_in_project`, so the toggle
+\* admitted neither tier and this would fail.
+BareNameIncludesBothTiersWhenOptedIn ==
+    response.outcome = "ok" /\ req.include_bare =>
+        /\ "via_bare" \in response.reached
+        /\ "via_ambiguous" \in response.reached
 
 AcceptedEdgesSameProject ==
     \A e \in response.accepted_edges :
@@ -222,7 +245,8 @@ AcceptedEdgesSameProject ==
 
 AcceptedEdgesClosedKind ==
     \A e \in response.accepted_edges :
-        e.kind \in {"exact_in_file", "exact_via_import", "bare_name_in_project"}
+        e.kind \in {"exact_in_file", "exact_via_import",
+                    "bare_name_unique", "bare_name_ambiguous"}
 
 StaleEdgesExcluded ==
     response.outcome = "ok" =>
@@ -251,6 +275,7 @@ THEOREM SpecImpliesInvariants ==
         LimitBounded /\
         TestRootsOptIn /\
         BareNameOptIn /\
+        BareNameIncludesBothTiersWhenOptedIn /\
         AcceptedEdgesSameProject /\
         AcceptedEdgesClosedKind /\
         StaleEdgesExcluded /\
