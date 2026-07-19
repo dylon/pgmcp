@@ -83,6 +83,24 @@ hnsw_m = 24
 hnsw_ef_construction = 200
 ef_search = 100
 
+# Optional: pgvectorscale StreamingDiskANN + SBQ dense ANN (ADR-037, P6g).
+#
+# If the `vectorscale` extension is enabled in the pgmcp database, the v76
+# migration replaces the HNSW dense-ANN index on file_chunks.embedding_v2 with a
+# pgvectorscale `diskann` index (Statistical Binary Quantization: a compact binary
+# coarse scan + full-precision rerank). This roughly halves the ANN's resident
+# memory and cuts the semantic_search p95, with recall preserved by the rerank —
+# and, unlike a Matryoshka prefix (BGE-M3 is not MRL-trained), it is sound for
+# this model. It is a graceful no-op when the extension is absent (HNSW stays).
+#
+# One-time superuser prerequisite (note the -d pgmcp — the extension is
+# per-database; enabling it in the default `postgres` DB does nothing for pgmcp):
+#
+#   sudo -u postgres psql -d pgmcp -c "CREATE EXTENSION IF NOT EXISTS vectorscale CASCADE;"
+#
+# Then restart the daemon; v76 builds the diskann index (a few minutes on a large
+# corpus, CONCURRENTLY) and drops the HNSW index once the diskann index is valid.
+
 [mcp]
 transport = "stdio"
 host = "127.0.0.1"

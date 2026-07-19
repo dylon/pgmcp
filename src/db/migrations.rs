@@ -93,6 +93,7 @@ mod v72_symbol_occ_fk_indexes;
 mod v73_backfill_content_recoverable;
 mod v74_purge_notification_prompts;
 mod v75_chunk_summary;
+mod v76_diskann_ann;
 mod v7_cge_orphan_cleanup;
 mod v8_csm_protocols;
 mod v9_quality_report_history;
@@ -3121,6 +3122,19 @@ pub async fn run_migrations(
     )
     .await?;
 
+    // Step 76 — adopt pgvectorscale StreamingDiskANN + SBQ for the dense ANN when
+    // the `diskann` access method is present (superuser must `CREATE EXTENSION
+    // vectorscale` in the pgmcp DB); otherwise a graceful no-op keeping HNSW.
+    // See `src/db/migrations/v76_diskann_ann.rs`.
+    // ================================================================
+    apply_step(
+        pool,
+        v76_diskann_ann::DISKANN_ANN,
+        v76_diskann_ann::DISKANN_ANN_NAME,
+        || v76_diskann_ann::apply(pool),
+    )
+    .await?;
+
     // Every-boot vocabulary-catalog reconcile (RC1 durable fix). Unconditional
     // and idempotent; closes the post-v2 catalog-drift gap that silently
     // FK-skipped symbol extraction for files carrying a newly-added effect.
@@ -4936,12 +4950,31 @@ async fn ensure_memory_v2_hnsw_index(
     );
 
     // file_chunks.embedding_v2
+    //
+    // P6g: once the v76 migration has adopted pgvectorscale StreamingDiskANN as
+    // the file_chunks dense ANN, this every-boot HNSW-ensure must NOT rebuild the
+    // HNSW index — doing so on a `[vector]` param change would resurrect the very
+    // two-index RAM waste diskann replaced (v76 drops the HNSW once diskann is
+    // valid). A diskann index on file_chunks.embedding_v2 ⇒ diskann owns this ANN,
+    // so skip the HNSW build entirely. (session_prompts / durable_mandates below
+    // keep HNSW — they are small and v76 does not touch them.)
+    let file_chunks_diskann_present: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_class c
+            JOIN pg_index i ON i.indexrelid = c.oid
+            JOIN pg_class t ON t.oid = i.indrelid
+            JOIN pg_am a ON a.oid = c.relam
+            WHERE t.relname = 'file_chunks' AND a.amname = 'diskann'
+        )",
+    )
+    .fetch_one(pool)
+    .await?;
     let stored: Option<String> = sqlx::query_scalar(
         "SELECT value FROM pgmcp_metadata WHERE key = 'memory_v2_file_chunks_hnsw_params'",
     )
     .fetch_optional(pool)
     .await?;
-    if stored.as_deref() != Some(&current_params) {
+    if !file_chunks_diskann_present && stored.as_deref() != Some(&current_params) {
         sqlx::query("DROP INDEX IF EXISTS idx_file_chunks_embedding_v2")
             .execute(pool)
             .await?;
