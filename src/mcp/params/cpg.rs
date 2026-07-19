@@ -116,6 +116,56 @@ pub struct PatternSpec {
     pub min_confidence: Option<f64>,
 }
 
+/// An anchor selecting one side of a polyglot link (P7f). Any subset of fields
+/// may be given; all provided predicates must match (AND).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+pub struct PolyglotAnchor {
+    #[schemars(description = "Language of this side: \"rust\" | \"rholang\" | \"metta\".")]
+    pub language: Option<String>,
+    #[schemars(description = "Anchor by a Rholang system URI, e.g. \"rho:io:stdout\" — matches \
+                             the target_raw of a rholang_system_process link.")]
+    pub rholang_uri: Option<String>,
+    #[schemars(description = "Anchor by the raw foreign/contract name as written (target_raw on \
+                             the target side, source_name on the source side).")]
+    pub name: Option<String>,
+    #[schemars(description = "Anchor by resolved symbol name (matches the bare file_symbols.name \
+                             on this side; a qualified name like \"a::b::foo\" matches on \"foo\").")]
+    pub symbol: Option<String>,
+    #[schemars(description = "Anchor by project-relative file path on this side, e.g. \
+                             \"rholang/src/rust/interpreter/rho_runtime.rs\".")]
+    pub file_path: Option<String>,
+    #[schemars(description = "Project name owning `file_path` (disambiguates a path shared across \
+                             projects).")]
+    pub project: Option<String>,
+}
+
+/// Parameters for `polyglot_references` — cross-language (Rholang / MeTTa ↔ Rust)
+/// reference lookup over the `polyglot_links` edge table (P7f).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PolyglotReferencesParams {
+    #[schemars(description = "View direction: \"callers_of_target\" (default) — which Rholang/MeTTa \
+                             source reaches the FOREIGN target — or \"targets_of_source\" — what a \
+                             given Rholang/MeTTa source links to.")]
+    pub direction: Option<String>,
+    #[schemars(description = "Anchor the FOREIGN (target) side; used by direction=callers_of_target, \
+                             e.g. {language:\"rust\", rholang_uri:\"rho:io:stdout\"}.")]
+    pub target: Option<PolyglotAnchor>,
+    #[schemars(description = "Anchor the SOURCE side; used by direction=targets_of_source, e.g. \
+                             {language:\"metta\", name:\"double\"}.")]
+    pub source: Option<PolyglotAnchor>,
+    #[schemars(description = "Restrict to one link_kind: \"rholang_system_process\" | \
+                             \"metta_rule_to_rholang\" | \"metta_space_import\" | \
+                             \"rholang_contract_from_metta\" | \"rholang_registry_lookup\".")]
+    pub link_kind: Option<String>,
+    #[schemars(description = "Minimum confidence to report (0.0-1.0, default 0.0).")]
+    pub min_confidence: Option<f64>,
+    #[schemars(description = "Join sync_ops to list the exact !/!!/<- send-sites whose channel is \
+                             the linked Rholang binding (default false).")]
+    pub include_send_sites: Option<bool>,
+    #[schemars(description = "Maximum links to return (default 100, max 1000).")]
+    pub limit: Option<i64>,
+}
+
 /// Parameters for `structural_pattern_search` — VF2 subgraph isomorphism.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct StructuralPatternSearchParams {

@@ -97,6 +97,7 @@ mod v76_diskann_ann;
 mod v77_file_bindings;
 mod v78_resolution_kind_exact_via_binding;
 mod v79_cpg_cache;
+mod v80_polyglot_links;
 mod v7_cge_orphan_cleanup;
 mod v8_csm_protocols;
 mod v9_quality_report_history;
@@ -3170,6 +3171,19 @@ pub async fn run_migrations(
         v79_cpg_cache::CPG_CACHE,
         v79_cpg_cache::CPG_CACHE_NAME,
         || v79_cpg_cache::apply(pool),
+    )
+    .await?;
+
+    // Step 80 — `file_bindings.target_language` + the first-class `polyglot_links`
+    // cross-language edge table (P7f). Populated by the `polyglot_resolution`
+    // cron; kept separate from symbol_references (which is project-scoped).
+    // See `src/db/migrations/v80_polyglot_links.rs`.
+    // ================================================================
+    apply_step(
+        pool,
+        v80_polyglot_links::POLYGLOT_LINKS,
+        v80_polyglot_links::POLYGLOT_LINKS_NAME,
+        || v80_polyglot_links::apply(pool),
     )
     .await?;
 

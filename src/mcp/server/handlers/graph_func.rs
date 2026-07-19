@@ -399,4 +399,30 @@ typed edges; each match is anchored to file:line:col. Rust only at bring-up."
         )
         .await
     }
+    #[tool(
+        description = "Polyglot cross-language references (Rholang / MeTTa ↔ Rust) over the P7f \
+`polyglot_links` edge table. USE WHEN: 'which Rholang contract calls this Rust host fn?' \
+(direction=callers_of_target, target={language:\"rust\", rholang_uri:\"rho:io:stdout\"}) or 'which MeTTa \
+rule maps to this Rholang name?' (direction=targets_of_source, source={language:\"metta\", name:\"double\"}). \
+Read-only; each side is anchored to file:line so results chain into program_slice / data_flow_query. Set \
+include_send_sites to also list the exact !/!!/<- lines. Populated by the (opt-in) polyglot-resolution cron."
+    )]
+    async fn polyglot_references(
+        &self,
+        Parameters(params): Parameters<PolyglotReferencesParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "polyglot_references",
+            30,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_polyglot_references::tool_polyglot_references(
+                self.ctx(),
+                params,
+            ),
+        )
+        .await
+    }
 }

@@ -3762,6 +3762,14 @@ pub struct CronConfig {
     #[serde(default = "default_concurrency_scan_interval")]
     pub concurrency_scan_interval_secs: u64,
 
+    /// `polyglot-resolution` cron interval (seconds). Resolves Rholang/MeTTa
+    /// cross-language references (a `rho:*` URI binding → its Rust runtime
+    /// handler; a MeTTa rule → the same-named Rholang contract), writing
+    /// `file_bindings.target_language` + `polyglot_links` edges (P7f). Default
+    /// 0 = disabled (opt-in; workspace-wide, scans Rust content for `rho:` URIs).
+    #[serde(default = "default_polyglot_resolution_interval")]
+    pub polyglot_resolution_interval_secs: u64,
+
     /// When true, the `concurrency-scan` cron promotes high-severity deadlock
     /// findings to `pending` `bug` work items (never `confirmed` — confirmation
     /// is user-only). Opt-in, default false; independent of
@@ -4050,6 +4058,7 @@ impl Default for CronConfig {
             findings_promotion_interval_secs: default_findings_promotion_interval(),
             experiment_project_backfill_interval_secs: default_experiment_project_backfill_interval(
             ),
+            polyglot_resolution_interval_secs: default_polyglot_resolution_interval(),
             concurrency_scan_interval_secs: default_concurrency_scan_interval(),
             concurrency_auto_promote: false,
             cron_history_retention_days: default_cron_history_retention_days(),
@@ -4578,6 +4587,9 @@ fn default_experiment_project_backfill_interval() -> u64 {
 
 fn default_concurrency_scan_interval() -> u64 {
     0 // disabled by default; opt-in (heavier: betweenness + cycle detection)
+}
+fn default_polyglot_resolution_interval() -> u64 {
+    0 // disabled by default; opt-in (workspace-wide cross-language resolution, P7f)
 }
 
 fn default_cron_history_retention_days() -> i64 {

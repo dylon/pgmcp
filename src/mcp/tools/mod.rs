@@ -118,6 +118,7 @@ pub mod tool_naming_consistency;
 pub mod tool_orient;
 pub mod tool_pattern_abstraction;
 pub mod tool_pattern_search;
+pub mod tool_polyglot_references;
 pub mod tool_pr_scope;
 pub mod tool_presburger_decide;
 pub mod tool_profile_ingest;

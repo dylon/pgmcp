@@ -928,6 +928,8 @@ impl McpServer {
             "program_slice"              => program_slice(ProgramSliceParams),
             "data_flow_query"            => data_flow_query(DataFlowQueryParams),
             "structural_pattern_search"  => structural_pattern_search(StructuralPatternSearchParams),
+            // P7f — polyglot cross-language references (Rholang / MeTTa ↔ Rust).
+            "polyglot_references"        => polyglot_references(PolyglotReferencesParams),
             // Graph-roadmap Phase 3-4 — connectivity / spectral / DSM / CK /
             // graph-aware retrieval (file or call graph).
             "graph_connectivity"     => graph_connectivity(GraphConnectivityParams),

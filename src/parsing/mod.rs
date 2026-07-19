@@ -35,6 +35,7 @@ pub mod metamath;
 pub mod metta;
 pub mod occurrence_kind;
 pub mod occurrences;
+pub mod polyglot_link_kind;
 pub mod python;
 pub mod regex_fv_util;
 pub mod registry;

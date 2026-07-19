@@ -1921,6 +1921,44 @@ pub fn schedule_maintenance_jobs(
         },
     );
 
+    // Polyglot cross-language resolution (P7f): resolve Rholang/MeTTa bindings
+    // that reference across a language boundary — a `rho:*` URI → its Rust
+    // runtime handler, a MeTTa rule → the same-named Rholang contract — into
+    // `file_bindings.target_language` + `polyglot_links`. Workspace-wide, so it
+    // runs as a heavy cron right after graph-analysis (the cross-PROJECT
+    // resolver), reusing the graph settle window. `interval_secs = 0` disables it
+    // (the default — opt-in like concurrency-scan).
+    if config.polyglot_resolution_interval_secs > 0 {
+        let poly_interval_ms = config.polyglot_resolution_interval_secs * 1000;
+        let poly_cooldown_ms = config.ready_delay_graph_secs * 1000;
+        let db_clone_poly = Arc::clone(&db);
+        let rt_clone_poly = rt.clone();
+        let stats_for_poly = Arc::clone(&stats);
+        register_heavy_cron(
+            handle,
+            &lifecycle,
+            &cron_pool,
+            &heavy_cron_lock,
+            &stats,
+            system_ctx.cron_history(),
+            "polyglot-resolution",
+            initial_delay("polyglot-resolution", poly_interval_ms),
+            poly_interval_ms,
+            poly_cooldown_ms,
+            move |run| {
+                let stats = Arc::clone(&stats_for_poly);
+                let db = db_clone_poly.clone();
+                let rt = rt_clone_poly.clone();
+                if let Some(pool) = db.pool().cloned() {
+                    rt.block_on(async {
+                        crate::cron::polyglot_resolution::run_or_log(pool, stats).await;
+                    });
+                }
+                run.ok();
+            },
+        );
+    }
+
     // Memory-graph-refresh (unified KG matviews: memory_unified_nodes +
     // memory_unified_edges). Heavy: a CONCURRENT refresh of the multi-GB nodes
     // matview + its HNSW saturates the DB for ~10 min and backs up pgmcp's

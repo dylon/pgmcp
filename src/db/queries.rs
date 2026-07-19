@@ -97,6 +97,10 @@ pub use queries_sync_ops::*;
 mod queries_concurrency;
 pub use queries_concurrency::*;
 
+#[path = "queries/polyglot_links.rs"]
+mod queries_polyglot_links;
+pub use queries_polyglot_links::*;
+
 #[path = "queries/graph.rs"]
 mod queries_graph;
 pub use queries_graph::*;
