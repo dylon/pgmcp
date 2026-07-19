@@ -182,6 +182,7 @@ mod quality_report_e2e;
 mod quality_trend_smoke;
 mod query_data_tables;
 mod query_inventory_vs_coverage;
+mod query_smoke_cpg_polyglot_tools;
 mod query_smoke_crucible_trace_tools;
 mod query_smoke_csm_tools;
 mod query_smoke_mcp_tools;

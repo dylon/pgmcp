@@ -147,6 +147,7 @@ async fn summarize_with_retry(
     max_retries: u32,
 ) -> Option<String> {
     let prompt = build_summary_prompt(&content, max_input_chars);
+    let mut last_err: Option<String> = None;
     for attempt in 0..=max_retries {
         let ex = Arc::clone(extractor);
         let p = prompt.clone();
@@ -163,10 +164,16 @@ async fn summarize_with_retry(
                 return None;
             }
             Ok(Err(e)) => {
-                warn!(attempt, error = %e, "chunk-summary: LLM call failed; will retry");
+                // A single failed attempt is a TRANSIENT condition that is retried,
+                // not yet a swallowed error — the genuine degraded-after-failure
+                // outcome is the post-loop exhaustion below (ADR-021: transient
+                // retry → debug!, degraded fallback → error!).
+                debug!(attempt, error = %e, "chunk-summary: LLM call failed; retrying");
+                last_err = Some(e.to_string());
             }
             Err(join_err) => {
                 error!(attempt, error = %join_err, "chunk-summary: summarize task panicked/aborted");
+                last_err = Some(join_err.to_string());
             }
         }
         if attempt < max_retries {
@@ -175,6 +182,13 @@ async fn summarize_with_retry(
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
     }
+    // All retries exhausted — a degraded fallback taken *because* the LLM call
+    // failed (the chunk stays NULL for a later drain). ADR-021 → error!.
+    error!(
+        max_retries,
+        last_error = %last_err.as_deref().unwrap_or("<none>"),
+        "chunk-summary: LLM call failed after all retries; leaving chunk NULL for a later drain"
+    );
     None
 }
 
