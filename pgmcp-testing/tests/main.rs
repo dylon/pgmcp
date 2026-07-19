@@ -47,6 +47,7 @@ mod deps_store_integration;
 mod digest_compose_smoke;
 mod digest_rate_limit;
 mod digest_trust_boundary;
+mod diskann_ensure_smoke;
 mod docker_cleanup_cron_registered;
 mod effect_breakdown_project_scope;
 mod effect_drift_ledger;

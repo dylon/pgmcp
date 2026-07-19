@@ -5189,6 +5189,182 @@ async fn ensure_memory_v2_hnsw_index(
     Ok(())
 }
 
+/// Post-READY, idempotent, every-boot builder for the pgvectorscale
+/// StreamingDiskANN index on `file_chunks.embedding_v2`. Spawned as a background
+/// task from `cli::daemon` immediately after the `ensure_memory_unified_views`
+/// rebuild, so the multi-minute diskann build stays OFF the blocking
+/// daemon-startup path (before `notify_ready()`) — where it would (a) trip
+/// systemd's `TimeoutStartSec` → SIGKILL → crash loop and (b), because the v76
+/// inline `apply_step` runs under the migration runner, be retried forever by
+/// `run_migrations_with_lock_retry`. The v76 migration (`v76_diskann_ann`) is now
+/// only a marker; THIS function does the work.
+///
+/// # Why parallelism is disabled
+///
+/// pgvectorscale's diskann build launches a **parallel worker**. Under
+/// `CREATE INDEX CONCURRENTLY` that aborts hard with
+/// `ERROR: cannot assign transaction IDs during a parallel operation`. Setting
+/// `max_parallel_maintenance_workers = 0` on the (dedicated, detached) build
+/// connection is the fix, and is scoped so it can never pollute the shared pool.
+///
+/// # Why it keeps HNSW and never propagates
+///
+/// The dense-ANN search path must keep working no matter what. If the `diskann`
+/// access method is absent (no `CREATE EXTENSION vectorscale`), or the build fails
+/// for any reason, this function keeps the existing HNSW index
+/// (`idx_file_chunks_embedding_v2`, maintained every boot by
+/// `ensure_memory_v2_hnsw_index`) and returns `Ok(())` — it NEVER propagates a
+/// build error, because a propagated error on the (retried) startup path is
+/// exactly what crash-looped the service. Only once the diskann index reports
+/// `indisvalid` is the redundant HNSW index dropped, to reclaim its resident RAM.
+///
+/// # Idempotency (safe every boot)
+///
+/// A valid diskann index from a prior boot short-circuits (ensure HNSW is dropped,
+/// then return); an INVALID remnant from a prior aborted `CONCURRENTLY` build is
+/// dropped and rebuilt; an absent extension is a no-op. Calling it twice in a row
+/// is safe.
+pub async fn ensure_file_chunks_diskann_index(pool: &PgPool) -> Result<(), sqlx::Error> {
+    const DISKANN_INDEX: &str = "idx_file_chunks_embedding_v2_diskann";
+    const HNSW_INDEX: &str = "idx_file_chunks_embedding_v2";
+
+    // Is the diskann access method present in THIS database? (Has a superuser run
+    // `CREATE EXTENSION vectorscale` in the pgmcp DB?) If not, keep HNSW — which
+    // `ensure_memory_v2_hnsw_index` maintains every boot — and do nothing.
+    let diskann_present: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_am WHERE amname = 'diskann')")
+            .fetch_one(pool)
+            .await?;
+    if !diskann_present {
+        return Ok(());
+    }
+
+    // Already built and VALID from a prior boot? Then just make sure the redundant
+    // HNSW index is gone (best-effort — a failure here must NOT propagate) and stop.
+    let diskann_valid: Option<bool> = sqlx::query_scalar(
+        "SELECT i.indisvalid FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
+         WHERE c.relname = $1",
+    )
+    .bind(DISKANN_INDEX)
+    .fetch_optional(pool)
+    .await?;
+    if diskann_valid == Some(true) {
+        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX IF EXISTS {HNSW_INDEX}"
+        )))
+        .execute(pool)
+        .await
+        {
+            // ADR-021: a swallowed runtime error logs at error!. A surviving HNSW
+            // only wastes RAM (both indexes answer the same query), so don't
+            // propagate — it will be retried on the next boot.
+            tracing::error!(
+                error = %e,
+                "ensure_file_chunks_diskann_index: diskann index already valid but dropping the \
+                 redundant HNSW index {HNSW_INDEX} failed; it will be retried next boot"
+            );
+        }
+        return Ok(());
+    }
+
+    // Build the StreamingDiskANN index on a DEDICATED, DETACHED connection so the
+    // build-only session GUCs below can never leak back into the shared pool: a
+    // detached connection is discarded on drop, never returned to the pool.
+    info!(
+        "ensure_file_chunks_diskann_index: building StreamingDiskANN + SBQ index on \
+         file_chunks.embedding_v2 (may take minutes on ~740k rows; parallel workers disabled)"
+    );
+    let mut conn = pool.acquire().await?.detach();
+
+    // Each statement is its own autocommit simple query — `CREATE INDEX
+    // CONCURRENTLY` cannot run inside a transaction. On ANY error we log (ADR-021:
+    // degraded-after-failure), best-effort clean up the half-built INVALID index,
+    // and return Ok — a propagated build error is what crash-looped the daemon.
+    let build: Result<(), sqlx::Error> = async {
+        // THE fix: pgvectorscale's diskann build launches a parallel worker, and a
+        // parallel operation under CREATE INDEX CONCURRENTLY aborts with
+        // "cannot assign transaction IDs during a parallel operation".
+        sqlx::query("SET max_parallel_maintenance_workers = 0")
+            .execute(&mut conn)
+            .await?;
+        // Build-time only, on this dedicated detached connection: a larger
+        // maintenance_work_mem speeds the neighbour-cache build. Postgres caps the
+        // effective value at the available RAM, so '2GB' is safe on smaller hosts.
+        sqlx::query("SET maintenance_work_mem = '2GB'")
+            .execute(&mut conn)
+            .await?;
+        // Clear any INVALID remnant from a previously-aborted CONCURRENTLY build so
+        // a re-run converges. The interpolated names are compile-time consts (no
+        // user input), so AssertSqlSafe is sound.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX IF EXISTS {DISKANN_INDEX}"
+        )))
+        .execute(&mut conn)
+        .await?;
+        // CONCURRENTLY: no ACCESS EXCLUSIVE lock on the live table (the indexer
+        // keeps inserting). Default storage = SBQ memory-optimized in
+        // pgvectorscale 0.9. Cosine opclass to match the HNSW / search path.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS {DISKANN_INDEX} \
+             ON file_chunks USING diskann (embedding_v2 vector_cosine_ops)"
+        )))
+        .execute(&mut conn)
+        .await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = build {
+        tracing::error!(
+            error = %e,
+            "ensure_file_chunks_diskann_index: StreamingDiskANN build failed; keeping the HNSW \
+             dense-ANN index as a fallback and NOT propagating (a re-run retries next boot)"
+        );
+        // Best-effort cleanup of any half-built INVALID index, on the pool.
+        if let Err(drop_err) = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX IF EXISTS {DISKANN_INDEX}"
+        )))
+        .execute(pool)
+        .await
+        {
+            tracing::error!(
+                error = %drop_err,
+                "ensure_file_chunks_diskann_index: cleanup DROP of the aborted diskann index failed"
+            );
+        }
+        return Ok(());
+    }
+
+    // Reclaim the HNSW index's RAM — but only once the diskann index is VALID, so a
+    // failed/aborted build leaves the HNSW fallback intact.
+    let diskann_valid: Option<bool> = sqlx::query_scalar(
+        "SELECT i.indisvalid FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
+         WHERE c.relname = $1",
+    )
+    .bind(DISKANN_INDEX)
+    .fetch_optional(pool)
+    .await?;
+    if diskann_valid == Some(true) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX IF EXISTS {HNSW_INDEX}"
+        )))
+        .execute(pool)
+        .await?;
+        info!(
+            "ensure_file_chunks_diskann_index: diskann index valid; dropped the HNSW index \
+             {HNSW_INDEX} to reclaim its resident RAM"
+        );
+    } else {
+        // Benign, by-design (ADR-021 warn!): a graceful documented degradation —
+        // the search path stays correct on the HNSW fallback.
+        tracing::warn!(
+            "ensure_file_chunks_diskann_index: diskann index did not report valid after build; \
+             keeping the HNSW index as a fallback (a re-run will retry the diskann build)"
+        );
+    }
+    Ok(())
+}
+
 /// Pin the `active_embedding_signature` row to `bge-m3-v1`. Post-ADR-005,
 /// pgmcp is BGE-M3/1024-only — there is no MiniLM path to cut over from — so
 /// this is force-set on every boot (`DO UPDATE`), upgrading any legacy DB that

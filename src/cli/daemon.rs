@@ -277,6 +277,27 @@ async fn run_server(config: Config, is_daemon: bool, config_path: PathBuf) -> an
         });
     }
 
+    // Defer the multi-minute pgvectorscale StreamingDiskANN build OFF the startup
+    // critical path (same discipline as the unified-matview rebuild directly
+    // above). Building the diskann index on `file_chunks.embedding_v2` (~740k
+    // vectors) inline in `run_migrations` blew past systemd's `TimeoutStartSec`
+    // → SIGKILL → crash loop (and the migration runner retried the failure
+    // forever). `ensure_file_chunks_diskann_index` is idempotent, disables the
+    // parallel worker that trips `CREATE INDEX CONCURRENTLY`, and keeps the HNSW
+    // index as a fallback on any failure — so dense ANN never breaks.
+    {
+        let pool = db_pool.clone();
+        tokio::spawn(async move {
+            if let Err(e) = db::migrations::ensure_file_chunks_diskann_index(&pool).await {
+                tracing::error!(
+                    error = %e,
+                    "background diskann index ensure failed; dense ANN stays on HNSW until the \
+                     next successful build"
+                );
+            }
+        });
+    }
+
     // 1a′. On-disk fuzzy ARTrie format guard. The libdictenstein lock-free overlay
     // refactor changed the trie's on-disk format incompatibly, so any `.artrie`
     // written by a prior binary must be discarded and rebuilt from PG (canonical)
