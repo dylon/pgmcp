@@ -357,7 +357,8 @@ async fn resolve_metta_imports(pool: &PgPool) -> Result<usize, sqlx::Error> {
         };
         // Resolve to a single module: prefer a same-project candidate that is not
         // the importing file itself; else the first non-self candidate.
-        let Some((tgt_file, tgt_proj, tgt_lang)) = pick_import_target(candidates, file_id, src_proj)
+        let Some((tgt_file, tgt_proj, tgt_lang)) =
+            pick_import_target(candidates, file_id, src_proj)
         else {
             continue;
         };
@@ -459,9 +460,7 @@ fn is_rho_uri(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("rho:") else {
         return false;
     };
-    !rest.is_empty()
-        && !rest.ends_with(':')
-        && rest.bytes().all(is_uri_tail)
+    !rest.is_empty() && !rest.ends_with(':') && rest.bytes().all(is_uri_tail)
 }
 
 /// Number of `\n` bytes strictly before `offset` — the 0-based line delta of a
@@ -498,11 +497,7 @@ fn metta_atom_to_rholang_name(name: &str) -> String {
 /// extension stripped (`"lib/math.metta"` → `"math"`). Empty when the path has no
 /// usable basename.
 fn module_basename(path: &str) -> String {
-    let last = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .trim();
+    let last = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
     match last.rsplit_once('.') {
         Some((stem, _ext)) if !stem.is_empty() => stem.to_string(),
         _ => last.to_string(),

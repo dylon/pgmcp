@@ -34,9 +34,7 @@ pub fn map_language(pgmcp_language: &str) -> Option<Language> {
 pub fn build_rust(source: &str) -> Result<CodePropertyGraph, McpError> {
     TreeSitterCpgBuilder::new()
         .build(source, Language::Rust)
-        .map_err(|e| {
-            McpError::internal_error(format!("CPG construction failed: {e}"), None)
-        })
+        .map_err(|e| McpError::internal_error(format!("CPG construction failed: {e}"), None))
 }
 
 #[cfg(test)]

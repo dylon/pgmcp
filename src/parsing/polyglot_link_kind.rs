@@ -117,7 +117,10 @@ mod tests {
 
     #[test]
     fn polyglot_link_kind_vocabulary_is_pinned() {
-        let got: HashSet<&str> = PolyglotLinkKind::ALL.iter().map(|k| k.as_db_str()).collect();
+        let got: HashSet<&str> = PolyglotLinkKind::ALL
+            .iter()
+            .map(|k| k.as_db_str())
+            .collect();
         let expected: HashSet<&str> = [
             "rholang_system_process",
             "metta_rule_to_rholang",
@@ -146,7 +149,10 @@ mod tests {
             assert_eq!(PolyglotLinkKind::from_db_str(k.as_db_str()), Some(*k));
         }
         assert_eq!(PolyglotLinkKind::from_db_str("nonsense"), None);
-        assert_eq!(PolyglotLinkKind::from_db_str("rholang_uri_to_rust_host"), None);
+        assert_eq!(
+            PolyglotLinkKind::from_db_str("rholang_uri_to_rust_host"),
+            None
+        );
     }
 
     #[test]

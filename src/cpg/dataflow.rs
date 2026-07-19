@@ -20,13 +20,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use libcpg::{CpgNodeKind, DfgEdgeKind, NodeId};
 use rmcp::ErrorData as McpError;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::context::SystemContext;
 use crate::mcp::server::{DataFlowQueryParams, FlowEndpoint};
 use crate::mcp::tools::sota_helpers::{pool_or_err, project_id_or_err};
 
-use super::{anchor, resolve_file, Cpg, CpgService};
+use super::{Cpg, CpgService, anchor, resolve_file};
 
 /// Safety bound on BFS exploration so a pathological graph cannot spin.
 const MAX_VISITED: usize = 20_000;
@@ -76,10 +76,11 @@ pub async fn run(ctx: &SystemContext, params: &DataFlowQueryParams) -> Result<Va
     let (reachable, path, edge_kinds) = bfs_witness(&cpg, from_node, to_node, filter);
 
     let paths = if reachable {
-        vec![path
-            .iter()
-            .map(|&nid| anchor_flow_node(&cpg, nid))
-            .collect::<Vec<_>>()]
+        vec![
+            path.iter()
+                .map(|&nid| anchor_flow_node(&cpg, nid))
+                .collect::<Vec<_>>(),
+        ]
     } else {
         Vec::new()
     };
@@ -284,6 +285,9 @@ mod tests {
         )
         .expect("b");
         let (reachable, _, _) = bfs_witness(&cpg, a, b, "def_use");
-        assert!(!reachable, "independent locals must not flow into each other");
+        assert!(
+            !reachable,
+            "independent locals must not flow into each other"
+        );
     }
 }

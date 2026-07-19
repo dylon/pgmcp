@@ -7,8 +7,8 @@
 
 use std::sync::atomic::Ordering;
 
-use rmcp::model::CallToolResult;
 use rmcp::ErrorData as McpError;
+use rmcp::model::CallToolResult;
 
 use crate::context::SystemContext;
 use crate::mcp::server::DataFlowQueryParams;

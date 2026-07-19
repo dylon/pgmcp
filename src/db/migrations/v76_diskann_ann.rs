@@ -76,9 +76,11 @@ pub(super) async fn apply(pool: &PgPool) -> Result<(), sqlx::Error> {
     // pgvectorscale 0.9). Cosine opclass to match the existing HNSW / search path.
     // The interpolated names are compile-time consts (no user input), so
     // AssertSqlSafe is sound — the sqlx guard only rejects non-'static strings.
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX IF EXISTS {DISKANN_INDEX}")))
-        .execute(pool)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP INDEX IF EXISTS {DISKANN_INDEX}"
+    )))
+    .execute(pool)
+    .await?;
     info!("v76 diskann_ann: building StreamingDiskANN + SBQ index (may take minutes on 752k rows)");
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE INDEX CONCURRENTLY IF NOT EXISTS {DISKANN_INDEX} \
@@ -98,9 +100,11 @@ pub(super) async fn apply(pool: &PgPool) -> Result<(), sqlx::Error> {
     .await?;
 
     if diskann_valid == Some(true) {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX IF EXISTS {HNSW_INDEX}")))
-            .execute(pool)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX IF EXISTS {HNSW_INDEX}"
+        )))
+        .execute(pool)
+        .await?;
         info!(
             "v76 diskann_ann: diskann index valid; dropped the HNSW index {HNSW_INDEX} to reclaim RAM"
         );

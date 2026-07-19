@@ -31,7 +31,7 @@ use libcpg::{CodePropertyGraph, CpgNodeKind, Language, NodeId};
 use rmcp::ErrorData as McpError;
 use sqlx::PgPool;
 
-use crate::db::disk_read::{content_hash_i64, read_disk_verified, DiskReadOutcome};
+use crate::db::disk_read::{DiskReadOutcome, content_hash_i64, read_disk_verified};
 use anchor::LineIndex;
 
 /// A built (or cache-loaded) Code Property Graph plus the source text and line
@@ -251,11 +251,7 @@ pub async fn enclosing_symbol(
 /// Returns the CPG `Function` node enclosing `node` — the nearest `Function`
 /// AST ancestor (or `node` itself), falling back to the smallest function whose
 /// byte range covers `off`. Used to scope the per-function PDG build.
-pub fn enclosing_function(
-    graph: &CodePropertyGraph,
-    node: NodeId,
-    off: u32,
-) -> Option<NodeId> {
+pub fn enclosing_function(graph: &CodePropertyGraph, node: NodeId, off: u32) -> Option<NodeId> {
     if matches!(
         graph.node(node).map(|n| &n.kind),
         Some(CpgNodeKind::Function { .. })

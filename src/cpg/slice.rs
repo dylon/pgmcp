@@ -18,15 +18,15 @@
 use std::collections::HashSet;
 use std::hash::BuildHasher;
 
-use libcpg::{backward_slice, forward_slice, CpgEdgeKind, NodeId, PdgBuilder};
+use libcpg::{CpgEdgeKind, NodeId, PdgBuilder, backward_slice, forward_slice};
 use rmcp::ErrorData as McpError;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::context::SystemContext;
 use crate::mcp::server::ProgramSliceParams;
 use crate::mcp::tools::sota_helpers::{pool_or_err, project_id_or_err};
 
-use super::{anchor, enclosing_function, enclosing_symbol, resolve_file, Cpg, CpgService};
+use super::{Cpg, CpgService, anchor, enclosing_function, enclosing_symbol, resolve_file};
 
 /// Slice direction requested by the tool.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,7 +286,8 @@ mod tests {
     #[test]
     fn control_dependence_is_labeled_in_slice() {
         // Both branch bodies are control-dependent on the `if` condition.
-        let source = "fn f(x: bool) {\n    if x {\n        a();\n    } else {\n        b();\n    }\n}\n";
+        let source =
+            "fn f(x: bool) {\n    if x {\n        a();\n    } else {\n        b();\n    }\n}\n";
         let mut cpg = cpg_from(source);
         let func = cpg.graph.functions().next().expect("one function").id;
         PdgBuilder::new().build(&mut cpg.graph, func);
@@ -297,12 +298,15 @@ mod tests {
             .edges()
             .filter(|e| e.kind == CpgEdgeKind::ControlDependence)
             .count();
-        assert!(cd_edges >= 1, "parsed if/else must yield control dependence");
+        assert!(
+            cd_edges >= 1,
+            "parsed if/else must yield control dependence"
+        );
 
         // Slice backward from the then-branch block; the controlling condition
         // must appear with a control_dependence reason.
-        let then_call = anchor::find_criterion(&cpg, 3, None, Some("a"))
-            .expect("criterion `a` at line 3");
+        let then_call =
+            anchor::find_criterion(&cpg, 3, None, Some("a")).expect("criterion `a` at line 3");
         let off = cpg.line_index.offset(&cpg.source, 3, 0);
         let func = enclosing_function(&cpg.graph, then_call, off).unwrap_or(func);
         // Slice from the enclosing block statement to guarantee a PDG member.

@@ -672,8 +672,9 @@ impl ImportClassifier {
             .split([':', '.', '/'])
             .find(|s| !s.is_empty())
             .unwrap_or("");
-        let internal =
-            root.is_empty() || matches!(root, "crate" | "super" | "self") || self.own_idents.contains(root);
+        let internal = root.is_empty()
+            || matches!(root, "crate" | "super" | "self")
+            || self.own_idents.contains(root);
         (!internal, None)
     }
 }
@@ -721,8 +722,7 @@ async fn extract_and_persist_file(
     // resolver can resolve an aliased/scoped callee exactly and classify external
     // targets. Built from the SAME imports; external classification (Rust-only)
     // is applied below just before persistence. Preallocated.
-    let mut bindings: Vec<crate::parsing::symbols::FileBinding> =
-        Vec::with_capacity(imports.len());
+    let mut bindings: Vec<crate::parsing::symbols::FileBinding> = Vec::with_capacity(imports.len());
     for imp in &imports {
         bindings.push(imp.to_binding());
     }

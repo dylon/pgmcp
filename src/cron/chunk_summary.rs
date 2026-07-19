@@ -150,8 +150,7 @@ async fn summarize_with_retry(
     for attempt in 0..=max_retries {
         let ex = Arc::clone(extractor);
         let p = prompt.clone();
-        let result =
-            tokio::task::spawn_blocking(move || ex.complete(p, max_output_tokens)).await;
+        let result = tokio::task::spawn_blocking(move || ex.complete(p, max_output_tokens)).await;
         match result {
             Ok(Ok(raw)) => {
                 if let Some(summary) = clean_summary(&raw) {
@@ -246,8 +245,7 @@ pub async fn drain_chunk_summary_backlog(
             let retries = cfg.max_retries;
             handles.push(tokio::spawn(async move {
                 let _permit = permit; // released on task completion
-                let summary =
-                    summarize_with_retry(&ex, content, max_input, max_out, retries).await;
+                let summary = summarize_with_retry(&ex, content, max_input, max_out, retries).await;
                 (id, summary)
             }));
         }
@@ -279,7 +277,9 @@ pub async fn drain_chunk_summary_backlog(
             {
                 Ok(_) => {
                     total += 1;
-                    stats.chunk_summaries_generated.fetch_add(1, Ordering::Relaxed);
+                    stats
+                        .chunk_summaries_generated
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 Err(e) => {
                     error!(chunk_id = id, error = %e, "chunk-summary: UPDATE failed");

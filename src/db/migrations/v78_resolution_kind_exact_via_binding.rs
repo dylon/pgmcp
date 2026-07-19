@@ -21,8 +21,7 @@ use sqlx::PgPool;
 use crate::parsing::resolution_kind;
 
 pub(super) const RESOLUTION_KIND_EXACT_VIA_BINDING: i32 = 78;
-pub(super) const RESOLUTION_KIND_EXACT_VIA_BINDING_NAME: &str =
-    "resolution_kind_exact_via_binding";
+pub(super) const RESOLUTION_KIND_EXACT_VIA_BINDING_NAME: &str = "resolution_kind_exact_via_binding";
 
 pub(super) async fn apply(pool: &PgPool) -> Result<(), sqlx::Error> {
     let in_list = resolution_kind::sql_in_list();

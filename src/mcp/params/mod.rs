@@ -15,8 +15,8 @@
 
 pub mod a2a_csm;
 pub mod category;
-pub mod cpg;
 pub mod core_memory_a;
+pub mod cpg;
 pub mod crucible_trace;
 pub mod data_table_links;
 pub mod data_tables;
@@ -42,8 +42,8 @@ pub mod worklog;
 
 pub use a2a_csm::*;
 pub use category::*;
-pub use cpg::*;
 pub use core_memory_a::*;
+pub use cpg::*;
 pub use crucible_trace::*;
 pub use data_table_links::*;
 pub use data_tables::*;

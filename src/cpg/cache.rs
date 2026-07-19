@@ -34,8 +34,8 @@ mod tests {
 
     #[test]
     fn round_trips_a_built_cpg() {
-        let cpg = build_rust("fn g() { let a = 1; let b = a; h(b); }")
-            .expect("build should succeed");
+        let cpg =
+            build_rust("fn g() { let a = 1; let b = a; h(b); }").expect("build should succeed");
         let blob = serialize_cpg(&cpg).expect("serialize should succeed");
         assert!(!blob.is_empty());
 

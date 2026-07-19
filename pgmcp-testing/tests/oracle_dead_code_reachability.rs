@@ -97,7 +97,16 @@ async fn dead_code_reachability_rejects_stale_edges_and_clamps_limit() {
         "exact_in_file",
     )
     .await;
-    insert_call(pool, file, root, via_bare, "via_bare", 21, "bare_name_unique").await;
+    insert_call(
+        pool,
+        file,
+        root,
+        via_bare,
+        "via_bare",
+        21,
+        "bare_name_unique",
+    )
+    .await;
 
     // Two stale rows that previously allowed BFS to walk out through another
     // project's symbol and back into this project, incorrectly hiding `dead`.
@@ -168,7 +177,16 @@ async fn dead_code_reachability_include_flags_are_exact() {
         "exact_in_file",
     )
     .await;
-    insert_call(pool, file, root, bare_only, "bare_only", 11, "bare_name_unique").await;
+    insert_call(
+        pool,
+        file,
+        root,
+        bare_only,
+        "bare_only",
+        11,
+        "bare_name_unique",
+    )
+    .await;
 
     let server = server_with_pool(pool.clone());
     let strict = server

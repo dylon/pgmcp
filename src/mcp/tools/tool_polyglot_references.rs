@@ -74,7 +74,8 @@ pub async fn tool_polyglot_references(
 
     // Optionally join sync_ops for the exact send/recv lines of each source
     // Rholang binding (batched — never N+1).
-    let send_sites: HashMap<(i64, String), Vec<Value>> = if include_send_sites && !links.is_empty() {
+    let send_sites: HashMap<(i64, String), Vec<Value>> = if include_send_sites && !links.is_empty()
+    {
         let mut file_ids: Vec<i64> = links.iter().map(|l| l.source_file_id).collect();
         file_ids.sort_unstable();
         file_ids.dedup();
@@ -172,7 +173,10 @@ mod tests {
 
     #[test]
     fn bare_symbol_name_takes_last_segment() {
-        assert_eq!(bare_symbol_name("f1r3node::rho_runtime::std_out"), "std_out");
+        assert_eq!(
+            bare_symbol_name("f1r3node::rho_runtime::std_out"),
+            "std_out"
+        );
         assert_eq!(bare_symbol_name("double"), "double");
         assert_eq!(bare_symbol_name(" a::b "), "b");
     }

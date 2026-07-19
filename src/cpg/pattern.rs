@@ -17,13 +17,13 @@ use libcpg::pattern::{
     PatternTemplate, SubgraphMatcher, Vf2Matcher,
 };
 use rmcp::ErrorData as McpError;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::context::SystemContext;
 use crate::mcp::server::{PatternSpec, StructuralPatternSearchParams};
 use crate::mcp::tools::sota_helpers::{pool_or_err, project_id_or_err};
 
-use super::{anchor, resolve_file, Cpg, CpgService};
+use super::{Cpg, CpgService, anchor, resolve_file};
 
 /// Wall-clock budget for whole-project scope (per call).
 const PROJECT_TIME_BUDGET: Duration = Duration::from_secs(20);
@@ -66,7 +66,10 @@ pub async fn run(
         scope_label = format!("file:{file_path}");
         let Some((file_id, language)) = resolve_file(pool, project_id, &file_path).await? else {
             return Err(McpError::invalid_params(
-                format!("file '{file_path}' is not indexed in project '{}'", params.project),
+                format!(
+                    "file '{file_path}' is not indexed in project '{}'",
+                    params.project
+                ),
                 None,
             ));
         };
@@ -99,7 +102,10 @@ pub async fn run(
             resolve_symbol_span(pool, project_id, &symbol).await?
         else {
             return Err(McpError::invalid_params(
-                format!("symbol '{symbol}' not found in project '{}'", params.project),
+                format!(
+                    "symbol '{symbol}' not found in project '{}'",
+                    params.project
+                ),
                 None,
             ));
         };
@@ -175,7 +181,10 @@ pub async fn run(
 /// from the pattern graph's node id (assigned in spec order, 0-based) to the
 /// caller-facing `index`.
 fn build_template(pattern: &PatternSpec) -> (PatternTemplate, Vec<usize>) {
-    let name = pattern.name.clone().unwrap_or_else(|| "pattern".to_string());
+    let name = pattern
+        .name
+        .clone()
+        .unwrap_or_else(|| "pattern".to_string());
     let mut template = PatternTemplate::new(name, "structural_pattern_search");
     let mut index_map = Vec::with_capacity(pattern.nodes.len());
 
@@ -386,8 +395,14 @@ mod tests {
 
     #[test]
     fn edge_strings_map_to_matchers() {
-        assert!(matches!(edge_matcher_from_str(Some("AnyCfg")), EdgeKindMatcher::AnyCfg));
-        assert!(matches!(edge_matcher_from_str(Some("ast")), EdgeKindMatcher::AnyAst));
+        assert!(matches!(
+            edge_matcher_from_str(Some("AnyCfg")),
+            EdgeKindMatcher::AnyCfg
+        ));
+        assert!(matches!(
+            edge_matcher_from_str(Some("ast")),
+            EdgeKindMatcher::AnyAst
+        ));
         assert!(matches!(edge_matcher_from_str(None), EdgeKindMatcher::Any));
     }
 
@@ -396,10 +411,22 @@ mod tests {
         let spec = PatternSpec {
             name: Some("t".to_string()),
             nodes: vec![
-                PatternNodeSpec { index: 5, kind: Some("If".to_string()), name_pattern: None },
-                PatternNodeSpec { index: 9, kind: Some("Call".to_string()), name_pattern: None },
+                PatternNodeSpec {
+                    index: 5,
+                    kind: Some("If".to_string()),
+                    name_pattern: None,
+                },
+                PatternNodeSpec {
+                    index: 9,
+                    kind: Some("Call".to_string()),
+                    name_pattern: None,
+                },
             ],
-            edges: vec![PatternEdgeSpec { source: 5, target: 9, kind: Some("AnyAst".to_string()) }],
+            edges: vec![PatternEdgeSpec {
+                source: 5,
+                target: 9,
+                kind: Some("AnyAst".to_string()),
+            }],
             min_confidence: None,
         };
         let (template, index_map) = build_template(&spec);
@@ -414,17 +441,32 @@ mod tests {
         let cpg = cpg_from(source);
         let spec = PatternSpec {
             name: Some("single-if".to_string()),
-            nodes: vec![PatternNodeSpec { index: 0, kind: Some("If".to_string()), name_pattern: None }],
+            nodes: vec![PatternNodeSpec {
+                index: 0,
+                kind: Some("If".to_string()),
+                name_pattern: None,
+            }],
             edges: vec![],
             min_confidence: None,
         };
         let (template, index_map) = build_template(&spec);
         let pattern_graph = template.to_pattern_graph();
         // Strict kinds so a single-node If pattern matches only If nodes.
-        let matcher = Vf2Matcher::new().with_strict_kinds(true).with_max_matches(50);
+        let matcher = Vf2Matcher::new()
+            .with_strict_kinds(true)
+            .with_max_matches(50);
 
         let mut out = Vec::new();
-        collect_matches(&cpg, &matcher, &pattern_graph, 0.0, &index_map, None, 50, &mut out);
+        collect_matches(
+            &cpg,
+            &matcher,
+            &pattern_graph,
+            0.0,
+            &index_map,
+            None,
+            50,
+            &mut out,
+        );
 
         assert!(
             !out.is_empty(),

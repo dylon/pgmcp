@@ -19,23 +19,35 @@ use serde::Deserialize;
 pub struct ProgramSliceParams {
     #[schemars(description = "Project name (as in list_projects) that owns the file.")]
     pub project: String,
-    #[schemars(description = "Project-relative path of the source file, e.g. \"src/foo.rs\". \
-                             Only Rust files have a CPG backend at bring-up.")]
+    #[schemars(
+        description = "Project-relative path of the source file, e.g. \"src/foo.rs\". \
+                             Only Rust files have a CPG backend at bring-up."
+    )]
     pub file_path: String,
-    #[schemars(description = "1-based line of the slice criterion (the program point to slice \
-                             from).")]
+    #[schemars(
+        description = "1-based line of the slice criterion (the program point to slice \
+                             from)."
+    )]
     pub line: u32,
-    #[schemars(description = "0-based column of the criterion (optional; defaults to the start \
-                             of the line).")]
+    #[schemars(
+        description = "0-based column of the criterion (optional; defaults to the start \
+                             of the line)."
+    )]
     pub column: Option<u32>,
-    #[schemars(description = "Optional variable name to pin the criterion to a specific \
-                             identifier on that line.")]
+    #[schemars(
+        description = "Optional variable name to pin the criterion to a specific \
+                             identifier on that line."
+    )]
     pub variable: Option<String>,
-    #[schemars(description = "Slice direction: \"backward\" (default; what affects the \
-                             criterion), \"forward\" (what the criterion affects), or \"both\".")]
+    #[schemars(
+        description = "Slice direction: \"backward\" (default; what affects the \
+                             criterion), \"forward\" (what the criterion affects), or \"both\"."
+    )]
     pub direction: Option<String>,
-    #[schemars(description = "Traversal bound on the number of sliced nodes (default 400, max \
-                             5000).")]
+    #[schemars(
+        description = "Traversal bound on the number of sliced nodes (default 400, max \
+                             5000)."
+    )]
     pub max_nodes: Option<usize>,
 }
 
@@ -73,8 +85,10 @@ pub struct DataFlowQueryParams {
 pub struct PatternScope {
     #[schemars(description = "Restrict the search to this project-relative file.")]
     pub file_path: Option<String>,
-    #[schemars(description = "Restrict the search to the line span of this (optionally \
-                             qualified) symbol, e.g. \"foo::run\".")]
+    #[schemars(
+        description = "Restrict the search to the line span of this (optionally \
+                             qualified) symbol, e.g. \"foo::run\"."
+    )]
     pub symbol: Option<String>,
 }
 
@@ -83,9 +97,11 @@ pub struct PatternScope {
 pub struct PatternNodeSpec {
     #[schemars(description = "Index of this node in the pattern; referenced by edges.")]
     pub index: usize,
-    #[schemars(description = "Required node kind, e.g. \"If\", \"Call\", \"Assignment\", \
+    #[schemars(
+        description = "Required node kind, e.g. \"If\", \"Call\", \"Assignment\", \
                              \"Function\", \"Identifier\" (case-insensitive). Omit or use an \
-                             unknown kind to match any node.")]
+                             unknown kind to match any node."
+    )]
     pub kind: Option<String>,
     #[schemars(description = "Optional regex the node's name must match.")]
     pub name_pattern: Option<String>,
@@ -98,8 +114,10 @@ pub struct PatternEdgeSpec {
     pub source: usize,
     #[schemars(description = "Target node index.")]
     pub target: usize,
-    #[schemars(description = "Edge category: \"AnyAst\", \"AnyCfg\", \"AnyDfg\", \"AnyCall\", or \
-                             \"Any\" (default).")]
+    #[schemars(
+        description = "Edge category: \"AnyAst\", \"AnyCfg\", \"AnyDfg\", \"AnyCall\", or \
+                             \"Any\" (default)."
+    )]
     pub kind: Option<String>,
 }
 
@@ -122,20 +140,30 @@ pub struct PatternSpec {
 pub struct PolyglotAnchor {
     #[schemars(description = "Language of this side: \"rust\" | \"rholang\" | \"metta\".")]
     pub language: Option<String>,
-    #[schemars(description = "Anchor by a Rholang system URI, e.g. \"rho:io:stdout\" — matches \
-                             the target_raw of a rholang_system_process link.")]
+    #[schemars(
+        description = "Anchor by a Rholang system URI, e.g. \"rho:io:stdout\" — matches \
+                             the target_raw of a rholang_system_process link."
+    )]
     pub rholang_uri: Option<String>,
-    #[schemars(description = "Anchor by the raw foreign/contract name as written (target_raw on \
-                             the target side, source_name on the source side).")]
+    #[schemars(
+        description = "Anchor by the raw foreign/contract name as written (target_raw on \
+                             the target side, source_name on the source side)."
+    )]
     pub name: Option<String>,
-    #[schemars(description = "Anchor by resolved symbol name (matches the bare file_symbols.name \
-                             on this side; a qualified name like \"a::b::foo\" matches on \"foo\").")]
+    #[schemars(
+        description = "Anchor by resolved symbol name (matches the bare file_symbols.name \
+                             on this side; a qualified name like \"a::b::foo\" matches on \"foo\")."
+    )]
     pub symbol: Option<String>,
-    #[schemars(description = "Anchor by project-relative file path on this side, e.g. \
-                             \"rholang/src/rust/interpreter/rho_runtime.rs\".")]
+    #[schemars(
+        description = "Anchor by project-relative file path on this side, e.g. \
+                             \"rholang/src/rust/interpreter/rho_runtime.rs\"."
+    )]
     pub file_path: Option<String>,
-    #[schemars(description = "Project name owning `file_path` (disambiguates a path shared across \
-                             projects).")]
+    #[schemars(
+        description = "Project name owning `file_path` (disambiguates a path shared across \
+                             projects)."
+    )]
     pub project: Option<String>,
 }
 
@@ -143,24 +171,34 @@ pub struct PolyglotAnchor {
 /// reference lookup over the `polyglot_links` edge table (P7f).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PolyglotReferencesParams {
-    #[schemars(description = "View direction: \"callers_of_target\" (default) — which Rholang/MeTTa \
+    #[schemars(
+        description = "View direction: \"callers_of_target\" (default) — which Rholang/MeTTa \
                              source reaches the FOREIGN target — or \"targets_of_source\" — what a \
-                             given Rholang/MeTTa source links to.")]
+                             given Rholang/MeTTa source links to."
+    )]
     pub direction: Option<String>,
-    #[schemars(description = "Anchor the FOREIGN (target) side; used by direction=callers_of_target, \
-                             e.g. {language:\"rust\", rholang_uri:\"rho:io:stdout\"}.")]
+    #[schemars(
+        description = "Anchor the FOREIGN (target) side; used by direction=callers_of_target, \
+                             e.g. {language:\"rust\", rholang_uri:\"rho:io:stdout\"}."
+    )]
     pub target: Option<PolyglotAnchor>,
-    #[schemars(description = "Anchor the SOURCE side; used by direction=targets_of_source, e.g. \
-                             {language:\"metta\", name:\"double\"}.")]
+    #[schemars(
+        description = "Anchor the SOURCE side; used by direction=targets_of_source, e.g. \
+                             {language:\"metta\", name:\"double\"}."
+    )]
     pub source: Option<PolyglotAnchor>,
-    #[schemars(description = "Restrict to one link_kind: \"rholang_system_process\" | \
+    #[schemars(
+        description = "Restrict to one link_kind: \"rholang_system_process\" | \
                              \"metta_rule_to_rholang\" | \"metta_space_import\" | \
-                             \"rholang_contract_from_metta\" | \"rholang_registry_lookup\".")]
+                             \"rholang_contract_from_metta\" | \"rholang_registry_lookup\"."
+    )]
     pub link_kind: Option<String>,
     #[schemars(description = "Minimum confidence to report (0.0-1.0, default 0.0).")]
     pub min_confidence: Option<f64>,
-    #[schemars(description = "Join sync_ops to list the exact !/!!/<- send-sites whose channel is \
-                             the linked Rholang binding (default false).")]
+    #[schemars(
+        description = "Join sync_ops to list the exact !/!!/<- send-sites whose channel is \
+                             the linked Rholang binding (default false)."
+    )]
     pub include_send_sites: Option<bool>,
     #[schemars(description = "Maximum links to return (default 100, max 1000).")]
     pub limit: Option<i64>,
@@ -171,13 +209,17 @@ pub struct PolyglotReferencesParams {
 pub struct StructuralPatternSearchParams {
     #[schemars(description = "Project name to search within.")]
     pub project: String,
-    #[schemars(description = "Optional scope: {file_path} or {symbol}. Omit for a bounded \
-                             whole-project search.")]
+    #[schemars(
+        description = "Optional scope: {file_path} or {symbol}. Omit for a bounded \
+                             whole-project search."
+    )]
     pub scope: Option<PatternScope>,
     #[schemars(description = "The structural pattern to find.")]
     pub pattern: PatternSpec,
-    #[schemars(description = "Require exact node-kind matches (default false → same-category \
-                             matching).")]
+    #[schemars(
+        description = "Require exact node-kind matches (default false → same-category \
+                             matching)."
+    )]
     pub strict_kinds: Option<bool>,
     #[schemars(description = "Require exact edge-kind matches (default false).")]
     pub strict_edges: Option<bool>,
