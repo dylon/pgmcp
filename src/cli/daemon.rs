@@ -277,23 +277,46 @@ async fn run_server(config: Config, is_daemon: bool, config_path: PathBuf) -> an
         });
     }
 
-    // Defer the multi-minute pgvectorscale StreamingDiskANN build OFF the startup
-    // critical path (same discipline as the unified-matview rebuild directly
-    // above). Building the diskann index on `file_chunks.embedding_v2` (~740k
-    // vectors) inline in `run_migrations` blew past systemd's `TimeoutStartSec`
-    // → SIGKILL → crash loop (and the migration runner retried the failure
-    // forever). `ensure_file_chunks_diskann_index` is idempotent, disables the
-    // parallel worker that trips `CREATE INDEX CONCURRENTLY`, and keeps the HNSW
-    // index as a fallback on any failure — so dense ANN never breaks.
+    // Defer the multi-minute dense-ANN index build OFF the startup critical path
+    // (same discipline as the unified-matview rebuild directly above). Building an
+    // ANN index on `file_chunks.embedding_v2` (~740k vectors) inline in
+    // `run_migrations` blew past systemd's `TimeoutStartSec` → SIGKILL → crash loop.
+    //
+    // The backend is a config choice (`[vector] dense_ann_backend`, default `hnsw`):
+    //   • `hnsw`    → `ensure_file_chunks_hnsw_dense_ann` (leak-free; also the
+    //                 reversion path that rebuilds HNSW and drops a leftover diskann
+    //                 index after the 2026-07-20 pgvectorscale OOM).
+    //   • `diskann` → `ensure_file_chunks_diskann_index` (pgvectorscale StreamingDiskANN
+    //                 + SBQ; OFF by default pending the upstream per-scan leak fix).
+    // Both are idempotent, safe every boot, and keep a working index on any failure
+    // so dense ANN never breaks.
     {
         let pool = db_pool.clone();
+        let vector_cfg = config_snapshot.vector.clone();
         tokio::spawn(async move {
-            if let Err(e) = db::migrations::ensure_file_chunks_diskann_index(&pool).await {
-                tracing::error!(
-                    error = %e,
-                    "background diskann index ensure failed; dense ANN stays on HNSW until the \
-                     next successful build"
-                );
+            match vector_cfg.dense_ann_backend {
+                config::DenseAnnBackend::Hnsw => {
+                    if let Err(e) =
+                        db::migrations::ensure_file_chunks_hnsw_dense_ann(&pool, &vector_cfg).await
+                    {
+                        tracing::error!(
+                            error = %e,
+                            "background HNSW dense-ANN ensure failed; if a diskann index remains it \
+                             will keep serving (and leaking) until the next successful run"
+                        );
+                    }
+                }
+                config::DenseAnnBackend::Diskann => {
+                    if let Err(e) =
+                        db::migrations::ensure_file_chunks_diskann_index(&pool, &vector_cfg).await
+                    {
+                        tracing::error!(
+                            error = %e,
+                            "background diskann index ensure failed; dense ANN stays on HNSW until \
+                             the next successful build"
+                        );
+                    }
+                }
             }
         });
     }

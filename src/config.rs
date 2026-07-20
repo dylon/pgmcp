@@ -2609,6 +2609,25 @@ pub struct DatabaseConfig {
     #[serde(default = "default_max_connections")]
     pub max_connections: u32,
 
+    /// Per-backend `work_mem` pinned on every pooled connection in
+    /// `after_connect`. Bounds the memory a single sort / hash / hash-aggregate
+    /// node can grab, so pgmcp's backends are independent of the cluster's
+    /// `work_mem` — a high cluster value would otherwise let one heavy analytic
+    /// query balloon a backend (leader + parallel workers each grab it). Heavy
+    /// crons still raise `maintenance_work_mem` via `SET LOCAL` in their own
+    /// transaction, which is unaffected by this. Accepts unit-suffixed values
+    /// (`"16MB"`, `"64MB"`). Default `"16MB"`.
+    #[serde(default = "default_work_mem")]
+    pub work_mem: String,
+
+    /// Per-backend `max_parallel_workers_per_gather` pinned on every pooled
+    /// connection. Caps intra-query parallel fan-out (leader + N worker backends,
+    /// each holding its own `work_mem`) regardless of the cluster setting, so a
+    /// single statement cannot spawn an unbounded set of memory-holding workers.
+    /// Default 2.
+    #[serde(default = "default_max_parallel_workers_per_gather")]
+    pub max_parallel_workers_per_gather: u32,
+
     /// Server-side `statement_timeout` applied to every pooled connection.
     /// Stops runaway analytic queries from holding a connection + locks for
     /// hours. Long-running cron queries that legitimately exceed this raise
@@ -2657,8 +2676,12 @@ pub struct DatabaseConfig {
     pub pool_idle_timeout_secs: u64,
 
     /// `sqlx` pool-level `max_lifetime`. Connections older than this are
-    /// recycled regardless of activity. Bounds long-term resource drift
-    /// in pgbouncer/pgpool middle-tier scenarios.
+    /// recycled regardless of activity. A PostgreSQL backend's RSS never shrinks
+    /// in place, so recycling on a bounded lifetime is the ONLY way to return
+    /// memory a backend accumulates over its life to the OS — including any
+    /// per-scan leak inside a vector-index extension (the 2026-07-20
+    /// pgvectorscale diskann OOM). Lower = tighter bound on worst-case
+    /// Σ(per-backend RSS), at the cost of more reconnects.
     #[serde(default = "default_pool_max_lifetime_secs")]
     pub pool_max_lifetime_secs: u64,
 
@@ -2691,6 +2714,8 @@ impl Default for DatabaseConfig {
             user: default_db_user(),
             password: None,
             max_connections: default_max_connections(),
+            work_mem: default_work_mem(),
+            max_parallel_workers_per_gather: default_max_parallel_workers_per_gather(),
             statement_timeout_ms: default_statement_timeout_ms(),
             hybrid_text_leg_timeout_ms: default_hybrid_text_leg_timeout_ms(),
             idle_in_transaction_timeout_ms: default_idle_in_transaction_timeout_ms(),
@@ -3140,6 +3165,12 @@ fn default_db_user() -> String {
 fn default_max_connections() -> u32 {
     40
 }
+fn default_work_mem() -> String {
+    "16MB".to_string()
+}
+fn default_max_parallel_workers_per_gather() -> u32 {
+    2
+}
 fn default_statement_timeout_ms() -> u32 {
     30_000
 }
@@ -3159,7 +3190,12 @@ fn default_pool_idle_timeout_secs() -> u64 {
     1_800
 }
 fn default_pool_max_lifetime_secs() -> u64 {
-    7_200
+    // 30 min (was 2 h). A pooled backend's RSS never shrinks in place, so
+    // recycling on a bounded lifetime is the only reclaim path for memory a
+    // backend accumulates over its life — including any per-scan leak in a
+    // vector-index extension (2026-07-20 pgvectorscale diskann OOM). Shorter =
+    // tighter bound on worst-case Σ(per-backend RSS) at the cost of more reconnects.
+    1_800
 }
 fn default_test_before_acquire() -> bool {
     true
@@ -3226,6 +3262,24 @@ impl Default for EmbeddingsConfig {
     }
 }
 
+/// Which approximate-nearest-neighbour index backs dense semantic search on
+/// `file_chunks.embedding_v2`.
+///
+/// A closed, construction-time choice, so it is an enum (repo idiom — see
+/// `src/fcm/mod.rs`), not a bool/string. The query SQL (`embedding_v2 <=> $1`)
+/// is byte-identical for both backends; only which index the planner uses
+/// differs, so switching is a pure index swap with no query changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DenseAnnBackend {
+    /// pgvector HNSW (`idx_file_chunks_embedding_v2`). Leak-free and the default.
+    #[default]
+    Hnsw,
+    /// pgvectorscale StreamingDiskANN + SBQ (`idx_file_chunks_embedding_v2_diskann`).
+    /// Off by default — see [`VectorConfig::dense_ann_backend`].
+    Diskann,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VectorConfig {
     /// HNSW index `m` parameter: max number of bi-directional links per node.
@@ -3252,8 +3306,9 @@ pub struct VectorConfig {
     /// during HNSW index builds. The daemon-wide default
     /// (`[database].statement_timeout_ms = 30000`) is appropriate for
     /// query paths but kills large HNSW builds; this knob raises the
-    /// ceiling specifically for the build transaction. `0` (the
-    /// default) disables the timeout for HNSW builds.
+    /// ceiling specifically for the build transaction. Default 3600 (1 h)
+    /// — a finite, generous cap so a runaway build is cancelled rather than
+    /// left to grow until OOM; `0` disables the timeout (not recommended).
     #[serde(default = "default_hnsw_build_statement_timeout_secs")]
     pub hnsw_build_statement_timeout_secs: u64,
     /// `max_parallel_maintenance_workers` used by `SET LOCAL` during
@@ -3262,6 +3317,26 @@ pub struct VectorConfig {
     /// the cluster's typical headroom and pgvector's recommendation).
     #[serde(default = "default_hnsw_max_parallel_workers")]
     pub hnsw_max_parallel_workers: u32,
+
+    /// Which ANN index backs dense semantic search on `file_chunks.embedding_v2`.
+    /// `hnsw` (default) uses pgvector's leak-free HNSW index. `diskann` uses
+    /// pgvectorscale StreamingDiskANN + SBQ (ADR-037) and is **disabled by
+    /// default**: pgvectorscale 0.9.0 leaks memory on every index scan (the
+    /// OID-17176 `TupleDesc` pin plus a co-located allocation on the scan-teardown
+    /// path), which accumulated in long-lived pooled backends and OOM-killed the
+    /// host on 2026-07-20 (see `docs/scientific-ledger/oom-pgvectorscale-diskann-2026-07-20.md`).
+    /// Only set `diskann` once the extension is patched and verified RSS-stable
+    /// under sustained scan load (ADR-037 re-enable criteria).
+    #[serde(default)]
+    pub dense_ann_backend: DenseAnnBackend,
+
+    /// Per-transaction `statement_timeout` (seconds) for the pgvectorscale diskann
+    /// `CREATE INDEX CONCURRENTLY` build. A finite, generous cap so a runaway or
+    /// leaking build is cancelled rather than left to grow until OOM — the prior
+    /// `0` (unlimited) posture removed the only ceiling. Default 3600 (1 h);
+    /// `0` disables (not recommended).
+    #[serde(default = "default_diskann_build_statement_timeout_secs")]
+    pub diskann_build_statement_timeout_secs: u64,
 }
 
 impl Default for VectorConfig {
@@ -3273,6 +3348,8 @@ impl Default for VectorConfig {
             hnsw_maintenance_work_mem: default_hnsw_maintenance_work_mem(),
             hnsw_build_statement_timeout_secs: default_hnsw_build_statement_timeout_secs(),
             hnsw_max_parallel_workers: default_hnsw_max_parallel_workers(),
+            dense_ann_backend: DenseAnnBackend::default(),
+            diskann_build_statement_timeout_secs: default_diskann_build_statement_timeout_secs(),
         }
     }
 }
@@ -3290,10 +3367,17 @@ fn default_hnsw_maintenance_work_mem() -> String {
     "2GB".to_string()
 }
 fn default_hnsw_build_statement_timeout_secs() -> u64 {
-    0
+    // Finite, generous cap (1 h). Previously 0 (unlimited); a build that grows
+    // memory unbounded must be cancelled rather than left to OOM the host.
+    3600
 }
 fn default_hnsw_max_parallel_workers() -> u32 {
     4
+}
+fn default_diskann_build_statement_timeout_secs() -> u64 {
+    // Finite cap on the pgvectorscale StreamingDiskANN build (1 h). Replaces the
+    // `0`/unlimited posture (commit a727e64) that left a leaking build uncapped.
+    3600
 }
 
 fn default_model() -> String {
@@ -5001,6 +5085,56 @@ mod tests {
     fn test_default_config_parses() {
         let toml_str = Config::default_toml();
         let _config: Config = toml::from_str(&toml_str).expect("Default config should parse");
+    }
+
+    #[test]
+    fn dense_ann_backend_defaults_to_hnsw_and_round_trips() {
+        // The entire 2026-07-20 pgvectorscale-diskann OOM fix hinges on dense ANN
+        // defaulting to leak-free HNSW (diskann is opt-in only). Guard the default
+        // and the on-the-wire tags so a serde/default regression can't silently
+        // re-enable the leaking backend.
+        assert_eq!(DenseAnnBackend::default(), DenseAnnBackend::Hnsw);
+        assert_eq!(
+            VectorConfig::default().dense_ann_backend,
+            DenseAnnBackend::Hnsw
+        );
+        // The shipped default TOML must also resolve to HNSW.
+        let cfg: Config = toml::from_str(&Config::default_toml()).expect("default config parses");
+        assert_eq!(cfg.vector.dense_ann_backend, DenseAnnBackend::Hnsw);
+        // snake_case wire tags.
+        assert_eq!(
+            serde_json::to_string(&DenseAnnBackend::Hnsw).expect("ser"),
+            "\"hnsw\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DenseAnnBackend::Diskann).expect("ser"),
+            "\"diskann\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DenseAnnBackend>("\"diskann\"").expect("de"),
+            DenseAnnBackend::Diskann
+        );
+    }
+
+    #[test]
+    fn backend_memory_guardrail_defaults() {
+        // Defense-in-depth defaults from the 2026-07-20 OOM fix.
+        let db = DatabaseConfig::default();
+        assert_eq!(db.work_mem, "16MB");
+        assert_eq!(db.max_parallel_workers_per_gather, 2);
+        assert_eq!(
+            db.pool_max_lifetime_secs, 1_800,
+            "backend recycle bound (was 7200)"
+        );
+        let v = VectorConfig::default();
+        assert_eq!(
+            v.hnsw_build_statement_timeout_secs, 3_600,
+            "finite HNSW build cap (was 0/unlimited)"
+        );
+        assert_eq!(
+            v.diskann_build_statement_timeout_secs, 3_600,
+            "finite diskann build cap (was 0/unlimited)"
+        );
     }
 
     #[test]

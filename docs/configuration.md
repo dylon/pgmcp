@@ -54,6 +54,18 @@ user = "pgmcp"
 # password via PGMCP_DB_PASSWORD env var or:
 # password = "secret"
 max_connections = 40
+# Per-backend memory/parallelism guardrails, pinned on every pooled connection in
+# `after_connect`, so pgmcp's footprint is independent of the cluster's tuning. A
+# high cluster `work_mem` would otherwise let one heavy sort/hash query — times
+# leader + parallel workers — balloon a backend (2026-07-20 pgvectorscale OOM
+# defense-in-depth). Heavy crons still raise `maintenance_work_mem` via `SET LOCAL`.
+work_mem = "16MB"                       # per-node sort/hash memory ceiling
+max_parallel_workers_per_gather = 2     # cap intra-query parallel fan-out
+# Recycle pooled backends on a bounded lifetime. A PostgreSQL backend's RSS never
+# shrinks in place, so recycling is the only way to return memory it accumulates
+# (including any per-scan leak in a vector-index extension) to the OS. Default
+# 1800 (30 min); the deployed host uses 900 (15 min) after the 2026-07-20 OOM.
+pool_max_lifetime_secs = 1800
 # Per-session server-side timeouts (milliseconds), applied to every pooled
 # connection. Long-running cron queries raise their own ceiling via
 # `SET LOCAL` inside a transaction.
@@ -82,24 +94,34 @@ use_gpu = false
 hnsw_m = 24
 hnsw_ef_construction = 200
 ef_search = 100
+# Finite build timeouts (seconds) for the dense-ANN index builds — a runaway or
+# leaking build is cancelled rather than left to OOM the host (replaces the former
+# 0/unlimited). Default 3600 (1 h) each.
+hnsw_build_statement_timeout_secs = 3600
+diskann_build_statement_timeout_secs = 3600
 
-# Optional: pgvectorscale StreamingDiskANN + SBQ dense ANN (ADR-037, P6g).
+# Dense-ANN index backend for file_chunks.embedding_v2 (ADR-037, P6g).
 #
-# If the `vectorscale` extension is enabled in the pgmcp database, the v76
-# migration replaces the HNSW dense-ANN index on file_chunks.embedding_v2 with a
-# pgvectorscale `diskann` index (Statistical Binary Quantization: a compact binary
-# coarse scan + full-precision rerank). This roughly halves the ANN's resident
-# memory and cuts the semantic_search p95, with recall preserved by the rerank —
-# and, unlike a Matryoshka prefix (BGE-M3 is not MRL-trained), it is sound for
-# this model. It is a graceful no-op when the extension is absent (HNSW stays).
+#   "hnsw"    (DEFAULT) — pgvector HNSW (idx_file_chunks_embedding_v2). Leak-free.
+#   "diskann"           — pgvectorscale StreamingDiskANN + SBQ. OFF BY DEFAULT.
 #
-# One-time superuser prerequisite (note the -d pgmcp — the extension is
-# per-database; enabling it in the default `postgres` DB does nothing for pgmcp):
+# The dense query SQL (embedding_v2 <=> $1) is identical for both, so this is a
+# pure index swap. On "hnsw" the daemon rebuilds the HNSW index if missing and
+# drops any leftover diskann index (CONCURRENTLY); on "diskann" it builds the
+# diskann index (when the `vectorscale` extension is enabled in the pgmcp DB) and
+# drops HNSW once the diskann index is valid.
 #
+# ⚠ Do NOT set "diskann" yet. pgvectorscale 0.9.0 leaks memory on every diskann
+# index scan (OID-17176 TupleDesc pin + a co-located unreclaimed allocation), which
+# accumulated in long-lived pooled backends and OOM-killed the host on 2026-07-20
+# (six backends at 7.6–19.5 GB). Upstream `main` has no fix. Re-enable only after
+# the extension is patched and verified RSS-stable under sustained scan load — see
+# docs/decisions/037-pgvectorscale-diskann-sbq.md (2026-07-20 status update) and
+# docs/scientific-ledger/oom-pgvectorscale-diskann-2026-07-20.md.
+dense_ann_backend = "hnsw"
+#
+# diskann prerequisite (one-time, superuser; per-database — note the -d pgmcp):
 #   sudo -u postgres psql -d pgmcp -c "CREATE EXTENSION IF NOT EXISTS vectorscale CASCADE;"
-#
-# Then restart the daemon; v76 builds the diskann index (a few minutes on a large
-# corpus, CONCURRENTLY) and drops the HNSW index once the diskann index is valid.
 
 [mcp]
 transport = "stdio"
@@ -244,6 +266,9 @@ trim_above_rss_mib = 4096        # poll-cadence malloc_trim whenever RSS ≥ thi
 | `database`   | `user`                            | `pgmcp`                             | Database user                                  |
 | `database`   | `password`                        | `None`                              | Database password (prefer `PGMCP_DB_PASSWORD`) |
 | `database`   | `max_connections`                 | `40`                                | Connection pool size                           |
+| `database`   | `work_mem`                        | `"16MB"`                            | Per-backend sort/hash memory ceiling (pinned)  |
+| `database`   | `max_parallel_workers_per_gather` | `2`                                 | Per-backend intra-query parallel-worker cap    |
+| `database`   | `pool_max_lifetime_secs`          | `1800`                              | Recycle pooled backends after this (RSS reclaim)|
 | `embeddings` | `model`                           | `all-MiniLM-L6-v2`                  | Sentence-transformer model name                |
 | `embeddings` | `dimensions`                      | `384`                               | Embedding vector dimensions                    |
 | `embeddings` | `chunk_size_lines`                | `50`                                | Lines per chunk                                |
@@ -254,6 +279,9 @@ trim_above_rss_mib = 4096        # poll-cadence malloc_trim whenever RSS ≥ thi
 | `vector`     | `hnsw_m`                          | `24`                                | HNSW max bi-directional links per node         |
 | `vector`     | `hnsw_ef_construction`            | `200`                               | HNSW candidate list size during construction   |
 | `vector`     | `ef_search`                       | `100`                               | HNSW candidate list size during search         |
+| `vector`     | `dense_ann_backend`               | `"hnsw"`                            | Dense-ANN index: `hnsw` (default) / `diskann` (off — leak) |
+| `vector`     | `hnsw_build_statement_timeout_secs` | `3600`                            | Finite cap on the HNSW build (was 0/unlimited) |
+| `vector`     | `diskann_build_statement_timeout_secs` | `3600`                         | Finite cap on the diskann build (was 0/unlimited) |
 | `mcp`        | `transport`                       | `stdio`                             | Transport mode                                 |
 | `mcp`        | `host`                            | `127.0.0.1`                         | Daemon bind address                            |
 | `mcp`        | `port`                            | `3100`                              | Daemon port                                    |

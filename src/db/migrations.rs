@@ -107,7 +107,7 @@ use versioning::*;
 
 use tracing::info;
 
-use crate::config::VectorConfig;
+use crate::config::{DenseAnnBackend, VectorConfig};
 
 const INITIAL_SCHEMA_VERSION: i32 = 1;
 
@@ -5224,9 +5224,22 @@ async fn ensure_memory_v2_hnsw_index(
 /// then return); an INVALID remnant from a prior aborted `CONCURRENTLY` build is
 /// dropped and rebuilt; an absent extension is a no-op. Calling it twice in a row
 /// is safe.
-pub async fn ensure_file_chunks_diskann_index(pool: &PgPool) -> Result<(), sqlx::Error> {
+pub async fn ensure_file_chunks_diskann_index(
+    pool: &PgPool,
+    config: &VectorConfig,
+) -> Result<(), sqlx::Error> {
     const DISKANN_INDEX: &str = "idx_file_chunks_embedding_v2_diskann";
     const HNSW_INDEX: &str = "idx_file_chunks_embedding_v2";
+
+    // The dense-ANN backend is a config choice (`[vector] dense_ann_backend`).
+    // When it is not `diskann`, `ensure_file_chunks_hnsw_dense_ann` owns the index
+    // and this function is a no-op — so the flag alone fully governs the backend
+    // even if the boot dispatch ever reaches both. diskann is OFF by default
+    // because pgvectorscale 0.9.0 leaks memory per scan (2026-07-20 OOM); see
+    // `VectorConfig::dense_ann_backend`.
+    if config.dense_ann_backend != DenseAnnBackend::Diskann {
+        return Ok(());
+    }
 
     // Is the diskann access method present in THIS database? (Has a superuser run
     // `CREATE EXTENSION vectorscale` in the pgmcp DB?) If not, keep HNSW — which
@@ -5295,15 +5308,23 @@ pub async fn ensure_file_chunks_diskann_index(pool: &PgPool) -> Result<(), sqlx:
             .await?;
         // The pool's after-connect sets a bounded statement_timeout + lock_timeout on
         // EVERY connection (so no single query can wedge the daemon). A StreamingDiskANN
-        // build over ~740k vectors takes minutes and MUST NOT be canceled by them —
-        // without this the CREATE INDEX CONCURRENTLY dies with "canceling statement due
-        // to statement timeout" and the cleanup DROP with "lock timeout". This is a
-        // detached, build-only connection (discarded on drop), so clearing the timeouts
-        // here can never leak back into the shared pool. (Second half of the crash-loop
-        // fix: parallel-disable stops the XID error, timeout-disable lets the build run.)
-        sqlx::query("SET statement_timeout = 0")
-            .execute(&mut conn)
-            .await?;
+        // build over ~740k vectors takes minutes and would be canceled by the 30 s
+        // default — so raise the ceiling on this detached, build-only connection
+        // (discarded on drop, so it can never leak back into the shared pool). We use a
+        // FINITE cap (`diskann_build_statement_timeout_secs`, default 1 h) rather than
+        // the former `0`/unlimited: a build that grows memory unbounded (the 2026-07-20
+        // pgvectorscale leak) must be cancelled, not left to OOM. statement_timeout
+        // bounds the whole statement including lock waits, so it is the runaway backstop;
+        // lock_timeout stays 0 so CONCURRENTLY can wait out transient lock contention
+        // (the total time is still capped by statement_timeout).
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET statement_timeout = {}",
+            config
+                .diskann_build_statement_timeout_secs
+                .saturating_mul(1000)
+        )))
+        .execute(&mut conn)
+        .await?;
         sqlx::query("SET lock_timeout = 0")
             .execute(&mut conn)
             .await?;
@@ -5375,6 +5396,123 @@ pub async fn ensure_file_chunks_diskann_index(pool: &PgPool) -> Result<(), sqlx:
             "ensure_file_chunks_diskann_index: diskann index did not report valid after build; \
              keeping the HNSW index as a fallback (a re-run will retry the diskann build)"
         );
+    }
+    Ok(())
+}
+
+/// Ensure the pgvector **HNSW** index backs dense ANN on `file_chunks.embedding_v2`
+/// — the `dense_ann_backend = "hnsw"` path (the default, and the reversion target
+/// after the 2026-07-20 pgvectorscale diskann OOM).
+///
+/// This is the counterpart to [`ensure_file_chunks_diskann_index`]. On a box that
+/// previously ran diskann, the HNSW index was dropped and `ensure_memory_v2_hnsw_index`
+/// deliberately SKIPS rebuilding it while a diskann index exists — so nothing would
+/// restore HNSW on its own. This function does, then removes the leaking diskann index.
+///
+/// Deferred OFF the startup critical path (an HNSW build over ~740k vectors takes
+/// minutes) exactly like the diskann build it replaces. Idempotent and safe every boot:
+/// a present HNSW index + absent diskann index ⇒ both steps no-op.
+///
+/// # Ordering
+///
+/// Build HNSW **first** (diskann keeps serving during the build → no query-availability
+/// gap), **then** drop diskann — reclaiming its RAM and, critically, ending the per-scan
+/// leak. The drop uses `CONCURRENTLY` on a dedicated detached connection so the live
+/// `file_chunks` write workload is never blocked by an `ACCESS EXCLUSIVE` lock.
+pub async fn ensure_file_chunks_hnsw_dense_ann(
+    pool: &PgPool,
+    config: &VectorConfig,
+) -> Result<(), sqlx::Error> {
+    const HNSW_INDEX: &str = "idx_file_chunks_embedding_v2";
+    const DISKANN_INDEX: &str = "idx_file_chunks_embedding_v2_diskann";
+
+    // 1. Rebuild the HNSW index if ABSENT. Key off index existence, NOT the
+    //    `[vector]`-param gate `ensure_memory_v2_hnsw_index` uses: on the reversion
+    //    box the stored params still match, so that param-gate would skip and leave
+    //    the index missing. `relkind = 'i'` scopes the name to an index.
+    let hnsw_present: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = $1 AND relkind = 'i')",
+    )
+    .bind(HNSW_INDEX)
+    .fetch_one(pool)
+    .await?;
+    if !hnsw_present {
+        info!(
+            "ensure_file_chunks_hnsw_dense_ann: HNSW index {HNSW_INDEX} absent; building on \
+             file_chunks.embedding_v2 (may take minutes on ~740k rows)"
+        );
+        // Interpolated values are the compile-time const name + numeric config
+        // params (no user input), so AssertSqlSafe (inside build_hnsw_index) is sound.
+        let create_sql = format!(
+            "CREATE INDEX IF NOT EXISTS {HNSW_INDEX} ON file_chunks \
+             USING hnsw (embedding_v2 vector_cosine_ops) \
+             WITH (m = {}, ef_construction = {})",
+            config.hnsw_m, config.hnsw_ef_construction
+        );
+        build_hnsw_index(pool, config, &create_sql).await?;
+        // Keep `ensure_memory_v2_hnsw_index`'s param-gate consistent, so it does not
+        // pointlessly drop + rebuild this index on the next boot.
+        let current_params = format!(
+            "m={},ef_construction={}",
+            config.hnsw_m, config.hnsw_ef_construction
+        );
+        sqlx::query(
+            "INSERT INTO pgmcp_metadata (key, value) \
+             VALUES ('memory_v2_file_chunks_hnsw_params', $1) \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(&current_params)
+        .execute(pool)
+        .await?;
+    }
+
+    // 2. Drop the diskann index if present — reclaims its RAM and STOPS the leaking
+    //    per-scan path. Only after the HNSW index is confirmed present (step 1), so
+    //    dense search always has an index. `DROP INDEX CONCURRENTLY` on a dedicated
+    //    detached connection with the pool's bounded timeouts lifted: CONCURRENTLY
+    //    avoids the ACCESS EXCLUSIVE lock that would stall the live indexer, and the
+    //    detached connection is discarded on drop so the lifted timeouts never leak
+    //    back into the shared pool. Best-effort: a surviving diskann index only wastes
+    //    RAM (both indexes answer the same query) and is retried next boot, so on
+    //    failure log at error! (ADR-021) and do not propagate.
+    let diskann_present: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = $1 AND relkind = 'i')",
+    )
+    .bind(DISKANN_INDEX)
+    .fetch_one(pool)
+    .await?;
+    if diskann_present {
+        let drop_res: Result<(), sqlx::Error> = async {
+            let mut conn = pool.acquire().await?.detach();
+            sqlx::query("SET statement_timeout = 0")
+                .execute(&mut conn)
+                .await?;
+            sqlx::query("SET lock_timeout = 0")
+                .execute(&mut conn)
+                .await?;
+            // CONCURRENTLY cannot run inside a transaction block; a detached sqlx
+            // connection executes in autocommit, so this is valid.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {DISKANN_INDEX}"
+            )))
+            .execute(&mut conn)
+            .await?;
+            Ok(())
+        }
+        .await;
+        match drop_res {
+            Ok(()) => info!(
+                "ensure_file_chunks_hnsw_dense_ann: dropped diskann index {DISKANN_INDEX}; dense \
+                 ANN is now served by HNSW {HNSW_INDEX}. Reclaimed its resident RAM and ended the \
+                 pgvectorscale per-scan memory leak."
+            ),
+            Err(e) => tracing::error!(
+                error = %e,
+                "ensure_file_chunks_hnsw_dense_ann: failed to drop the diskann index \
+                 {DISKANN_INDEX} after building the HNSW index; it will be retried next boot \
+                 (both indexes answer the same query, so search stays correct meanwhile)"
+            ),
+        }
     }
     Ok(())
 }

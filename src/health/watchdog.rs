@@ -210,6 +210,13 @@ pub fn spawn_memory_watchdog(
                             rss_mib = rss >> 20,
                             pause_avail_mib = mg.pause_avail_mib,
                             pause_rss_mib = pause_rss >> 20,
+                            // Surface pgvectorscale diskann scan-leak pressure alongside the
+                            // memory-pressure event: a large / rising count is direct evidence
+                            // that the per-scan leak is a contributor (relevant only when
+                            // `[vector] dense_ann_backend = "diskann"`; 0 under the HNSW default).
+                            // See the 2026-07-20 OOM ledger.
+                            pgvectorscale_leak_notices =
+                                crate::logging::pgrx_tupledesc_leak_dropped_count(),
                             "memory-watchdog: entering pressure — pausing heavy crons + indexing, trimming heap"
                         );
                         // Return retained glibc-arena high-water to the kernel.

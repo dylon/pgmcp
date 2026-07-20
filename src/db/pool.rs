@@ -26,6 +26,9 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<PgPool, sqlx::Error>
     let idle_in_tx_timeout_ms = config.idle_in_transaction_timeout_ms;
     let lock_timeout_ms = config.lock_timeout_ms;
     let client_conn_check_ms = config.client_connection_check_interval_ms;
+    // Per-backend memory/parallelism guardrails (2026-07-20 OOM defense-in-depth).
+    let work_mem = config.work_mem.clone();
+    let max_parallel_workers_per_gather = config.max_parallel_workers_per_gather;
 
     let pool = PgPoolOptions::new()
         .max_connections(config.max_connections)
@@ -34,6 +37,10 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<PgPool, sqlx::Error>
         .max_lifetime(Duration::from_secs(config.pool_max_lifetime_secs))
         .test_before_acquire(config.test_before_acquire)
         .after_connect(move |conn, _meta| {
+            // Escaped, per-invocation copy — the `after_connect` closure is `Fn`
+            // (called once per new backend), so it may only borrow the captured
+            // `work_mem` to build a fresh owned string each time.
+            let work_mem = work_mem.replace('\'', "''");
             Box::pin(async move {
                 // Base per-session GUCs — valid on every supported PostgreSQL
                 // version. `application_name = 'pgmcp'` labels our backends in
@@ -59,9 +66,18 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<PgPool, sqlx::Error>
                 // "hnsw graph no longer fits into maintenance_work_mem") are at or
                 // above WARNING and still surface. Suppressing at the source means
                 // the server never sends them, so there is nothing for sqlx to log.
+                // `work_mem` / `max_parallel_workers_per_gather` are pinned per
+                // backend so pgmcp's memory footprint is independent of the
+                // cluster's tuning: a high cluster `work_mem` would otherwise let
+                // one heavy sort/hash query — multiplied across leader + parallel
+                // workers — balloon a backend (2026-07-20 OOM defense-in-depth).
+                // Heavy crons that need more raise `maintenance_work_mem` via
+                // `SET LOCAL` in their own transaction, which is unaffected by this.
                 let base = format!(
                     "SET application_name = 'pgmcp'; \
                      SET client_min_messages = warning; \
+                     SET work_mem = '{work_mem}'; \
+                     SET max_parallel_workers_per_gather = {max_parallel_workers_per_gather}; \
                      SET statement_timeout = {statement_timeout_ms}; \
                      SET idle_in_transaction_session_timeout = {idle_in_tx_timeout_ms}; \
                      SET lock_timeout = {lock_timeout_ms};"

@@ -1,6 +1,10 @@
 # ADR-037 — Dense ANN on pgvectorscale StreamingDiskANN + SBQ
 
-- **Status:** Accepted (P6g, Part II Phase C of the log-review / agent-productivity program)
+- **Status:** Accepted 2026-07-19; **disabled by default 2026-07-20** after a
+  pgvectorscale 0.9.0 per-scan memory leak OOM-killed the host — see the
+  **2026-07-20 status update** at the end of this ADR. The decision (SBQ coarse →
+  exact rerank) stands; only its *default activation* is reverted pending an
+  upstream fix.
 - **Date:** 2026-07-19
 - **Supersedes:** the HNSW dense-ANN index on `file_chunks.embedding_v2`
   (`idx_file_chunks_embedding_v2`), when pgvectorscale is available.
@@ -116,3 +120,39 @@ via config is left as a follow-up if recall measurement shows a need.
    ANN's resident memory and p95 latency fall.
 4. A `[vector]` param change with diskann present does NOT rebuild the file_chunks
    HNSW (the diskann-aware guard in `ensure_memory_v2_hnsw_index`).
+
+---
+
+## Status update (2026-07-20): diskann disabled by default — per-scan memory leak
+
+**One day after this ADR shipped, six PostgreSQL backends grew to 7.6–19.5 GB
+(≈82 GB) and the host OOM'd.** Root cause: pgvectorscale 0.9.0's diskann **scan**
+leaks memory per scan (the visible `resource was not closed: TupleDesc (17176,-1)`
+warning plus a co-located, unreclaimed allocation on the scan-teardown path), which
+accumulated in pgmcp's long-lived pooled backends once every dense `semantic_search`
+and the LATERAL-kNN crons were routed onto the diskann index. The "benign… no memory
+growth" claim in commit `b7ada13` was wrong. Full analysis:
+`docs/scientific-ledger/oom-pgvectorscale-diskann-2026-07-20.md`.
+
+**What changed** (decision "HNSW now, patch diskann later"):
+
+- Dense-ANN backend is now a config choice — **`[vector] dense_ann_backend`**
+  (`hnsw` default, `diskann` opt-in). `ensure_file_chunks_hnsw_dense_ann` is the
+  reversion path (rebuild HNSW on index-absence, then `DROP INDEX CONCURRENTLY` the
+  diskann index); `ensure_file_chunks_diskann_index` early-returns unless the flag is
+  `diskann`. The two `ensure_*` functions are dispatched from `cli::daemon` on the flag.
+- Backend-memory guardrails (defense-in-depth): shorter `pool_max_lifetime_secs`
+  (recycle to reclaim leaked backend RSS), pinned per-backend `work_mem` /
+  `max_parallel_workers_per_gather`, and **finite** build `statement_timeout`s
+  (the `diskann_build_statement_timeout_secs` / `hnsw_build_statement_timeout_secs`
+  knobs replace the former `0`/unlimited).
+- The `DropPgrxTupleDescLeak` log filter now **counts** suppressed notices
+  (`pgrx_tupledesc_leak_dropped_count`, surfaced in the memory-watchdog pressure log)
+  instead of silently muting.
+
+**Re-enable criteria for `dense_ann_backend = "diskann"`:** patch the pgvectorscale
+source leak (upstream `main` has no fix), rebuild + re-index, and **verify a single
+backend's RSS stays flat over ≥N thousand diskann scans under sustained load**. Until
+then the "Consequences" HNSW-drop above is intentionally reversed: HNSW is the
+resident dense-ANN and the operational-risk trade-off is re-evaluated with the leak
+fixed.

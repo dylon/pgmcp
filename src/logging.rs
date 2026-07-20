@@ -3,6 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use tracing_subscriber::EnvFilter;
@@ -43,22 +44,42 @@ impl tracing::field::Visit for MessageGrab {
     }
 }
 
-/// A global [`Layer`](tracing_subscriber::Layer) whose sole job is to DROP the
-/// benign pgrx warning that pgvectorscale 0.9.0 emits on every StreamingDiskANN
-/// index scan of `file_chunks`:
+/// Count of pgvectorscale diskann per-scan TupleDesc-leak notices dropped by
+/// [`DropPgrxTupleDescLeak`], exposed via [`pgrx_tupledesc_leak_dropped_count`].
+/// We METER the leak rather than silently muting it: a rising count is direct
+/// evidence of scan-path leak pressure. See
+/// `docs/scientific-ledger/oom-pgvectorscale-diskann-2026-07-20.md`.
+static PGRX_TUPLEDESC_LEAK_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Total pgvectorscale "resource was not closed: TupleDesc" notices suppressed by
+/// [`DropPgrxTupleDescLeak`] since process start. A nonzero / rising value means a
+/// diskann index is being scanned and the pgvectorscale per-scan leak is active
+/// (relevant only when `[vector] dense_ann_backend = "diskann"`).
+pub fn pgrx_tupledesc_leak_dropped_count() -> u64 {
+    PGRX_TUPLEDESC_LEAK_DROPPED.load(Ordering::Relaxed)
+}
+
+/// A global [`Layer`](tracing_subscriber::Layer) that DROPS (from the log) — while
+/// COUNTING — the pgrx warning that pgvectorscale 0.9.0 emits on every
+/// StreamingDiskANN index scan of `file_chunks`:
 ///
 /// ```text
 /// resource was not closed: TupleDesc 0x… (17176,-1)   [target = sqlx::postgres::notice]
 /// ```
 ///
-/// pgvectorscale (built with the pgrx framework) pins the `file_chunks`
-/// composite rowtype TupleDesc (OID 17176) during a diskann scan and does not
-/// release it through pgrx's API; PostgreSQL then emits this WARNING *at
-/// ResourceOwner release* — i.e. exactly when it is already freeing the
-/// descriptor at statement end. The condition is therefore benign and
-/// self-healing (bounded, no memory growth), but it fired ~650×/min and drowned
-/// the daemon log after P6g adopted diskann. `client_min_messages = warning`
-/// does not suppress it (it is WARNING-level, not NOTICE), so we drop it here.
+/// pgvectorscale (built with the pgrx framework) pins the `file_chunks` composite
+/// rowtype TupleDesc (OID 17176) during a diskann scan and does not release it
+/// through pgrx's API; PostgreSQL then emits this WARNING at ResourceOwner release.
+/// The TupleDesc refcount *itself* is force-released there, so an earlier revision
+/// of this comment called the condition "benign… no memory growth" — **that claim
+/// was wrong.** On 2026-07-20 six pooled backends grew to 7.6–19.5 GB (host OOM):
+/// a co-located allocation on the SAME broken scan-teardown path (SBQ
+/// `QuantizedVectorCache` / a `palloc` in a session-lifetime context) is NOT
+/// reclaimed and accumulates per scan in long-lived backends. So this layer only
+/// suppresses the ~650×/min *log spam* (`client_min_messages = warning` cannot — it
+/// is WARNING-level, not NOTICE) and keeps a counter of occurrences; it does NOT
+/// fix the leak. The real fix is upstream (patch pgvectorscale) or, as shipped,
+/// defaulting `dense_ann_backend` to leak-free HNSW.
 ///
 /// A *global* `Layer` (added via `.with(...)` with no per-layer filter) that
 /// returns `false` from [`event_enabled`] suppresses the event for the ENTIRE
@@ -88,11 +109,19 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DropPgrxTupleDescL
         }
         let mut grab = MessageGrab::default();
         event.record(&mut grab);
-        !grab
+        let is_leak_notice = grab
             .0
             .as_deref()
             .unwrap_or_default()
-            .contains("resource was not closed")
+            .contains("resource was not closed");
+        if is_leak_notice {
+            // Meter, don't just mute: the count is the visible signal of the
+            // pgvectorscale diskann scan-path leak (exposed via
+            // pgrx_tupledesc_leak_dropped_count). Then drop the log line.
+            PGRX_TUPLEDESC_LEAK_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 }
 
@@ -572,6 +601,7 @@ mod tests {
             .with(build_env_filter("info", &empty))
             .with(cap.clone());
 
+        let leaks_before = pgrx_tupledesc_leak_dropped_count();
         tracing::subscriber::with_default(subscriber, || {
             // The 64k/scan pgvectorscale diskann leak — must be dropped.
             tracing::warn!(
@@ -599,6 +629,14 @@ mod tests {
         assert!(
             msgs.iter().any(|m| m.contains("a genuine warning")),
             "dropped an unrelated real warning: {msgs:?}"
+        );
+
+        // Metered, not merely muted: the one suppressed leak notice must have
+        // incremented the counter exactly once (the two kept notices must not).
+        assert_eq!(
+            pgrx_tupledesc_leak_dropped_count(),
+            leaks_before + 1,
+            "the dropped pgrx TupleDesc-leak notice must increment the leak counter exactly once"
         );
     }
 }
