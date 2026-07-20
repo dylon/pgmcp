@@ -108,6 +108,41 @@ Decision (user): **"HNSW now, patch diskann later."** Layered:
    surfaced in the memory-watchdog pressure log; the "benign… no growth" comment is
    corrected.
 
+## 5a. Upstream defect fixed and deployed (2026-07-20, same day)
+
+The upstream cause was patched in the local pgvectorscale clone
+(`/home/dylon/.local/opt/pgvectorscale`, branch `fix/diskann-scan-tupledesc-leak`,
+two commits off `main`@`57c88b7`). It was **two** leaks, not one:
+
+1. `util/table_slot.rs` armed `TableSlot`'s RAII wrapper *after* the fallible
+   `index_fetch_tuple`, so `if !valid { return None; }` leaked the `TupleTableSlot`
+   **and** its `PinTupleDesc` reference once per dead rescored candidate
+   (`PgBox::from_pg` is non-owning). Introduced upstream by `b480530`. Fixes #211.
+2. `access_method/scan.rs` `initialize()` overwrote `StorageState` on every
+   `amrescan` without dropping the previous one, and `amendscan` was entirely
+   DEBUG1-gated so it freed nothing. Replaced `leak_and_drop_on_delete` with real
+   ownership (`Box::into_raw`/`from_raw`, idempotent `release_storage()`,
+   unconditional release in `amendscan`, `Drop` backstop).
+
+**Evidence.** A minimal reproduction (500 rows, one k-NN query) emits **60**
+`resource was not closed: TupleDesc (…,-1)` warnings unpatched and **0** patched; an
+all-live control emits 0 either way, localising the defect to the `!valid` branch.
+Under sustained load (~8 000 rescans, one backend) unpatched RSS climbs
+**182.6 → 493.6 MB** monotonically while patched stays flat at **36.0 MB**. The
+regression test is proven discriminating: reverting only the RAII change fails it
+with `left: 2, right: 1` (descriptor refcount incremented, never decremented). Full
+suite 84 passed / 0 failed on PG 18.4 (`--enable-cassert`).
+
+**Deployed + verified in situ (14:00).** The patched extension is installed on the
+system PostgreSQL 18.4. Against the live `pgmcp` database: leak probe **0** (the same
+probe reports 58 unpatched, so the pass is a validated oracle), a ~8 000-rescan load
+**0** leaks, and backend memory flat at **0.97 → 0.98 GB** — versus the 7.6–19.5 GB
+per backend that caused this incident.
+
+Outstanding: only the upstream PR (requires the maintainer-facing CLA signature).
+Re-enabling `dense_ann_backend = "diskann"` in pgmcp is now unblocked but remains a
+deliberate operational choice; HNSW stays the default until then.
+
 ## 6. Follow-up (tracked separately — NOT this change)
 
 Patch the pgvectorscale source leak, then re-enable diskann. Root-cause the growing
