@@ -39,6 +39,7 @@ use std::time::Duration;
 use crossbeam_channel::Sender;
 use sqlx::PgPool;
 use tracing::debug;
+use uuid::Uuid;
 
 use crate::proc_clients::file_events::FileTouchEvent;
 use crate::reactive::observable::Observable;
@@ -212,6 +213,12 @@ async fn write_batch(pool: &PgPool, batch: Vec<FileTouchEvent>, pg_notify_channe
         return;
     }
 
+    // Durable agent↔file↔project rollup (v81): aggregate the *attribution-relevant*
+    // slice of this batch into `agent_file_activity`, the high-signal history that
+    // outlives client_file_events' short raw-retention window. Best-effort and
+    // never blocks the capture path (own errors logged, not propagated).
+    upsert_activity_rollup(pool, &batch, &file_ids, &projects).await;
+
     // Realtime event (topic=client): a coalesced file-touch batch landed. Own-tx,
     // best-effort — compact rollup only (a single batch may span many sessions /
     // paths, so identity lives in the `client_file_events` rows, not here).
@@ -246,6 +253,165 @@ async fn write_batch(pool: &PgPool, batch: Vec<FileTouchEvent>, pg_notify_channe
         {
             debug!(error = %e, "ingest: pg_notify fan-out failed");
         }
+    }
+}
+
+/// Resolve `cgroup_id → mcp_session_id` for a set of cgroups via `mcp_clients`
+/// (the most-recent client per cgroup). Recovers the owning agent's session for
+/// subprocess (`ebpf_cgroup`/`preload`) events that carry only a cgroup — the
+/// same join `client_project_matrix` performs at query time, applied here so the
+/// durable rollup keys on a stable session identity. Best-effort: an empty map on
+/// error just means those events fall back to a `cgroup:<id>` key.
+async fn resolve_cgroup_sessions(pool: &PgPool, cgroup_ids: &[i64]) -> HashMap<i64, String> {
+    if cgroup_ids.is_empty() {
+        return HashMap::new();
+    }
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (cgroup_id) cgroup_id, mcp_session_id
+           FROM mcp_clients
+          WHERE cgroup_id = ANY($1) AND mcp_session_id IS NOT NULL
+          ORDER BY cgroup_id, last_seen DESC",
+    )
+    .bind(cgroup_ids)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter().collect()
+}
+
+/// The stable attribution identity for an event, matching the COALESCE priority
+/// `client_project_matrix` resolves at query time (`src/db/queries/clients.rs`):
+/// explicit MCP session → hook session UUID → cgroup-recovered session →
+/// `agent:<id>` → `cgroup:<id>` → `unknown`. Never empty, so it is a safe
+/// `ON CONFLICT` key (a NULL component would defeat the upsert).
+fn attribution_key(ev: &FileTouchEvent, resolved_session: Option<&str>) -> String {
+    if let Some(s) = ev.mcp_session_id.as_deref().filter(|s| !s.is_empty()) {
+        return s.to_string();
+    }
+    if let Some(u) = ev.session_id {
+        return u.to_string();
+    }
+    if let Some(s) = resolved_session.filter(|s| !s.is_empty()) {
+        return s.to_string();
+    }
+    if let Some(a) = ev.agent_id.as_deref().filter(|s| !s.is_empty()) {
+        return format!("agent:{a}");
+    }
+    if let Some(cg) = ev.cgroup_id {
+        return format!("cgroup:{cg}");
+    }
+    "unknown".to_string()
+}
+
+/// One aggregated `(agent, file, day)` cell accumulated from a write batch.
+struct ActivityCell {
+    attribution_key: String,
+    mcp_session_id: Option<String>,
+    session_id: Option<Uuid>,
+    agent_id: Option<String>,
+    cgroup_id: Option<i64>,
+    project_id: Option<i32>,
+    file_id: Option<i64>,
+    abs_path: String,
+    edit_count: i64,
+    read_count: i64,
+}
+
+/// Upsert the attribution-relevant slice of a batch into `agent_file_activity`
+/// (v81) — the durable agent↔file↔project history that outlives client_file_events'
+/// short raw window. Artifact/vendored paths are excluded here too, so the rollup
+/// stays high-signal even when `[clients] attribution_filter` is off (full-firehose
+/// capture into `client_file_events`). Aggregates per `(attribution_key, abs_path)`
+/// for today's UTC date; `ON CONFLICT` folds repeat touches into the running
+/// per-day counts. Best-effort: a failure is logged, never propagated.
+async fn upsert_activity_rollup(
+    pool: &PgPool,
+    batch: &[FileTouchEvent],
+    file_ids: &HashMap<String, i64>,
+    projects: &HashMap<String, Option<i32>>,
+) {
+    // Resolve cgroup→session once for the batch's cgroups (subprocess events).
+    let cgroups: Vec<i64> = {
+        let mut set: HashSet<i64> = HashSet::new();
+        for ev in batch {
+            if let Some(cg) = ev.cgroup_id {
+                set.insert(cg as i64);
+            }
+        }
+        set.into_iter().collect()
+    };
+    let sessions = resolve_cgroup_sessions(pool, &cgroups).await;
+
+    // Aggregate the relevant events into per-(key, path) cells.
+    let mut cells: HashMap<(String, String), ActivityCell> = HashMap::new();
+    for ev in batch {
+        if !crate::proc_clients::path_filter::is_attribution_relevant(&ev.abs_path) {
+            continue;
+        }
+        let cg = ev.cgroup_id.map(|c| c as i64);
+        let resolved = cg.and_then(|c| sessions.get(&c)).map(String::as_str);
+        let key = attribution_key(ev, resolved);
+        let entry = cells
+            .entry((key.clone(), ev.abs_path.clone()))
+            .or_insert_with(|| ActivityCell {
+                attribution_key: key,
+                mcp_session_id: ev
+                    .mcp_session_id
+                    .clone()
+                    .or_else(|| resolved.map(str::to_string)),
+                session_id: ev.session_id,
+                agent_id: ev.agent_id.clone(),
+                cgroup_id: cg,
+                project_id: projects.get(&ev.abs_path).copied().flatten(),
+                file_id: file_ids.get(&ev.abs_path).copied(),
+                abs_path: ev.abs_path.clone(),
+                edit_count: 0,
+                read_count: 0,
+            });
+        if ev.op.is_write() {
+            entry.edit_count += 1;
+        } else {
+            entry.read_count += 1;
+        }
+    }
+    if cells.is_empty() {
+        return;
+    }
+
+    let now = chrono::Utc::now();
+    let day = now.date_naive();
+    let mut qb = sqlx::QueryBuilder::new(
+        "INSERT INTO agent_file_activity \
+         (attribution_key, mcp_session_id, session_id, agent_id, cgroup_id, \
+          project_id, file_id, abs_path, day, edit_count, read_count, first_ts, last_ts) ",
+    );
+    qb.push_values(cells.values(), |mut b, c| {
+        b.push_bind(&c.attribution_key)
+            .push_bind(&c.mcp_session_id)
+            .push_bind(c.session_id)
+            .push_bind(&c.agent_id)
+            .push_bind(c.cgroup_id)
+            .push_bind(c.project_id)
+            .push_bind(c.file_id)
+            .push_bind(&c.abs_path)
+            .push_bind(day)
+            .push_bind(c.edit_count)
+            .push_bind(c.read_count)
+            .push_bind(now)
+            .push_bind(now);
+    });
+    qb.push(
+        " ON CONFLICT (attribution_key, abs_path, day) DO UPDATE SET \
+            edit_count     = agent_file_activity.edit_count + EXCLUDED.edit_count, \
+            read_count     = agent_file_activity.read_count + EXCLUDED.read_count, \
+            last_ts        = GREATEST(agent_file_activity.last_ts, EXCLUDED.last_ts), \
+            project_id     = COALESCE(EXCLUDED.project_id, agent_file_activity.project_id), \
+            file_id        = COALESCE(EXCLUDED.file_id, agent_file_activity.file_id), \
+            mcp_session_id = COALESCE(EXCLUDED.mcp_session_id, agent_file_activity.mcp_session_id), \
+            agent_id       = COALESCE(EXCLUDED.agent_id, agent_file_activity.agent_id)",
+    );
+    if let Err(e) = qb.build().execute(pool).await {
+        debug!(error = %e, "ingest: agent_file_activity rollup upsert failed (best-effort)");
     }
 }
 

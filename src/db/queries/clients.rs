@@ -283,3 +283,23 @@ pub async fn delete_exited_clients(pool: &PgPool, days: i64) -> Result<u64, sqlx
     .rows_affected();
     Ok(affected)
 }
+
+/// Prune `agent_file_activity` (v81) rows older than `days`, by `day` bucket (the
+/// `db-maintenance` cron; `[clients] agent_activity_retention_days`). This is the
+/// durable agent↔file↔project rollup; a generous window keeps months of history
+/// while bounding growth. `days <= 0` disables (keep forever). Returns rows
+/// deleted.
+pub async fn delete_old_agent_file_activity(pool: &PgPool, days: i64) -> Result<u64, sqlx::Error> {
+    if days <= 0 {
+        return Ok(0);
+    }
+    let affected = sqlx::query(
+        "DELETE FROM agent_file_activity
+          WHERE day < (now() - make_interval(days => $1::int))::date",
+    )
+    .bind(days as i32)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected)
+}

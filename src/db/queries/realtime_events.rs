@@ -122,6 +122,27 @@ pub async fn committed_realtime_events_after(
     }
 }
 
+/// Prune `pgmcp_realtime_events` rows older than `days` (the `db-maintenance`
+/// cron; `[cron] realtime_event_retention_days`). The append-only control-plane
+/// replay log had NO retention — only a per-query replay `LIMIT`. A client
+/// replaying by `seq` never needs events older than a short window (a longer gap
+/// just resyncs), so a bounded window is safe. `days <= 0` disables. Returns rows
+/// deleted.
+pub async fn delete_old_realtime_events(pool: &PgPool, days: i64) -> Result<u64, sqlx::Error> {
+    if days <= 0 {
+        return Ok(0);
+    }
+    let affected = sqlx::query(
+        "DELETE FROM pgmcp_realtime_events
+          WHERE created_at < now() - make_interval(days => $1::int)",
+    )
+    .bind(days as i32)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

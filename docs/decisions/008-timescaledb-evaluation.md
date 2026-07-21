@@ -121,3 +121,46 @@ psql -c "EXPLAIN (ANALYZE, BUFFERS)
 Decision recorded after the unified-graph temporal work (Stages 5a–5e) landed
 the `valid_from`/`valid_to` interval columns + range index, which is the
 graph-side temporal capability TimescaleDB would *not* have provided.
+
+## 2026-07-20 addendum — reconsider trigger fired; the rows were noise, so the decision stands
+
+The first *"When to reconsider"* trigger fired: a single time-series table crossed
+**10 M rows**. `client_file_events` (the eBPF/preload file-touch attribution log,
+ADR-022 — it did not exist, or was negligible, when this ADR was written) reached
+**17 M rows / 7.5 GB** — 16 % of the 47 GB database — and had already caused a
+disk-pressure incident at 31 M rows / 9.7 GB on 2026-07-08. Per the pre-registered
+protocol, the question was reopened. Findings (live profile, 2026-07-20):
+
+| Probe | Result |
+|---|---|
+| Build-artifact / vendored-dir churn (`target/`, `node_modules/`, `.git/`, `*.rlib`, …) | **98.2 %** of rows |
+| Capture source | **100 % the `preload` libc shim**, all `edit`/`write`, under the workspace |
+| Distinct `agent_id` | **1** (the "which agent" dimension was degenerate) |
+| Attribution-relevant rows (source edits) | **~1.8 % (~270 K)** |
+
+The 17 M rows were **instrumentation exhaust** (`cargo build` / `npm install`
+writing artifacts), not telemetry: high volume, zero attribution value, and the
+sole driver of the disk cost — and it *defeated the table's own stated purpose*
+(agent↔file↔project attribution). TimescaleDB would have spent columnar
+compression to store 98 % noise and could not have fixed the degenerate
+`agent_id`.
+
+**Resolution: fix the data at the source, not the storage engine.** ADR-042
+adds an ingest-boundary filter (`src/proc_clients/path_filter.rs`) that rejects
+the artifact churn before it is recorded — a **~55× reduction** (7.5 GB →
+~150 MB) that returns the table to this ADR's "plain PostgreSQL is correct"
+zone (~270 K rows), plus a durable `agent_file_activity` rollup that actually
+serves the intent. **This ADR's decision therefore stands: do not adopt
+TimescaleDB.** The scale trigger was satisfied by *noise*, and once the noise is
+gone every pgmcp time-series table is again well below the crossover. The other
+telemetry tables (`cron_run_history` 99 MB, `pgmcp_realtime_events` 172 MB,
+`mcp_tool_calls`/`quality_report_history` KB–MB) remain plain-PostgreSQL by the
+original rationale; ADR-042/migration v81 additionally bound the two that were
+growing unbounded and add the two missing telemetry-time indexes the webui
+Metrics dashboard needs.
+
+The `timescaledb` extension binaries are installed on the development host
+(2.28.3, PG 18) but are **not** `CREATE EXTENSION`-ed into the `pgmcp` database;
+no hypertable, continuous aggregate, or compression policy was created. The
+benchmark harness above remains valid should a *genuinely* high-cardinality,
+high-signal time-series table appear in the future.

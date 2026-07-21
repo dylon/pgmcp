@@ -766,6 +766,51 @@
 (defn normalized-clients-panel [payload]
   (vec (normalized-clients (:data payload))))
 
+(defn normalized-agent-activity
+  "Shape the flat /api/agent_activity payload (ADR-042) into two widget tables:
+  the agent×project activity matrix and the recent-files drill-down. Reads the
+  exact snake_case keys the Rust serializer emits (`:agent_name`, `:edits`,
+  `:reads`, `:file_count`, `:last_activity`, `:abs_path`) — js->clj keywordizes
+  underscores, so kebab keys would read nil."
+  [payload]
+  (letfn [(tail [p]
+            (let [p (str (or p ""))]
+              (if (> (count p) 64) (str "…" (subs p (- (count p) 64))) p)))]
+    [(when (seq (:agents payload))
+       {:title "Agent × project activity"
+        :table {:columns [{:key :agent :label "Agent"}
+                          {:key :project :label "Project"}
+                          {:key :edits :label "Edits" :align :num}
+                          {:key :reads :label "Reads" :align :num}
+                          {:key :files :label "Files" :align :num}
+                          {:key :last :label "Last activity"}]
+                :rows (mapv (fn [r]
+                              {:agent (or (:agent_name r) "unknown")
+                               :project (or (:project r) "—")
+                               :edits (fmt-int (:edits r))
+                               :reads (fmt-int (:reads r))
+                               :files (fmt-int (:file_count r))
+                               :last (or (:last_activity r) "—")})
+                            (:agents payload))
+                :empty-text "No agent activity in this window."}})
+     (when (seq (:files payload))
+       {:title "Recently edited files"
+        :table {:columns [{:key :agent :label "Agent"}
+                          {:key :project :label "Project"}
+                          {:key :file :label "File"}
+                          {:key :edits :label "Edits" :align :num}
+                          {:key :reads :label "Reads" :align :num}
+                          {:key :last :label "Last activity"}]
+                :rows (mapv (fn [r]
+                              {:agent (or (:agent_name r) "unknown")
+                               :project (or (:project r) "—")
+                               :file (tail (:abs_path r))
+                               :edits (fmt-int (:edits r))
+                               :reads (fmt-int (:reads r))
+                               :last (or (:last_activity r) "—")})
+                            (:files payload))
+                :empty-text "No file activity in this window."}})]))
+
 (defn normalized-database [payload]
   (let [cols (or (:columns payload) [])
         rows (or (:rows payload) [])]

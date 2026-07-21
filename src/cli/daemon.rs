@@ -749,6 +749,10 @@ async fn run_server(config: Config, is_daemon: bool, config_path: PathBuf) -> an
                 Arc::clone(stats_tracker.memory_pressure()),
             );
             stats_tracker.set_file_event_sender(ingest.sender());
+            // ADR-022 attribution filter: drop build-artifact churn at the ingest
+            // fan-in (emit_file_event) so client_file_events stays high-signal and
+            // off the disk-driver path. Default on; opt out via [clients].
+            stats_tracker.set_attribution_filter(c.attribution_filter);
             Some(ingest)
         } else {
             None
@@ -1563,6 +1567,10 @@ async fn run_server(config: Config, is_daemon: bool, config_path: PathBuf) -> an
                 axum::routing::get(api::resources::resources),
             )
             .route("/api/metrics", axum::routing::get(api::metrics::metrics))
+            .route(
+                "/api/agent_activity",
+                axum::routing::get(api::agent_activity::agent_activity),
+            )
             .route(
                 "/api/experiments",
                 axum::routing::get(api::experiments::experiments_list),

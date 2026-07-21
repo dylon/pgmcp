@@ -744,6 +744,15 @@ pub struct StatsTracker {
     /// Read by observability tooling to correlate RSS spikes with cron phase.
     pub heavy_cron_running: AtomicBool,
 
+    /// Reject build-artifact / vendored-directory churn from the subtree-capture
+    /// sources (`preload`/`ebpf`/`proc_fd`) before it enters the ingest channel
+    /// (ADR-022 attribution refactor). `emit_file_event` consults this so the
+    /// filter guards the single fan-in point for every producer; the `client_hook`
+    /// source (deliberate agent tool calls) is exempt. Set once at startup from
+    /// `[clients] attribution_filter` (default on). See
+    /// [`crate::proc_clients::path_filter`].
+    pub attribution_filter: AtomicBool,
+
     /// Per-tool telemetry, keyed by MCP tool name (e.g. `"semantic_search"`,
     /// `"grep"`, `"orient"`). Populated by `record_tool_call()` from the
     /// `instrumented_tool_wrap` helper in `src/mcp/server.rs` once per
@@ -1121,6 +1130,10 @@ impl StatsTracker {
             peak_rss_bytes: AtomicU64::new(0),
             current_rss_bytes: AtomicU64::new(0),
             heavy_cron_running: AtomicBool::new(false),
+            // Default ON: the daemon overrides from config at startup, but any
+            // path that builds a StatsTracker without wiring config (tests, CLI)
+            // gets the safe high-signal default rather than the noise firehose.
+            attribution_filter: AtomicBool::new(true),
             tool_invocations: DashMap::new(),
             tool_telemetry_by_client: DashMap::new(),
             telemetry_rows_written: AtomicU64::new(0),
@@ -1178,12 +1191,34 @@ impl StatsTracker {
         self.file_event_tx.store(Some(std::sync::Arc::new(tx)));
     }
 
+    /// Set whether the attribution filter is active (from `[clients]
+    /// attribution_filter` at startup). See [`Self::attribution_filter`].
+    pub fn set_attribution_filter(&self, enabled: bool) {
+        self.attribution_filter.store(enabled, Ordering::Relaxed);
+    }
+
     /// Emit one file-touch event into the ingestion stream. Best-effort: drops
     /// the event when no stream is registered (capture disabled / CLI mode) or
     /// the bounded buffer is full (`try_send`), so a producer — the REST hook,
     /// the eBPF reader, the liveness sweep — never blocks. Returns whether the
     /// event was accepted.
+    ///
+    /// This is the single fan-in point for every capture source, so the ADR-022
+    /// attribution filter is applied here: build-artifact / vendored-directory
+    /// churn from the *subtree-capture* sources (`preload`/`ebpf`/`ebpf_cgroup`/
+    /// `proc_fd`) is rejected *before* `try_send`, so a `cargo build` flood can
+    /// neither evict real source-edit events from the bounded buffer nor reach the
+    /// DB (2026-07-20: 98.2 % of the 17 M-row table was such noise). The
+    /// `client_hook` source — an agent's deliberate `Read`/`Edit`/`Write` tool
+    /// call — is never filtered: it is attribution-relevant by construction.
     pub fn emit_file_event(&self, ev: crate::proc_clients::file_events::FileTouchEvent) -> bool {
+        use crate::proc_clients::file_events::FileEventSource;
+        if self.attribution_filter.load(Ordering::Relaxed)
+            && ev.source != FileEventSource::ClientHook
+            && !crate::proc_clients::path_filter::is_attribution_relevant(&ev.abs_path)
+        {
+            return false;
+        }
         match self.file_event_tx.load_full() {
             Some(tx) => tx.try_send(ev).is_ok(),
             None => false,
@@ -1738,6 +1773,41 @@ impl Default for StatsTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emit_file_event_filters_artifact_noise_but_exempts_hooks() {
+        use crate::proc_clients::file_events::{FileEventSource, FileOp, FileTouchEvent};
+        let stats = StatsTracker::new();
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        stats.set_file_event_sender(tx);
+
+        let ev = |source, path: &str| FileTouchEvent {
+            source,
+            op: FileOp::Edit,
+            abs_path: path.to_string(),
+            pid: None,
+            ppid: None,
+            root_pid: None,
+            cgroup_id: None,
+            mcp_session_id: None,
+            session_id: None,
+            agent_id: None,
+        };
+
+        // Filter ON (the default). A preload artifact write is dropped …
+        assert!(!stats.emit_file_event(ev(FileEventSource::Preload, "/w/p/target/x.rlib")));
+        // … a preload source edit is kept …
+        assert!(stats.emit_file_event(ev(FileEventSource::Preload, "/w/p/src/main.rs")));
+        // … and a hook touch is kept even on an artifact path (deliberate action).
+        assert!(stats.emit_file_event(ev(FileEventSource::ClientHook, "/w/p/target/x.rlib")));
+        // Exactly the two accepted events reached the channel.
+        assert_eq!(rx.try_iter().count(), 2);
+
+        // Filter OFF restores the full firehose: the artifact write is accepted.
+        stats.set_attribution_filter(false);
+        assert!(stats.emit_file_event(ev(FileEventSource::Preload, "/w/p/target/y.rlib")));
+        assert_eq!(rx.try_iter().count(), 1);
+    }
 
     #[test]
     fn breaker_seam_records_quiet_skip_and_status_reflects_state() {

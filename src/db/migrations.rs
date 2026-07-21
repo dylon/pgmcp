@@ -99,6 +99,7 @@ mod v78_resolution_kind_exact_via_binding;
 mod v79_cpg_cache;
 mod v7_cge_orphan_cleanup;
 mod v80_polyglot_links;
+mod v81_attribution_and_telemetry;
 mod v8_csm_protocols;
 mod v9_quality_report_history;
 mod versioning;
@@ -3184,6 +3185,21 @@ pub async fn run_migrations(
         v80_polyglot_links::POLYGLOT_LINKS,
         v80_polyglot_links::POLYGLOT_LINKS_NAME,
         || v80_polyglot_links::apply(pool),
+    )
+    .await?;
+
+    // ================================================================
+    // v81 — agent↔file↔project attribution rollup (`agent_file_activity`),
+    // the durable product of the ADR-022 attribution refactor, plus Boy-Scout
+    // telemetry-index fixes (cron_run_history.started_at,
+    // quality_report_history.computed_at) the webui Metrics dashboard needs.
+    // See `src/db/migrations/v81_attribution_and_telemetry.rs`.
+    // ================================================================
+    apply_step(
+        pool,
+        v81_attribution_and_telemetry::ATTRIBUTION_AND_TELEMETRY,
+        v81_attribution_and_telemetry::ATTRIBUTION_AND_TELEMETRY_NAME,
+        || v81_attribution_and_telemetry::apply(pool),
     )
     .await?;
 

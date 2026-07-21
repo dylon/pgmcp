@@ -27,6 +27,7 @@
 pub mod ebpf;
 pub mod file_events;
 pub mod ingest;
+pub mod path_filter;
 pub mod preload;
 
 use std::net::SocketAddr;

@@ -17,6 +17,9 @@ pub use queries_experiments::*;
 #[path = "queries/dashboard_metrics.rs"]
 pub mod dashboard_metrics;
 
+#[path = "queries/agent_activity.rs"]
+pub mod agent_activity;
+
 #[path = "queries/work_items.rs"]
 mod queries_work_items;
 pub use queries_work_items::*;

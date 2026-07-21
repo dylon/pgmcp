@@ -41,6 +41,25 @@ pub async fn insert_history(pool: &PgPool, project_id: i32, report: &QualityRepo
     }
 }
 
+/// Prune `quality_report_history` rows older than `days` (the `db-maintenance`
+/// cron; `[cron] quality_history_retention_days`). The table had NO retention —
+/// the 6-hourly quality-history cron appended one row per project indefinitely.
+/// `days <= 0` disables (keep forever). Returns rows deleted.
+pub async fn delete_reports_older_than(pool: &PgPool, days: i64) -> Result<u64, sqlx::Error> {
+    if days <= 0 {
+        return Ok(0);
+    }
+    let affected = sqlx::query(
+        "DELETE FROM quality_report_history
+          WHERE computed_at < now() - make_interval(days => $1::int)",
+    )
+    .bind(days as i32)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected)
+}
+
 /// Recent per-pillar GPAs, oldest → newest, capped at `n` points. Returns an
 /// empty vec (not an error) if the table is missing or empty.
 pub async fn recent_gpas(pool: &PgPool, project_id: i32, n: usize) -> Vec<PillarTrend> {

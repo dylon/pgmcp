@@ -15,6 +15,7 @@
       :resources {:on {:ui/view {:target :$event/view :actions [:push-view]}}}
       :metrics {:on {:ui/view {:target :$event/view :actions [:push-view]}}}
       :clients {:on {:ui/view {:target :$event/view :actions [:push-view]}}}
+      :agent-activity {:on {:ui/view {:target :$event/view :actions [:push-view]}}}
       :database {:on {:ui/view {:target :$event/view :actions [:push-view]}}}
       :logs {:on {:ui/view {:target :$event/view :actions [:push-view]}}}
       :experiments {:on {:ui/view {:target :$event/view :actions [:push-view]}}}}}

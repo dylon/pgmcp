@@ -633,6 +633,25 @@ pub struct ClientsConfig {
     /// batches. Default 7; `0` = keep forever.
     #[serde(default = "default_file_event_retention_days")]
     pub file_event_retention_days: i64,
+    /// Reject build-artifact / vendored-directory churn at the ingest producer
+    /// boundary, before it reaches the `client_file_events` writer (ADR-022
+    /// attribution refactor). The subtree-capture sources (`preload`/`ebpf`/
+    /// `proc_fd`) otherwise record every `open`/`write` a `cargo build` /
+    /// `npm install` makes — a 2026-07-20 profile found **98.2 %** of the 17 M-row
+    /// table was such noise (`target/**`, `node_modules/**`, `*.rlib`, …), zero
+    /// attribution value and the dominant 7.5 GB disk driver. The `client_hook`
+    /// source (deliberate agent tool calls) is never filtered. Default `true`;
+    /// `false` restores the full-firehose capture (e.g. for filesystem forensics).
+    /// Predicate: [`crate::proc_clients::path_filter::is_attribution_relevant`].
+    #[serde(default = "default_true_clients")]
+    pub attribution_filter: bool,
+    /// Retention window (days) for the derived `agent_file_activity` rollup — the
+    /// durable agent↔file↔project history that outlives the short
+    /// `file_event_retention_days` raw window. Pre-aggregated (agent × project ×
+    /// file × day), so it stays small; a generous default keeps months of history.
+    /// Pruned by the `db-maintenance` cron. Default 180; `0` = keep forever.
+    #[serde(default = "default_agent_activity_retention_days")]
+    pub agent_activity_retention_days: i64,
 }
 
 impl Default for ClientsConfig {
@@ -660,6 +679,8 @@ impl Default for ClientsConfig {
             preload_file_rotate_bytes: default_preload_file_rotate_bytes(),
             cwd_project_cache_ttl_secs: default_cwd_project_cache_ttl_secs(),
             file_event_retention_days: default_file_event_retention_days(),
+            attribution_filter: true,
+            agent_activity_retention_days: default_agent_activity_retention_days(),
         }
     }
 }
@@ -670,6 +691,9 @@ fn default_cwd_project_cache_ttl_secs() -> u64 {
 fn default_file_event_retention_days() -> i64 {
     7
 } // prune client_file_events + exited mcp_clients older than this (0 = keep forever)
+fn default_agent_activity_retention_days() -> i64 {
+    180
+} // prune agent_file_activity older than this (0 = keep forever)
 
 impl ClientsConfig {
     /// Resolve the preload shim's datagram socket path. An explicit
@@ -3867,6 +3891,21 @@ pub struct CronConfig {
     #[serde(default = "default_cron_history_retention_days")]
     pub cron_history_retention_days: i64,
 
+    /// Retention window (days) for `quality_report_history`, swept by the
+    /// `db-maintenance` light cron. The 6-hourly quality-history cron appended one
+    /// row per project with NO retention; a year keeps the trend/forecast tools and
+    /// digest well-fed while bounding the (tiny) table. Default 365; `0` = forever.
+    #[serde(default = "default_quality_history_retention_days")]
+    pub quality_history_retention_days: i64,
+
+    /// Retention window (days) for `pgmcp_realtime_events`, swept by the
+    /// `db-maintenance` light cron. The append-only control-plane replay log had no
+    /// retention (only a per-query replay `LIMIT`); a client replaying by `seq`
+    /// never needs old events (a longer gap just resyncs). Default 14; `0` =
+    /// forever.
+    #[serde(default = "default_realtime_event_retention_days")]
+    pub realtime_event_retention_days: i64,
+
     /// Batch size for the embedding-migration cron (default 64).
     #[serde(default = "default_embedding_migration_batch_size")]
     pub embedding_migration_batch_size: usize,
@@ -4146,6 +4185,8 @@ impl Default for CronConfig {
             concurrency_scan_interval_secs: default_concurrency_scan_interval(),
             concurrency_auto_promote: false,
             cron_history_retention_days: default_cron_history_retention_days(),
+            quality_history_retention_days: default_quality_history_retention_days(),
+            realtime_event_retention_days: default_realtime_event_retention_days(),
             embedding_migration_batch_size: default_embedding_migration_batch_size(),
             embedding_migration_max_batches: default_embedding_migration_max_batches(),
             topic_max_mem_fraction: default_topic_max_mem_fraction(),
@@ -4679,6 +4720,12 @@ fn default_polyglot_resolution_interval() -> u64 {
 fn default_cron_history_retention_days() -> i64 {
     30
 }
+fn default_quality_history_retention_days() -> i64 {
+    365
+}
+fn default_realtime_event_retention_days() -> i64 {
+    14
+}
 
 fn default_embedding_migration_interval() -> u64 {
     0
@@ -5114,6 +5161,29 @@ mod tests {
             serde_json::from_str::<DenseAnnBackend>("\"diskann\"").expect("de"),
             DenseAnnBackend::Diskann
         );
+    }
+
+    #[test]
+    fn attribution_filter_defaults_on_and_round_trips() {
+        // The ADR-022 attribution refactor turns client_file_events from a 98.2 %-
+        // noise firehose into a high-signal log by filtering build-artifact churn
+        // at ingest. The filter must default ON (a serde/default regression would
+        // silently resurrect the 7.5 GB disk-driver firehose), and the derived
+        // rollup's retention must default to a bounded, generous window.
+        let c = ClientsConfig::default();
+        assert!(c.attribution_filter, "attribution filter must default ON");
+        assert_eq!(c.agent_activity_retention_days, 180);
+        // The shipped default TOML must resolve the same way.
+        let cfg: Config = toml::from_str(&Config::default_toml()).expect("default config parses");
+        assert!(cfg.clients.attribution_filter);
+        assert_eq!(cfg.clients.agent_activity_retention_days, 180);
+        // An explicit override round-trips (opt back into the full firehose).
+        let overridden: Config = toml::from_str(
+            "[clients]\nattribution_filter = false\nagent_activity_retention_days = 0\n",
+        )
+        .expect("override parses");
+        assert!(!overridden.clients.attribution_filter);
+        assert_eq!(overridden.clients.agent_activity_retention_days, 0);
     }
 
     #[test]

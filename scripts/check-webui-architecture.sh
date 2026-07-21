@@ -98,7 +98,7 @@ if [[ -n "$dispatch_violations" ]]; then
 fi
 
 endpoint_hits="$(rg -n '"/(api|webui)/' webui/src-cljs || true)"
-endpoint_violations="$(printf '%s\n' "$endpoint_hits" | rg -v '"/api/(stats|query|mandates|work_items|resources|metrics|clients|db|logs|experiments)\b|"/webui/(ws|grammars)\b' || true)"
+endpoint_violations="$(printf '%s\n' "$endpoint_hits" | rg -v '"/api/(stats|query|mandates|work_items|resources|metrics|clients|db|logs|experiments|agent_activity)\b|"/webui/(ws|grammars)\b' || true)"
 if [[ -n "$endpoint_violations" ]]; then
   printf '%s\n' "$endpoint_violations" >&2
   fail "browser references endpoints outside the closed web UI surface"

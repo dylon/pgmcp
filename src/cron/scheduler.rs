@@ -1584,6 +1584,15 @@ pub fn schedule_maintenance_jobs(
     let lc = lifecycle.clone();
     let hist_dbm = system_ctx.cron_history().clone();
     let cron_history_retention_days = config.cron_history_retention_days;
+    let quality_history_retention_days = config.quality_history_retention_days;
+    let realtime_event_retention_days = config.realtime_event_retention_days;
+    // `agent_activity_retention_days` lives on `ClientsConfig`, not `CronConfig` —
+    // read it from the live full config (same idiom as `statement_timeout_ms`).
+    let agent_activity_retention_days = system_ctx
+        .config()
+        .load()
+        .clients
+        .agent_activity_retention_days;
     // `statement_timeout_ms` lives on `DatabaseConfig`, not `CronConfig` — read it
     // from the live full config so the restore re-applies the pool's real
     // after_connect value (respecting any user override), not a hardcoded default.
@@ -1657,6 +1666,49 @@ pub fn schedule_maintenance_jobs(
                     }
                     Ok(_) => {}
                     Err(e) => tracing::error!("cron_run_history retention sweep failed: {}", e),
+                }
+                // Retention sweep for quality_report_history (was unbounded).
+                match crate::quality::history::delete_reports_older_than(
+                    pool,
+                    quality_history_retention_days,
+                )
+                .await
+                {
+                    Ok(deleted) if deleted > 0 => {
+                        tracing::info!(deleted, "Swept aged quality_report_history rows")
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::error!("quality_report_history retention sweep failed: {}", e)
+                    }
+                }
+                // Retention sweep for the realtime replay log (was unbounded).
+                match crate::db::queries::delete_old_realtime_events(
+                    pool,
+                    realtime_event_retention_days,
+                )
+                .await
+                {
+                    Ok(deleted) if deleted > 0 => {
+                        tracing::info!(deleted, "Swept aged pgmcp_realtime_events rows")
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::error!("pgmcp_realtime_events retention sweep failed: {}", e)
+                    }
+                }
+                // Retention sweep for the durable agent↔file↔project rollup (v81).
+                match crate::db::queries::delete_old_agent_file_activity(
+                    pool,
+                    agent_activity_retention_days,
+                )
+                .await
+                {
+                    Ok(deleted) if deleted > 0 => {
+                        tracing::info!(deleted, "Swept aged agent_file_activity rows")
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::error!("agent_file_activity retention sweep failed: {}", e),
                 }
             });
             true

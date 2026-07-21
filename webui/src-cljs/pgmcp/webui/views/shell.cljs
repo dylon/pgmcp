@@ -1,5 +1,6 @@
 (ns pgmcp.webui.views.shell
   (:require [clojure.string :as str]
+            [pgmcp.webui.views.agent-activity :as agent-activity]
             [pgmcp.webui.views.clients :as clients]
             [pgmcp.webui.views.common :as common]
             [pgmcp.webui.views.database :as database]
@@ -26,12 +27,13 @@
    :query "Query"
    :events "Events"
    :mandates "Mandates"
+   :agent-activity "Agent Activity"
    :work "Work"})
 
-;; The 11 panes clustered by intent: Workspace (what you work on) vs System
+;; The 12 panes clustered by intent: Workspace (what you work on) vs System
 ;; (how the daemon/host is doing). Rendered as two labeled segments in the tab bar.
 (def nav-groups
-  [{:label "Workspace" :views [:overview :query :events :work :experiments :mandates]}
+  [{:label "Workspace" :views [:overview :query :events :work :experiments :mandates :agent-activity]}
    {:label "System" :views [:clients :logs :metrics :database :resources]}])
 
 (defn brand []
@@ -122,6 +124,7 @@
       :query [query/query-page]
       :events [events/events-page]
       :mandates [mandates/mandates-page]
+      :agent-activity [agent-activity/agent-activity-page]
       :work [work/work-page]
       [overview/overview-page])))
 

@@ -1,3 +1,4 @@
+pub mod agent_activity;
 pub mod audit;
 pub mod auth;
 pub mod db_browser;

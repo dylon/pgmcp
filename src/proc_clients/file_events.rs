@@ -47,10 +47,9 @@ impl FileOp {
     }
 
     /// Whether this op is a *modification* — edit-weighted attribution ranks
-    /// these above reads in `client_project_matrix` (which weights in SQL, so this
-    /// classifier has no internal caller yet; a deliberate API member exercised by
-    /// the unit tests, `#[allow(dead_code)]` like `Severity::rank`).
-    #[allow(dead_code)]
+    /// these above reads. The `client_project_matrix` query weights in SQL, but the
+    /// durable `agent_file_activity` rollup classifies edit vs. read touches in
+    /// Rust via this method (`src/proc_clients/ingest.rs::upsert_activity_rollup`).
     pub fn is_write(self) -> bool {
         matches!(self, Self::Write | Self::Edit | Self::Close)
     }
