@@ -230,15 +230,19 @@ globset = "0.4"
 cudarc = { version = "0.19.4", features = ["cublas", "cublaslt", "cuda-version-from-build-system", "f16"] }
 half = "2"
 heed = "0.20"
-# DELIBERATELY LEFT ON 1.x. Migrating to 2.x would NOT clear RUSTSEC-2025-0141 --
-# bincode is unmaintained across every major, and 3.0.0 is a tombstone release --
-# so the only thing a bump buys is fleet convergence. Against that: this crate
-# persists blobs to PostgreSQL through BOTH bincode encodings, `bincode::serialize`
-# (fixint) and `bincode::DefaultOptions` (varint, src/cron/topic_dendrogram.rs).
-# Reproducing that split faithfully on 2.x is a data-format migration against a
-# live database, not a dependency bump, and it needs its own verification against
-# real stored rows. Left for a dedicated change.
-bincode = "1"
+# `bincode-next`, declared under the name `bincode` via a Cargo package rename.
+# The original `bincode` is unmaintained with no fixed version
+# (RUSTSEC-2025-0141) -- abandoned after a doxxing/harassment incident, and its
+# own 3.0.0 is a tombstone containing only a compiler error -- so the advisory
+# can only be closed by leaving the crate.
+#
+# This crate persists blobs to PostgreSQL through BOTH bincode encodings, so the
+# migration goes through `crate::bincode_compat`, which keeps them distinct:
+#   cpg_cache.cpg_blob                 -> config::legacy()  (fixint, was `serialize`)
+#   topic_dendrograms.dendrogram_blob  -> config::standard() (varint, was DefaultOptions)
+# Both mappings were verified byte-for-byte against bincode 1.3 and are pinned by
+# tests in that module.
+bincode = { package = "bincode-next", version = "3" }
 # Already a transitive dep via sqlx; promoted to direct so the DbClient trait
 # can use #[async_trait] on its method signatures.
 async-trait = "0.1"

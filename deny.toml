@@ -19,7 +19,7 @@ yanked = "deny"
 # Every entry MUST carry a reason and a REVIEW-BY date. All five below have NO
 # fixed version available -- accepted risk, not deferred work.
 ignore = [
-  { id = "RUSTSEC-2025-0141", reason = "REVIEW-BY 2026-10-31. bincode unmaintained across every major; 3.0.0 is a tombstone containing only a compiler error, so there is nothing to upgrade to. TWO copies: 1.3.3 used directly here (and inside heed-types and hnsw_rs) and 2.0.1 via the libdictenstein/liblevenshtein path dependencies. Ours is deliberately left on 1.x -- this crate persists blobs to PostgreSQL through both bincode encodings (fixint via `serialize`, varint via `DefaultOptions` in src/cron/topic_dendrogram.rs), so moving majors is a data-format migration against a live database rather than a version bump, and it would not clear this advisory anyway." },
+  { id = "RUSTSEC-2025-0141", reason = "REVIEW-BY 2026-10-31. bincode unmaintained, no fixed version (3.0.0 is a tombstone containing only a compiler error). Our own dependency was MIGRATED to the maintained `bincode-next` fork -- including both PostgreSQL blob encodings, preserved byte-for-byte via crate::bincode_compat. The remaining 1.3.3 copy is pinned inside heed-types 0.20 and hnsw_rs 0.3.4 (the latter already its latest release, still requiring ^1.3); neither can be moved from here." },
   { id = "RUSTSEC-2023-0089", reason = "REVIEW-BY 2026-10-31. atomic-polyfill unmaintained, no fixed version. Transitive and target-gated; it provides atomics shims for platforms this daemon does not target." },
   { id = "RUSTSEC-2025-0119", reason = "REVIEW-BY 2026-10-31. number_prefix unmaintained, no fixed version. Transitive via indicatif (progress bars) under hf-hub and tokenizers; it formats byte counts we generate ourselves and never parses untrusted input." },
   { id = "RUSTSEC-2024-0436", reason = "REVIEW-BY 2026-10-31. paste unmaintained, no fixed version. Our own direct dependency was swapped to the maintained `pastey` fork; the copy that remains is transitive via the gemm linear-algebra stack under candle, where the swap is not available to us. It is a compile-time proc-macro with no runtime surface." },
@@ -66,6 +66,8 @@ multiple-versions = "warn"
 wildcards = "warn"
 
 deny = [
+  # Cannot ban `bincode` outright: heed-types and hnsw_rs pin ^1.3 with no newer
+  # release available. Our own use is on `bincode-next`. Ban the tombstone only.
   { crate = "bincode:>=3.0.0", reason = "bincode 3.0.0 is a deliberate tombstone release and does not compile" },
 ]
 

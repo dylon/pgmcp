@@ -13,7 +13,6 @@
 
 use std::sync::Arc;
 
-use bincode::Options;
 use libgrammstein::topic::{TopicConfig, TopicExtractor};
 use sqlx::PgPool;
 use tracing::{debug, error, info};
@@ -149,8 +148,9 @@ async fn run_project(
     // Persist. The dendrogram is serialized to a bincode blob so
     // downstream consumers (the MCP tool in Phase 8) can re-load it
     // without re-running the heavy clustering.
-    let blob = bincode::DefaultOptions::new()
-        .serialize(&result.topics)
+    // Varint encoding, matching what bincode 1.x's `DefaultOptions` produced --
+    // existing `dendrogram_blob` rows are varint-encoded and must stay decodable.
+    let blob = crate::bincode_compat::serialize_varint(&result.topics)
         .map_err(|e| sqlx::Error::Configuration(format!("serialize topics: {e}").into()))?;
     // c-TF-IDF keywords flattened to JSONB-friendly Vec<Vec<String>>.
     let keywords: Vec<Vec<String>> = result

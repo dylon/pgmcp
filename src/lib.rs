@@ -24,6 +24,10 @@
 pub mod a2a;
 pub mod adoption;
 pub mod api;
+/// bincode 1.x-compatible encoding over the maintained `bincode-next` fork.
+/// Preserves BOTH encodings this crate persisted to PostgreSQL (fixint and
+/// varint); see the module docs before changing anything here.
+pub mod bincode_compat;
 pub mod category;
 pub mod cli;
 #[allow(dead_code)]

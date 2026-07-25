@@ -18,6 +18,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod a2a;
 mod adoption;
 mod api;
+// bincode 1.x-compatible encoding over `bincode-next`. Declared here as well as in
+// lib.rs because this binary re-declares the module tree as its own crate root, so
+// `crate::bincode_compat` must resolve in both.
+mod bincode_compat;
 mod category;
 mod cli;
 #[allow(dead_code)]

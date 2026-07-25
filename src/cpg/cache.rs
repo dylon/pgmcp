@@ -45,13 +45,13 @@ pub fn is_cache_fresh(row_sha: &str, row_sig: Option<&str>, want_sha: &str) -> b
 
 /// Encodes a CPG to a bincode blob for storage in `cpg_cache.cpg_blob`.
 pub fn serialize_cpg(cpg: &CodePropertyGraph) -> Result<Vec<u8>, McpError> {
-    bincode::serialize(cpg)
+    crate::bincode_compat::serialize(cpg)
         .map_err(|e| McpError::internal_error(format!("CPG serialize failed: {e}"), None))
 }
 
 /// Decodes a CPG from a bincode blob read from `cpg_cache.cpg_blob`.
 pub fn deserialize_cpg(bytes: &[u8]) -> Result<CodePropertyGraph, McpError> {
-    bincode::deserialize(bytes)
+    crate::bincode_compat::deserialize(bytes)
         .map_err(|e| McpError::internal_error(format!("CPG deserialize failed: {e}"), None))
 }
 
