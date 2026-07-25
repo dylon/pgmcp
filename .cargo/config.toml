@@ -16,6 +16,26 @@
 NVCC_CCBIN = { value = "g++-14", force = true }
 CUDA_COMPUTE_CAP = { value = "89", force = true }
 
+# Test-thread stack size. libtest spawns each test on a thread whose stack is
+# `RUST_MIN_STACK`, defaulting to 2 MiB. The MCP tool dispatch future
+# (`call_tool_cli` -> the large `dispatch_named` match -> tool body -> sqlx) is
+# enormous in a debug build, and a single `.await` chain holding deeply-nested
+# `serde_json::Value` locals across suspension points overflows it. This is a
+# debug-build harness limit, not a production one: the daemon drives tools on
+# tokio worker threads with a configured stack.
+#
+# Several suites already worked around it individually by spawning their own
+# 16-32 MiB threads (`run_big_stack` in session_checkpoint_lifecycle,
+# tape_repl_lifecycle, tape_resume_lifecycle, tape_verbs). Those helpers stay --
+# they are self-contained and do not depend on the ambient environment -- but this
+# setting fixes the whole binary, so a newly-added test cannot rediscover the limit
+# as a mysterious SIGSEGV. `mcp_tool_smoke::grep_returns_matches_from_mock_db` was
+# the most recent to hit it.
+#
+# NOT forced: an explicit `RUST_MIN_STACK` in the developer's environment wins,
+# which is what you want when deliberately probing stack usage.
+RUST_MIN_STACK = { value = "16777216" }
+
 # CUDA toolkit version pin for cudarc. The system toolkit is CUDA 13.3
 # (nvcc V13.3.x), but cudarc's build-system version detection panics on any
 # minor it doesn't enumerate: cudarc 0.19.4 (pgmcp + candle-core) tops out at

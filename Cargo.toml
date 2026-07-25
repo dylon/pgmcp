@@ -293,7 +293,10 @@ liblevenshtein = { path = "../liblevenshtein-rust", features = ["phonetic-rules"
 # break the liblevenshtein↔lling-llang cycle). Learner-only: default-features
 # off ⇒ no `wfst`, no lling-llang edge into pgmcp.
 adaptive-msm = { path = "../adaptive-msm", default-features = false }
-lling-llang = { path = "../lling-llang", features = ["levenshtein", "lm-rerank", "phonetic-rescore", "serde", "bincode-ser"] }
+# `bincode-ser` was dropped from this list: the feature existed in lling-llang but
+# had zero `bincode::` call sites, so enabling it only compiled an extra crate.
+# `serde` (retained) is what actually provides serialization there.
+lling-llang = { path = "../lling-llang", features = ["levenshtein", "lm-rerank", "phonetic-rescore", "serde"] }
 # `code-neural` is NOT enabled because it pulls `ort 2.x` (needs
 # `ndarray 0.17`) while libgrammstein top-level pins `ndarray 0.16`.
 # pgmcp's `gnn_semantic_issues` MCP tool (Phase 8, 20 of 20)
