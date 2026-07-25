@@ -11,6 +11,30 @@ on:
 # The gates mirror `scripts/verify.sh` exactly.
 
 jobs:
+  # -------------------------------------------------------------------
+  # Supply-chain gate: published advisories, banned crates, permitted
+  # sources. Configured in deny.toml.
+  #
+  # Added after a fleet-wide OSV sweep (2026-07) found nine advisories in
+  # the locked tree, including a crash from uncontrolled recursion in
+  # protobuf 2.x reachable through the Prometheus exporter.
+  #
+  # `licenses` is deliberately omitted: the first-party path dependency
+  # rholang-tree-sitter declares no license field, which cargo-deny reports
+  # as `unlicensed`. See the note in deny.toml.
+  #
+  # This job can fail on a commit that changes nothing, because advisories
+  # are published against already-merged code. That is the point.
+  # -------------------------------------------------------------------
+  supply-chain:
+    name: Supply chain (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans sources
+
   cuda:
     name: CUDA gates
     runs-on: [self-hosted, linux, cuda]
