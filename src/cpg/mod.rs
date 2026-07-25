@@ -5,10 +5,10 @@
 //! <https://doi.org/10.1109/SP.2014.44>) — built on demand by the external
 //! `libcpg` crate. This module is the pgmcp-side integration seam: it builds or
 //! loads a CPG for an indexed file, caches the serialized blob keyed by content
-//! hash (table `cpg_cache`, migration v79), and anchors CPG nodes back to
-//! pgmcp's persistent line/column model so the three P7b tools
-//! (`program_slice`, `data_flow_query`, `structural_pattern_search`) cite real
-//! `file:line:col`.
+//! hash **and builder identity** (table `cpg_cache`, migrations v79 + v82), and
+//! anchors CPG nodes back to pgmcp's persistent line/column model so the three
+//! P7b tools (`program_slice`, `data_flow_query`, `structural_pattern_search`)
+//! cite real `file:line:col`.
 //!
 //! The two layers are joined **only** by source ranges — the CPG never writes
 //! into `symbol_references`; it reads pgmcp source and writes only `cpg_cache`.
@@ -18,7 +18,13 @@
 //! CPGs are large (~500 KB per 10k-node file) and cheaply re-derivable, so
 //! materializing all ~21k indexed files (~10 GB) is the wrong trade. Instead the
 //! cache warms lazily: [`CpgService::get`] serves a blob whose `content_sha`
-//! still matches the file's current hash, else rebuilds and upserts. No cron.
+//! still matches the file's current hash **and** whose `builder_sig` matches
+//! [`cache::CPG_BUILDER_SIGNATURE`], else rebuilds and upserts. No cron.
+//!
+//! The builder half of that key is what keeps the cache honest across libcpg and
+//! grammar upgrades: a content-addressed cache is sound only while the function
+//! producing it is fixed (ADR-043 §4). Bump the signature whenever libcpg, its
+//! grammar, or [`build`] changes; the cache then invalidates once and re-warms.
 
 pub mod anchor;
 pub mod build;
@@ -95,16 +101,20 @@ impl CpgService {
             .map(|h| h.to_string())
             .unwrap_or_else(|| content_hash_i64(source.as_bytes()).to_string());
 
-        // Cache probe: a blob whose content_sha still matches is reused.
-        let cached = sqlx::query_as::<_, (String, Vec<u8>)>(
-            "SELECT content_sha, cpg_blob FROM cpg_cache WHERE file_id = $1",
+        // Cache probe: a blob is reused only if it was built from this source AND
+        // by the current builder (`cache::CPG_BUILDER_SIGNATURE`, migration v82) —
+        // a libcpg or grammar change must not serve stale graphs (ADR-043 §4).
+        let cached = sqlx::query_as::<_, (String, Option<String>, Vec<u8>)>(
+            "SELECT content_sha, builder_sig, cpg_blob FROM cpg_cache WHERE file_id = $1",
         )
         .bind(file_id)
         .fetch_optional(pool)
         .await
         .map_err(|e| McpError::internal_error(format!("cpg_cache lookup failed: {e}"), None))?;
 
-        if let Some((_, blob)) = cached.filter(|(sha, _)| *sha == content_sha) {
+        if let Some((_, _, blob)) =
+            cached.filter(|(sha, sig, _)| cache::is_cache_fresh(sha, sig.as_deref(), &content_sha))
+        {
             match cache::deserialize_cpg(&blob) {
                 Ok(graph) => {
                     return Ok(Some(Cpg {
@@ -135,13 +145,14 @@ impl CpgService {
         let node_count = graph.node_count() as i32;
 
         if let Err(e) = sqlx::query(
-            "INSERT INTO cpg_cache (file_id, content_sha, lang, cpg_blob, node_count) \
-             VALUES ($1, $2, $3, $4, $5) \
+            "INSERT INTO cpg_cache (file_id, content_sha, lang, cpg_blob, node_count, builder_sig) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
              ON CONFLICT (file_id) DO UPDATE SET \
                  content_sha = EXCLUDED.content_sha, \
                  lang        = EXCLUDED.lang, \
                  cpg_blob    = EXCLUDED.cpg_blob, \
                  node_count  = EXCLUDED.node_count, \
+                 builder_sig = EXCLUDED.builder_sig, \
                  built_at    = NOW()",
         )
         .bind(file_id)
@@ -149,6 +160,7 @@ impl CpgService {
         .bind(language.as_str())
         .bind(&blob)
         .bind(node_count)
+        .bind(cache::CPG_BUILDER_SIGNATURE)
         .execute(pool)
         .await
         {

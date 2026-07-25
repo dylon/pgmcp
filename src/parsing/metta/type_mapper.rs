@@ -470,7 +470,7 @@ mod tests {
 
     fn parse_metta(src: &str) -> tree_sitter::Tree {
         let mut p = Parser::new();
-        p.set_language(&tree_sitter_metta::language())
+        p.set_language(&tree_sitter_metta::LANGUAGE.into())
             .expect("set_language metta");
         p.parse(src, None).expect("parse")
     }

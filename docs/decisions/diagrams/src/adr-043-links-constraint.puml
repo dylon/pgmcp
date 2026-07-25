@@ -1,0 +1,76 @@
+@startuml
+!theme plain
+title tree-sitter's <b>links</b> singleton constraint — pgmcp's grammar graph before and after ADR-043
+
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName Sans
+skinparam ArrowColor #37474F
+skinparam componentStyle rectangle
+skinparam nodesep 12
+skinparam ranksep 22
+
+legend top left
+  |<#FFCDD2>| <b>pins the graph</b> — normal <i>tree-sitter</i> dependency |
+  |<#C8E6C9>| <b>version-agnostic</b> — <i>LanguageFn</i> from <i>tree-sitter-language</i> |
+  |<#BBDEFB>| <b>shim / patch</b> — republishes canonical C sources as <i>LanguageFn</i> |
+  |<#FFF9C4>| workspace crate under our control |
+endlegend
+
+rectangle "BEFORE — resolution aborts" as before #FAFAFA {
+  component "pgmcp\n<i>tree-sitter = 0.26</i>" as pg1 #FFF9C4
+  component "libcpg 0.1.1\n<i>tree-sitter = 0.26</i>" as cpg1 #FFF9C4
+  component "libgrammstein 0.2\n<i>tree-sitter = 0.25</i>" as gs1 #FFCDD2
+  component "tree-sitter-clojure 0.1.0\n<i>tree-sitter = 0.25.6</i>\n(vestigial — code is LanguageFn)" as clj1 #FFCDD2
+  component "tree-sitter-lean4 0.3.0\n<i>tree-sitter = 0.25</i>\nfn() -> tree_sitter::Language" as lean1 #FFCDD2
+  component "tree-sitter-metta (canonical)\n<i>tree-sitter = 0.25</i>\nfn language() -> Language" as metta1 #FFCDD2
+  component "tree-sitter 0.26.11\n<b>links: tree-sitter</b>" as ts26 #E1F5FE
+  component "tree-sitter 0.25.10\n<b>links: tree-sitter</b>" as ts25 #E1F5FE
+
+  pg1 --> clj1
+  pg1 --> lean1
+  pg1 --> metta1
+  pg1 --> gs1
+  pg1 --> cpg1
+  pg1 --> ts26
+  cpg1 --> ts26
+  gs1 --> ts25
+  clj1 --> ts25
+  lean1 --> ts25
+  metta1 --> ts25
+  ts26 <-[#D32F2F,thickness=3]-> ts25 : <color:#D32F2F><b>links conflict</b>\n<color:#D32F2F><latex>\left|\{\,v \;:\; \texttt{tree-sitter}\;v \in G\,\}\right| \leq 1</latex>
+}
+
+rectangle "AFTER — one tree-sitter, every grammar version-agnostic" as after #FAFAFA {
+  component "pgmcp\n<i>tree-sitter = 0.26</i>" as pg2 #FFF9C4
+  component "libcpg 0.1.1\n<i>tree-sitter = 0.26</i>" as cpg2 #FFF9C4
+  component "libgrammstein 0.2\n<i>tree-sitter = 0.26</i>" as gs2 #FFF9C4
+  component "tree-sitter-clojure-orchard 0.2.8\nLANGUAGE: LanguageFn\n(58/58 node types identical)" as clj2 #C8E6C9
+  component "tree-sitter-lean (patched clone)\nLANGUAGE: LanguageFn\ntree-sitter → dev-dep" as lean2 #BBDEFB
+  component "libcpg/vendor/tree-sitter-metta\nLANGUAGE + node_types\nrecompiles canonical parser.c" as metta2 #BBDEFB
+  component "rholang-tree-sitter\nLANGUAGE: LanguageFn" as rho2 #C8E6C9
+  component "python / javascript / typescript /\njava / scala / c / cpp / tlaplus\nLANGUAGE: LanguageFn" as std2 #C8E6C9
+  component "tree-sitter-language 0.1.7\n<i>no links key — ABI shim</i>" as tsl #E8F5E9
+  component "tree-sitter 0.26.11\n<b>links: tree-sitter</b>\n<i>single version</i>" as ts26b #E1F5FE
+
+  pg2 --> clj2
+  pg2 --> lean2
+  pg2 --> metta2
+  pg2 --> rho2
+  pg2 --> std2
+  pg2 --> gs2
+  pg2 --> cpg2
+  pg2 --> ts26b
+  cpg2 --> ts26b
+  gs2 --> ts26b
+  gs2 --> metta2
+  clj2 --> tsl
+  lean2 --> tsl
+  metta2 --> tsl
+  rho2 --> tsl
+  std2 --> tsl
+  tsl -[#388E3C,thickness=2]-> ts26b : <color:#388E3C><b>LANGUAGE.into()</b>\n<color:#388E3C>binds to whatever\n<color:#388E3C>version the consumer links
+}
+
+before -[hidden]down- after
+
+@enduml

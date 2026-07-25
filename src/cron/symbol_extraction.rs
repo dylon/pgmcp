@@ -149,6 +149,10 @@ async fn extract_over_projects(
     projects: &[(i32, String)],
     start: std::time::Instant,
 ) {
+    // Re-parse any language whose parsing stack changed since the last pass. Runs
+    // before the project loop so the invalidation is visible to Phase A below.
+    reconcile_extraction_signatures(pool).await;
+
     let mut total_files: u64 = 0;
     let mut total_symbols: u64 = 0;
     let mut total_refs: u64 = 0;
@@ -178,6 +182,70 @@ async fn extract_over_projects(
         references = total_refs,
         "Symbol-extraction cron job complete"
     );
+}
+
+/// Invalidate the extraction state of every language whose parsing stack changed
+/// since the last pass, so its files are re-parsed instead of skipped.
+///
+/// The RC2 incremental-skip and the Phase-A watermark are both content-addressed:
+/// left alone, a grammar or query change never reaches already-extracted files,
+/// because their *content* is unchanged. `parsing::extraction_signature` names the
+/// parsing stack per language; this compares the stored names against the current
+/// ones and clears the two pieces of gating state for whatever moved. See
+/// `db::queries::apply_extraction_signature_changes` for the mechanics.
+///
+/// A no-op in steady state (one cheap `pgmcp_metadata` read).
+async fn reconcile_extraction_signatures(pool: &PgPool) {
+    let stored = match queries::get_symbol_extraction_signatures(pool).await {
+        Ok(map) => map,
+        Err(e) => {
+            error!(
+                error = %e,
+                "Symbol extraction: failed to read parsing-stack signatures; \
+                 skipping the staleness check this pass (symbols may stay stale)"
+            );
+            return;
+        }
+    };
+
+    let stale = crate::parsing::stale_languages(&stored);
+    if stale.is_empty() {
+        debug!("Symbol extraction: parsing-stack signatures unchanged");
+        return;
+    }
+
+    // Name each transition for the operator: "lean: v1 → v2". The stored side
+    // falls back to the bootstrap signature (an absent entry is defined to mean
+    // "extracted by the pre-signature stack"); the code side is `Some` for every
+    // language in `stale`, which was derived from the signature table itself.
+    let transitions: Vec<String> = stale
+        .iter()
+        .map(|lang| {
+            format!(
+                "{lang}: {} → {}",
+                stored
+                    .get(*lang)
+                    .map_or(crate::parsing::BOOTSTRAP_SIGNATURE, |sig| sig.as_str()),
+                crate::parsing::extraction_signature(lang).unwrap_or("?"),
+            )
+        })
+        .collect();
+
+    let current = crate::parsing::current_signature_map();
+    match queries::apply_extraction_signature_changes(pool, &stale, &current).await {
+        Ok(outcome) => info!(
+            languages = ?transitions,
+            files_invalidated = outcome.files_invalidated,
+            watermarks_cleared = outcome.watermarks_cleared,
+            "Symbol extraction: parsing stack changed; invalidated extraction state so these languages are re-parsed"
+        ),
+        Err(e) => error!(
+            error = %e,
+            languages = ?stale,
+            "Symbol extraction: failed to invalidate extraction state for a changed parsing stack; \
+             stale symbols persist until a later pass succeeds"
+        ),
+    }
 }
 
 /// Per-project cumulative counters returned by `extract_project_symbols`.
@@ -508,6 +576,47 @@ fn imports_as_references(
             source_line: imp.source_line,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod extraction_signature_coverage_tests {
+    use super::BACKEND_LANGUAGES;
+    use crate::parsing::extraction_signature::LANGUAGE_EXTRACTION_SIGNATURES;
+
+    /// Every language the cron will parse must declare a parsing-stack signature,
+    /// or a future grammar change to it would silently keep stale symbols — the
+    /// exact failure mode the signature mechanism exists to prevent.
+    #[test]
+    fn backend_languages_all_have_signatures() {
+        let missing: Vec<&str> = BACKEND_LANGUAGES
+            .iter()
+            .copied()
+            .filter(|lang| {
+                !LANGUAGE_EXTRACTION_SIGNATURES
+                    .iter()
+                    .any(|(signed, _)| signed == lang)
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "backend languages without an extraction signature: {missing:?}"
+        );
+    }
+
+    /// …and no signature may name a language the cron never scans, which would
+    /// make its invalidation dead code.
+    #[test]
+    fn signatures_name_only_backend_languages() {
+        let unknown: Vec<&str> = LANGUAGE_EXTRACTION_SIGNATURES
+            .iter()
+            .map(|(lang, _)| *lang)
+            .filter(|lang| !BACKEND_LANGUAGES.contains(lang))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "extraction signatures for languages the cron never scans: {unknown:?}"
+        );
+    }
 }
 
 #[cfg(test)]

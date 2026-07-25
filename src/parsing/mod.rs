@@ -26,6 +26,7 @@ pub mod clojure;
 pub mod complexity;
 pub mod coq;
 pub mod dataflow;
+pub mod extraction_signature;
 pub mod function_metrics;
 pub mod isabelle;
 pub mod java;
@@ -57,6 +58,11 @@ pub mod why3;
 // downstream callers via `crate::parsing::SymbolKind` once any backend lands.
 #[allow(unused_imports)]
 pub use backend::LanguageBackend;
+#[allow(unused_imports)]
+pub use extraction_signature::{
+    BOOTSTRAP_SIGNATURE, LANGUAGE_EXTRACTION_SIGNATURES, current_signature_map,
+    extraction_signature, stale_languages,
+};
 #[allow(unused_imports)]
 pub use function_metrics::{
     CognitiveIncrement, CognitiveKind, FunctionMetrics, HalsteadCounts, NPathValue, ScoringInput,

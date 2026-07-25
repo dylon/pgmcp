@@ -100,6 +100,7 @@ mod v79_cpg_cache;
 mod v7_cge_orphan_cleanup;
 mod v80_polyglot_links;
 mod v81_attribution_and_telemetry;
+mod v82_cpg_cache_builder_signature;
 mod v8_csm_protocols;
 mod v9_quality_report_history;
 mod versioning;
@@ -3200,6 +3201,21 @@ pub async fn run_migrations(
         v81_attribution_and_telemetry::ATTRIBUTION_AND_TELEMETRY,
         v81_attribution_and_telemetry::ATTRIBUTION_AND_TELEMETRY_NAME,
         || v81_attribution_and_telemetry::apply(pool),
+    )
+    .await?;
+
+    // ================================================================
+    // v82 — `cpg_cache.builder_sig`: the CPG cache's validity key now includes
+    // the identity of the builder that produced the blob, not just the source
+    // hash, so a libcpg/grammar change (0.1.1's tree-sitter-rust 0.23 → 0.24)
+    // cannot serve stale graphs forever. ADR-043 §4.
+    // See `src/db/migrations/v82_cpg_cache_builder_signature.rs`.
+    // ================================================================
+    apply_step(
+        pool,
+        v82_cpg_cache_builder_signature::CPG_CACHE_BUILDER_SIGNATURE,
+        v82_cpg_cache_builder_signature::CPG_CACHE_BUILDER_SIGNATURE_NAME,
+        || v82_cpg_cache_builder_signature::apply(pool),
     )
     .await?;
 

@@ -39,7 +39,10 @@ pub static METTA_BACKEND: MettaBackend = MettaBackend;
 pub struct MettaBackend;
 
 fn metta_language() -> Language {
-    tree_sitter_metta::language()
+    // The MeTTa grammar reaches pgmcp through libcpg's version-agnostic shim
+    // (see the `tree-sitter-metta` entry in Cargo.toml), which publishes a
+    // `LanguageFn`; `.into()` binds it to the linked tree-sitter release.
+    tree_sitter_metta::LANGUAGE.into()
 }
 
 thread_local! {

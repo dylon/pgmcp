@@ -1,0 +1,68 @@
+@startuml
+!theme plain
+title Parsing-stack staleness gate — one symbol-extraction pass
+
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName Sans
+skinparam ActivityBackgroundColor #E3F2FD
+skinparam ActivityBorderColor #1565C0
+skinparam ActivityDiamondBackgroundColor #FFF9C4
+skinparam ActivityDiamondBorderColor #F9A825
+skinparam ArrowColor #37474F
+skinparam NoteBackgroundColor #FFFDE7
+skinparam NoteBorderColor #FBC02D
+
+start
+:symbol-extraction cron pass begins;
+partition "reconcile_extraction_signatures" #F1F8E9 {
+  :read <b>pgmcp_metadata</b>\n['symbol_extraction_signatures']\n(language → signature JSON);
+  note right
+    absent key, or a corrupt value
+    logged at <b>error!</b>, reads as
+    the empty map ⇒ every language
+    compared against <b>v1</b>
+  end note
+  :diff against\n<b>LANGUAGE_EXTRACTION_SIGNATURES</b>\n<latex>S = \{\ell : \sigma_{stored}(\ell) \neq \sigma_{code}(\ell)\}</latex>;
+  if (<latex>S = \emptyset</latex> ?) then ([yes] steady state)
+    :log at <b>debug!</b> — no-op;
+  else ([no] parsing stack moved)
+    partition "one transaction" #FFF3E0 {
+      :<b>UPDATE indexed_files</b>\nSET extracted_content_hash = NULL\nWHERE language = ANY(S);
+      note right
+        defeats the RC2 incremental-skip:
+        the grammar changed, the file
+        contents did not
+      end note
+      :<b>DELETE</b> symbol_extraction_last_run:PROJECT_ID\nfor every project holding such a file;
+      note right
+        Phase A filters on
+        <i>modified_at > watermark</i>;
+        without this an unchanged file
+        below the watermark is never listed
+      end note
+      :<b>UPSERT</b> the new signature map;
+      note right
+        stamped in the SAME transaction —
+        a crash retries the whole thing;
+        stamping alone would strand
+        stale symbols forever
+      end note
+    }
+    :log at <b>info!</b> with\nlanguages / files_invalidated / watermarks_cleared;
+  endif
+}
+partition "per project" #E8EAF6 {
+  :<b>Phase A</b> — list files whose language has a backend\n(watermark now absent for invalidated projects\n⇒ full listing);
+  :<b>Phase B</b> — fetch content in 256-file batches;
+  if (content_hash == extracted_content_hash ?) then ([yes] unchanged)
+    :skip (hash compare only);
+  else ([no] new, edited, or invalidated)
+    :parse with the language backend;
+    :replace file_symbols + symbol_references\n(per-file transaction);
+    :record extracted_content_hash;
+  endif
+  :advance the project watermark;
+}
+stop
+
+@enduml

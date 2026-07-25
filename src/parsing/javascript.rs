@@ -497,7 +497,11 @@ fn collect_function_metrics(node: Node<'_>, src: &str, out: &mut Vec<FunctionMet
         // The function's executable region is its `body` field (a
         // statement_block) or, for a single-expression arrow, its last child.
         let body = node.child_by_field_name("body").unwrap_or_else(|| {
-            node.child(node.child_count().saturating_sub(1))
+            // tree-sitter 0.26 narrowed `Node::child`'s index to `u32` while
+            // `child_count` still returns `usize`; the C API counts children in
+            // `uint32_t`, so the cast is lossless. Cast before the decrement so a
+            // childless node saturates at 0 instead of wrapping.
+            node.child((node.child_count() as u32).saturating_sub(1))
                 .unwrap_or(node)
         });
         let name = function_name(node, src);

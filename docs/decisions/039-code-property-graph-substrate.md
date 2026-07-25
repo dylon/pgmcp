@@ -27,6 +27,11 @@ and patching it, and add a pgmcp-side service + three read-only MCP tools.
   forward (D8).
 - **tree-sitter 0.24 → 0.25** (Cargo.toml only — libcpg uses no `tree_sitter::Query`, only
   `TreeCursor`, so zero source edits; grammar pins aligned to pgmcp's to avoid duplicate C symbols).
+  **Superseded 2026-07-24:** libcpg v0.1.1 (`b264d94`) moved to **tree-sitter 0.26.11** and added
+  `vendor/tree-sitter-metta`; because `tree-sitter` carries `links = "tree-sitter"`, that pin is
+  graph-global, so pgmcp, libgrammstein, and every grammar crate had to follow. See **ADR-043** for
+  the migration, the grammar-crate admission policy it establishes, and the parsing-stack staleness
+  gate it added.
 - **VF2 backtracking fix** (Boy-Scout, prerequisite for `structural_pattern_search`): `pop_mapping`
   popped an arbitrary map entry instead of the last-pushed pair. Replaced with an explicit
   push-order stack; also fixed a second latent bug (terminal-set restoration was a no-op on

@@ -1090,6 +1090,131 @@ pub async fn set_symbol_extraction_watermark(
     Ok(())
 }
 
+/// `pgmcp_metadata` key holding the per-language parsing-stack signatures that
+/// produced the current `file_symbols` rows. See
+/// `crate::parsing::extraction_signature`.
+const EXTRACTION_SIGNATURES_KEY: &str = "symbol_extraction_signatures";
+
+/// What an extraction-signature invalidation touched. Both counts are zero when
+/// no language's signature moved (the steady state).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractionInvalidation {
+    /// Files whose `extracted_content_hash` was cleared, making them Phase-B
+    /// re-parse candidates.
+    pub files_invalidated: u64,
+    /// Per-project watermarks dropped so Phase A lists those files again.
+    pub watermarks_cleared: u64,
+}
+
+/// Read the stored per-language extraction signatures (language → signature).
+///
+/// An absent key yields an empty map, which
+/// `parsing::extraction_signature::stale_languages` reads as "everything is at
+/// the bootstrap signature".
+pub async fn get_symbol_extraction_signatures(
+    pool: &PgPool,
+) -> Result<std::collections::BTreeMap<String, String>, sqlx::Error> {
+    let raw: Option<String> = sqlx::query_scalar("SELECT value FROM pgmcp_metadata WHERE key = $1")
+        .bind(EXTRACTION_SIGNATURES_KEY)
+        .fetch_optional(pool)
+        .await?;
+    let Some(raw) = raw else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    match serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw) {
+        Ok(map) => Ok(map),
+        Err(e) => {
+            // Corrupt value: fall back to the bootstrap reading rather than
+            // failing the pass. Consequence is bounded — languages whose
+            // signature is past the bootstrap value are re-extracted once, after
+            // which the key is rewritten well-formed.
+            tracing::error!(
+                error = %e,
+                value = %raw,
+                "pgmcp_metadata['{EXTRACTION_SIGNATURES_KEY}'] is not a JSON language→signature object; treating as absent"
+            );
+            Ok(std::collections::BTreeMap::new())
+        }
+    }
+}
+
+/// Invalidate the extraction state of `stale_languages` and stamp `signatures`,
+/// atomically.
+///
+/// Invalidation is two statements, because the Phase-A candidate query gates on
+/// *both* pieces of state:
+///
+/// 1. `extracted_content_hash = NULL` for that language's files — defeats the
+///    RC2 incremental-skip in Phase B, which would otherwise skip every file
+///    whose content is unchanged (which is all of them: the grammar changed, the
+///    files did not).
+/// 2. Drop `symbol_extraction_last_run:<project_id>` for every project holding
+///    such a file — Phase A filters on `modified_at > watermark`, so without this
+///    an unchanged file below the watermark is never even listed. (Its
+///    self-healing arm covers only `content_recoverable_from_disk` rows, so it
+///    cannot be relied on for inline-content files.)
+///
+/// Stamping in the same transaction makes the pass crash-safe in the useful
+/// direction: either the invalidation and the new signatures both land, or
+/// neither does and the next pass retries. A pass that stamped without
+/// invalidating would strand stale symbols permanently.
+pub async fn apply_extraction_signature_changes(
+    pool: &PgPool,
+    stale_languages: &[&str],
+    signatures: &std::collections::BTreeMap<String, String>,
+) -> Result<ExtractionInvalidation, sqlx::Error> {
+    // `Value::to_string` is infallible for a string→string map (no non-string
+    // keys, no non-finite numbers), so no serialization error path exists.
+    let payload = serde_json::Value::Object(
+        signatures
+            .iter()
+            .map(|(lang, sig)| (lang.clone(), serde_json::Value::String(sig.clone())))
+            .collect(),
+    )
+    .to_string();
+    let langs: Vec<String> = stale_languages.iter().map(|s| (*s).to_string()).collect();
+
+    let mut tx = pool.begin().await?;
+
+    let mut outcome = ExtractionInvalidation::default();
+    if !langs.is_empty() {
+        outcome.files_invalidated = sqlx::query(
+            "UPDATE indexed_files SET extracted_content_hash = NULL
+             WHERE language = ANY($1::text[]) AND extracted_content_hash IS NOT NULL",
+        )
+        .bind(&langs)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+        outcome.watermarks_cleared = sqlx::query(
+            "DELETE FROM pgmcp_metadata
+             WHERE key IN (
+                 SELECT 'symbol_extraction_last_run:' || project_id
+                 FROM indexed_files
+                 WHERE language = ANY($1::text[])
+                 GROUP BY project_id
+             )",
+        )
+        .bind(&langs)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    }
+
+    sqlx::query(
+        "INSERT INTO pgmcp_metadata (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(EXTRACTION_SIGNATURES_KEY)
+    .bind(&payload)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(outcome)
+}
+
 /// One symbol-derived import edge for the graph-analysis migration.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ImportFromSymbols {

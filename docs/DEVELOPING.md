@@ -9,6 +9,29 @@
   mandatory. There is no CPU-only build mode; `Cargo.toml` has no crate
   feature flags. Production compute paths fail closed when GPU init fails.
 
+### Sibling checkouts (absolute-path dependencies)
+
+pgmcp depends on five local checkouts by absolute path, all expected under
+`/home/dylon/Workspace/f1r3fly.io/`. Cargo will not fetch these; a missing one
+fails resolution immediately.
+
+| Path | Provides | Notes |
+|---|---|---|
+| `libcpg` | CPG substrate (ADR-039) **and** `vendor/tree-sitter-metta`, the shared MeTTa grammar shim | the shim recompiles MeTTa-Compiler's C sources by absolute path, so `MeTTa-Compiler` must be present too |
+| `libgrammstein`, `libdictenstein`, `liblevenshtein` | language model, dictionaries, automata | `tree-sitter` pin must match pgmcp's (ADR-043) |
+| `MeTTa-Compiler/tree-sitter-metta` | canonical MeTTa grammar C sources | consumed *through* libcpg's shim, never directly |
+| `rholang-rs/rholang-tree-sitter` | Rholang grammar | already `LanguageFn`-based |
+| `tree-sitter-lean` | Lean 4 grammar, patched to publish `LANGUAGE: LanguageFn` | see below |
+
+The Lean checkout is a patched clone rather than the registry crate, because
+`tree-sitter-lean4` 0.3.0 binds its grammar to `tree_sitter::Language` and so pins
+the whole graph (ADR-043 §2). Recreate it with:
+
+    git clone https://github.com/wvhulle/tree-sitter-lean.git \
+        /home/dylon/Workspace/f1r3fly.io/tree-sitter-lean
+    cd /home/dylon/Workspace/f1r3fly.io/tree-sitter-lean
+    git checkout -b tree-sitter-language     # then re-apply commit a5c2705's 4-line patch
+
 ## First-clone setup
 
     git clone <repo>

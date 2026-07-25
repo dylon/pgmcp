@@ -137,11 +137,17 @@ impl LogBroadcaster {
                 // Bound the notify: a stuck / dead-but-not-yet-closed peer must not
                 // hold its `param` clone (and pin memory) indefinitely — the other
                 // half of the balloon. 5 s is generous for a live client.
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    peer.notify_logging_message(param),
-                )
-                .await;
+                //
+                // `notify_logging_message` is deprecated in rmcp because SEP-2577
+                // deprecated MCP's logging capability. Keep sending while the
+                // protocol and rmcp still carry it: clients that subscribe to
+                // server logs (the ADR-021 surface, advertised by
+                // `enable_logging` in `src/mcp/server.rs`) would otherwise go
+                // silent with no replacement channel. Remove this together with
+                // that advertisement when rmcp deletes the API.
+                #[allow(deprecated)]
+                let notify = peer.notify_logging_message(param);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), notify).await;
             });
         }
     }

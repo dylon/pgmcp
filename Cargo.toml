@@ -30,9 +30,11 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres",
 pgvector = { version = "0.4.2", features = ["sqlx"] }
 
 # Code Property Graph substrate (P7b, ADR-039). Path dep on the workspace-local
-# libcpg (git-tagged v0.1.0). Bring-up feature set = lang-rust only (pgmcp parses
-# Rust with syn, so there is zero tree-sitter-rust grammar overlap → no
-# duplicate-C-symbol link error); Mode-B languages (python/js/…) are added later.
+# libcpg (git-tagged v0.1.0; now at v0.1.1, which moved to tree-sitter 0.26.11 —
+# see ADR-043 for the migration that pin forced across this graph). Bring-up
+# feature set = lang-rust only (pgmcp parses Rust with syn, so there is zero
+# tree-sitter-rust grammar overlap → no duplicate-C-symbol link error); Mode-B
+# languages (python/js/…) are added later.
 # `serde` enables bincode of the CodePropertyGraph for the cpg_cache blob.
 libcpg = { path = "/home/dylon/Workspace/f1r3fly.io/libcpg", features = ["lang-rust", "design-patterns", "algorithm-detection", "serde"] }
 
@@ -123,7 +125,18 @@ petgraph = "0.7"
 # `~/.claude/plans/help-me-design-software-ancient-flurry.md`. The bare
 # `tree-sitter` core ships first so the trait + types compile before any
 # concrete backend.
-tree-sitter = "0.25"
+#
+# GRAMMAR-CRATE ADMISSION POLICY (ADR-043 — non-negotiable): `tree-sitter`
+# declares `links = "tree-sitter"`, so Cargo admits exactly ONE version of it per
+# dependency graph. Only add a grammar crate that publishes
+# `pub const LANGUAGE: LanguageFn` from `tree-sitter-language` and keeps
+# `tree-sitter` out of its *normal* dependencies (a dev-dependency is fine).
+# Such a crate is version-agnostic: `LANGUAGE.into()` yields the
+# `tree_sitter::Language` of whatever release pgmcp links. A grammar crate with a
+# normal `tree-sitter` dependency pins the WHOLE graph to its version and must be
+# shimmed (see the MeTTa/Lean entries below) — verify with
+# `cargo tree -i tree-sitter` before adding one.
+tree-sitter = "0.26"
 tree-sitter-python = "0.25"
 tree-sitter-javascript = "0.25"
 tree-sitter-typescript = "0.23"
@@ -136,18 +149,43 @@ tree-sitter-cpp = "0.23"
 # `tree-sitter-rholang` style); aliased here so usage matches the convention.
 # Migration path: switch to a published crate once available.
 tree-sitter-rholang = { package = "rholang-tree-sitter", path = "/home/dylon/Workspace/f1r3fly.io/rholang-rs/rholang-tree-sitter" }
-# MeTTa grammar lives in the user's local MeTTa-Compiler workspace; depend by
-# path. The crate exports `language()` (function), not a `LANGUAGE` constant,
-# so backend init calls `tree_sitter_metta::language()` and converts via
-# `Into<tree_sitter::Language>`. Migration path: switch to a published crate
-# once available.
-tree-sitter-metta = { package = "tree-sitter-metta", path = "/home/dylon/Workspace/f1r3fly.io/MeTTa-Compiler/tree-sitter-metta" }
-tree-sitter-clojure = "0.1"
+# MeTTa grammar: the canonical crate is MeTTa-Compiler/tree-sitter-metta, but it
+# binds `tree_sitter_metta()` to `tree_sitter::Language` behind a *normal*
+# `tree-sitter = "0.25"` dependency, which the `links` rule above makes
+# irreconcilable with 0.26. Twelve workspace manifests consume that crate
+# (MeTTa-Compiler and its worktree/PR clones, rholang-language-server,
+# libgeiststein, libgrammstein, libcpg, pgmcp), so it cannot be changed in place.
+# Depend instead on the SHARED shim in libcpg, which recompiles the SAME
+# canonical C sources (by absolute path — no vendoring) and republishes them as a
+# version-agnostic `LanguageFn`; libgrammstein points at the same shim so exactly
+# one archive defines the `tree_sitter_metta` C symbol. Repoint both back at the
+# canonical crate and delete the shim once it adopts tree-sitter-language.
+tree-sitter-metta = { package = "tree-sitter-metta", path = "/home/dylon/Workspace/f1r3fly.io/libcpg/vendor/tree-sitter-metta" }
+# Clojure grammar (parses the `.cljs` webui sources as well as `.clj`/`.cljc`).
+# `tree-sitter-clojure` 0.1.0 (jerielverissimo) is unmaintained — 0.1.0 is its
+# only release — and declares `tree-sitter = "0.25.6"` as a *normal* dependency
+# even though its own code is already `LanguageFn`-based (only its `#[cfg(test)]`
+# module and doctest touch `tree_sitter`), so it pins the graph to 0.25 for no
+# reason. `tree-sitter-clojure-orchard` is the maintained continuation of the
+# same sogaiu-lineage grammar: `tree-sitter-language` is its only normal
+# dependency, it is built against tree-sitter 0.26.11, and its node-type set is
+# IDENTICAL (58/58 types, same children for `source`/`list_lit`/`sym_lit`), so the
+# queries in `src/parsing/clojure.rs` and `src/code_analysis/ast_rules.rs` are
+# unchanged. Aliased to the conventional name so no call site moves.
+tree-sitter-clojure = { package = "tree-sitter-clojure-orchard", version = "0.2" }
 # Formal-verification grammars (post-SOTA addition). Coq has no published
 # tree-sitter crate yet — Coq's symbol/import extraction uses regex
 # patterns in `src/parsing/coq.rs` (still implements LanguageBackend).
 tree-sitter-tlaplus = "1.5"
-tree-sitter-lean4 = "0.3"
+# Lean 4 grammar: `tree-sitter-lean4` 0.3.0 is the only published Lean grammar and
+# it binds `extern "C" fn tree_sitter_lean() -> tree_sitter::Language` behind a
+# normal `tree-sitter = "0.25"` dependency — the obsolete binding style, which
+# pins the whole graph. Upstream (wvhulle/tree-sitter-lean) commits its generated
+# `src/parser.c`, so the fix is a 4-line patch rather than a vendored 45 MB blob:
+# the local clone at the path below carries branch `tree-sitter-language`, which
+# republishes the grammar as `LANGUAGE: LanguageFn` and demotes `tree-sitter` to a
+# dev-dependency. Repoint at the registry crate once that change is upstreamed.
+tree-sitter-lean4 = { path = "/home/dylon/Workspace/f1r3fly.io/tree-sitter-lean" }
 # Rust backend uses the native `syn` parser instead of tree-sitter — replicates
 # the proven pattern from MeTTa-Compiler's `tools/gc-root-audit/` static
 # analysis. `proc-macro2 = { version = "1", features = ["span-locations"] }`

@@ -31,7 +31,10 @@ pub struct LeanBackend;
 thread_local! {
     static PARSER: RefCell<Parser> = RefCell::new({
         let mut p = Parser::new();
-        p.set_language(&tree_sitter_lean4::language())
+        // The Lean grammar publishes a version-agnostic `LanguageFn` (see the
+        // `tree-sitter-lean4` entry in Cargo.toml); `.into()` binds it to the
+        // `tree_sitter::Language` of the linked tree-sitter release.
+        p.set_language(&tree_sitter_lean4::LANGUAGE.into())
             .expect("set_language lean4");
         p
     });
@@ -56,13 +59,13 @@ const IMPORT_QUERY: &str = r#"
 
 fn symbol_query() -> &'static Query {
     SYMBOL_Q.get_or_init(|| {
-        Query::new(&tree_sitter_lean4::language(), SYMBOL_QUERY).expect("symbol query lean4")
+        Query::new(&tree_sitter_lean4::LANGUAGE.into(), SYMBOL_QUERY).expect("symbol query lean4")
     })
 }
 
 fn import_query() -> &'static Query {
     IMPORT_Q.get_or_init(|| {
-        Query::new(&tree_sitter_lean4::language(), IMPORT_QUERY).expect("import query lean4")
+        Query::new(&tree_sitter_lean4::LANGUAGE.into(), IMPORT_QUERY).expect("import query lean4")
     })
 }
 

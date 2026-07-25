@@ -1372,6 +1372,17 @@ pub(crate) fn compose_instructions(base: &str, client_name: &str) -> String {
 // (rmcp-macros-1.1.0/src/tool_handler.rs); `list_tools` is customized. Keep the
 // two verbatim methods in sync if rmcp 1.1.0 is upgraded.
 impl ServerHandler for McpServer {
+    // `enable_logging` is deprecated in rmcp: MCP's logging capability was
+    // deprecated by SEP-2577
+    // (https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2577).
+    // pgmcp keeps advertising it because the capability is what makes
+    // `src/mcp/logging.rs`'s `notifications/message` stream visible to clients
+    // that still consume it (the ADR-021 logging surface); dropping the
+    // advertisement now would silently remove a working feature while the
+    // protocol still carries it. Remove both this call and the notifier in
+    // `src/mcp/logging.rs` when rmcp deletes the API — at which point pgmcp needs
+    // a replacement channel for server-side logs, not just a compile fix.
+    #[allow(deprecated)]
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(
             ServerCapabilities::builder()
