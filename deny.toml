@@ -47,18 +47,6 @@ allow = [
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
-# KNOWN GAP: run `cargo deny check advisories bans sources` rather than a bare
-# `cargo deny check`, and note that the CI job below does exactly that.
-#
-# `rholang-tree-sitter`, a first-party path dependency in a sibling repository,
-# declares no `license` field, so cargo-deny reports it as `unlicensed`. That is not
-# a licence-compatibility problem -- it is first-party code -- but cargo-deny cannot
-# distinguish "unlicensed" from "unknown", and the fix belongs in that repository
-# (add `license = "..."` to its Cargo.toml). Asserting a licence for someone else's
-# crate via a `clarify` entry is not a claim this repository has standing to make.
-# The configuration above is otherwise complete; re-enabling the check is a
-# one-word change once that crate declares its licence.
-
 [bans]
 multiple-versions = "warn"
 # "warn": this workspace depends on sibling repositories by path, which carry no

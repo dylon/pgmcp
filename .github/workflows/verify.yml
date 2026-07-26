@@ -19,10 +19,6 @@ jobs:
   # the locked tree, including a crash from uncontrolled recursion in
   # protobuf 2.x reachable through the Prometheus exporter.
   #
-  # `licenses` is deliberately omitted: the first-party path dependency
-  # rholang-tree-sitter declares no license field, which cargo-deny reports
-  # as `unlicensed`. See the note in deny.toml.
-  #
   # This job can fail on a commit that changes nothing, because advisories
   # are published against already-merged code. That is the point.
   # -------------------------------------------------------------------
@@ -33,7 +29,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check advisories bans sources
+          command: check advisories bans sources licenses
 
   cuda:
     name: CUDA gates
