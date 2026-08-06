@@ -31,7 +31,8 @@ use rmcp::ErrorData as McpError;
 /// build-on-demand trade, unchanged). The value is descriptive on purpose — an
 /// operator reading `cpg_cache` should be able to tell what produced a row —
 /// following the `pgmcp-pattern-embedding-v6` / `pgmcp-topics-v3` idiom.
-pub const CPG_BUILDER_SIGNATURE: &str = "libcpg-0.1.1+ts-0.26.11+lang-all+scc-complexity-v1";
+pub const CPG_BUILDER_SIGNATURE: &str =
+    "libcpg-0.1.1+ts-0.26.11+lang-all+scc-complexity-locations-v2";
 
 /// True when a cached row may be served: it must have been built from the same
 /// source **and** by the current builder.

@@ -496,6 +496,7 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
     // consumes them; the cron scheduler is invoked after the SystemContext is
     // built (step 9), since the quality-history cron snapshots GPAs through it.
     let embed_sender = embed_pool.sender();
+    let tracked_embed_sender = embed_pool.tracked_index_sender();
     let cron_db: Arc<dyn db::DbClient> = Arc::new(db_pool.clone());
 
     // 8. MCP logging broadcaster + task store (constructed early so the
@@ -611,6 +612,7 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
     let indexer_handle = indexer::event_processor::start_indexing(
         system_ctx.clone(),
         embed_sender,
+        tracked_embed_sender,
         shutdown.clone(),
         Arc::clone(&project_overrides),
         watcher_cmd_rx,
@@ -1653,6 +1655,19 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
             .route(
                 "/api/analyze",
                 axum::routing::post(api::handlers::analyze_code),
+            )
+            .route("/api/reindex", axum::routing::post(api::handlers::reindex))
+            .route(
+                "/api/tasks/{task_id}",
+                axum::routing::get(api::handlers::task_status),
+            )
+            .route(
+                "/api/tasks/{task_id}/result",
+                axum::routing::get(api::handlers::task_result),
+            )
+            .route(
+                "/api/tasks/{task_id}/cancel",
+                axum::routing::post(api::handlers::task_cancel),
             )
             .route("/api/context", axum::routing::get(api::handlers::context))
             .route(

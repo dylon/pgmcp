@@ -71,12 +71,10 @@ pub struct SystemContext {
     /// `None` only briefly during startup. MCP tools that need the extractor
     /// (currently `memory_reflect`) refuse cleanly while it is absent.
     llm_extractor: Arc<parking_lot::RwLock<Option<Arc<dyn LlmExtractor>>>>,
-    /// Serializes any caller that performs a mass-delete reindex (the
-    /// MCP `reindex` tool, future cron equivalents, etc.). Held for the
-    /// duration of the destructive operation so two reindexes cannot
-    /// race the live indexer pool and each other. Acquired non-blocking
-    /// via `try_lock`; a held lock surfaces as a `Conflict`-style error
-    /// to the caller rather than queueing.
+    /// Serializes explicit reindexes and on-demand analyses that refresh/read
+    /// their symbol generation. Reindex tasks queue visibly while held; an
+    /// analysis holds it through traversal so it cannot observe parent rows
+    /// from two different reindex generations.
     reindex_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes heavy cron bodies across scheduled jobs and manual
     /// `trigger_cron` calls. Acquired non-blocking so manual requests return a

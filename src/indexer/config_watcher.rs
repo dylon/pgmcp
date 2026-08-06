@@ -27,6 +27,13 @@ pub enum WatcherCommand {
     Unwatch(PathBuf),
     /// Re-scan a workspace path for new/changed files.
     Rescan(PathBuf),
+    /// Re-scan and acknowledge only after every submitted file finishes the
+    /// indexing worker. Used by daemon tasks whose completion must mean fresh
+    /// queryable state, not merely queue admission.
+    RescanTracked {
+        path: PathBuf,
+        completion: Sender<RescanCompletion>,
+    },
     /// Rebuild the inotify watcher from scratch and re-watch the given
     /// workspaces. Issued by the watcher callback when it detects an
     /// `IN_Q_OVERFLOW` (kernel queue exceeded
@@ -35,6 +42,19 @@ pub enum WatcherCommand {
     /// The cmd thread also enqueues a `Rescan` per workspace so the
     /// index catches whatever events were lost.
     Reinit(Vec<PathBuf>),
+}
+
+/// End-to-end outcome returned by a tracked rescan.
+#[derive(Debug)]
+pub struct RescanCompletion {
+    pub path: PathBuf,
+    pub walk_ok: bool,
+    pub total_scanned: u64,
+    pub submitted: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub bounded_skipped: u64,
+    pub failed_paths: Vec<PathBuf>,
 }
 
 /// Handle to the config watcher. Dropping it stops watching.

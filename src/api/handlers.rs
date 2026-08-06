@@ -28,6 +28,92 @@ pub async fn analyze_code(
         .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:?}")))
 }
 
+/// Enqueue a daemon-owned reindex and return immediately with the task ID.
+/// This is the REST mirror of both the MCP `reindex` tool and MCP task
+/// creation; all three share the same task store, serialization lock, batched
+/// deletion worker, and watcher command channel.
+pub async fn reindex(
+    State(state): State<ApiState>,
+    Json(params): Json<crate::mcp::server::ReindexParams>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let task = crate::mcp::tools::tool_reindex::enqueue_reindex(&state.system_ctx, params)
+        .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:?}")))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "taskId": task.task_id,
+            "status": task.status,
+            "statusMessage": task.status_message,
+            "pollIntervalMs": task.poll_interval,
+        })),
+    ))
+}
+
+/// Read the current state of one daemon task.
+pub async fn task_status(
+    State(state): State<ApiState>,
+    Path(task_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let task = state
+        .system_ctx
+        .task_store()
+        .get_task(&task_id)
+        .ok_or((StatusCode::NOT_FOUND, format!("task not found: {task_id}")))?;
+    serde_json::to_value(task).map(Json).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task serialization failed: {e}"),
+        )
+    })
+}
+
+/// Return a completed task's payload, or HTTP 202 with its current state while
+/// it is still running.
+pub async fn task_result(
+    State(state): State<ApiState>,
+    Path(task_id): Path<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    if let Some(result) = state.system_ctx.task_store().get_result(&task_id) {
+        return Ok((StatusCode::OK, Json(result)));
+    }
+    let task = state
+        .system_ctx
+        .task_store()
+        .get_task(&task_id)
+        .ok_or((StatusCode::NOT_FOUND, format!("task not found: {task_id}")))?;
+    let value = serde_json::to_value(task).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task serialization failed: {e}"),
+        )
+    })?;
+    let status = match value.get("status").and_then(serde_json::Value::as_str) {
+        Some("working" | "input_required") => StatusCode::ACCEPTED,
+        Some("failed" | "cancelled") => StatusCode::CONFLICT,
+        Some("completed") => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    Ok((status, Json(value)))
+}
+
+/// Request cooperative cancellation of a queued or running daemon task.
+pub async fn task_cancel(
+    State(state): State<ApiState>,
+    Path(task_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let task = state
+        .system_ctx
+        .task_store()
+        .cancel_task(&task_id)
+        .ok_or((StatusCode::NOT_FOUND, format!("task not found: {task_id}")))?;
+    serde_json::to_value(task).map(Json).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task serialization failed: {e}"),
+        )
+    })
+}
+
 // ============================================================================
 // GET /health — Cheap liveness probe (no DB queries, no model touch)
 // ============================================================================

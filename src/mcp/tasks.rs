@@ -62,6 +62,12 @@ impl TaskStore {
     /// Update the progress message for a task.
     pub fn update_progress(&self, task_id: &str, message: &str) {
         if let Some(mut entry) = self.tasks.get_mut(task_id) {
+            if matches!(
+                &entry.task.status,
+                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+            ) {
+                return;
+            }
             entry.task = entry.task.clone().with_status_message(message);
             // Update the last_updated_at field
             entry.task.last_updated_at = Utc::now().to_rfc3339();
@@ -71,6 +77,12 @@ impl TaskStore {
     /// Mark a task as completed with its result payload.
     pub fn complete_task(&self, task_id: &str, result: serde_json::Value) {
         if let Some(mut entry) = self.tasks.get_mut(task_id) {
+            if matches!(
+                &entry.task.status,
+                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+            ) {
+                return;
+            }
             entry.task.status = TaskStatus::Completed;
             entry.task.last_updated_at = Utc::now().to_rfc3339();
             entry.task = entry.task.clone().with_status_message("Completed");
@@ -81,6 +93,12 @@ impl TaskStore {
     /// Mark a task as failed with an error message.
     pub fn fail_task(&self, task_id: &str, error: &str) {
         if let Some(mut entry) = self.tasks.get_mut(task_id) {
+            if matches!(
+                &entry.task.status,
+                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+            ) {
+                return;
+            }
             entry.task.status = TaskStatus::Failed;
             entry.task.last_updated_at = Utc::now().to_rfc3339();
             entry.task = entry.task.clone().with_status_message(error);
@@ -90,6 +108,12 @@ impl TaskStore {
     /// Cancel a task. Sets the cancel flag and updates status.
     pub fn cancel_task(&self, task_id: &str) -> Option<Task> {
         if let Some(mut entry) = self.tasks.get_mut(task_id) {
+            if matches!(
+                &entry.task.status,
+                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+            ) {
+                return Some(entry.task.clone());
+            }
             entry.cancel_flag.store(true, Ordering::Release);
             entry.task.status = TaskStatus::Cancelled;
             entry.task.last_updated_at = Utc::now().to_rfc3339();
@@ -116,5 +140,39 @@ impl TaskStore {
     /// List all tasks.
     pub fn list_tasks(&self) -> Vec<Task> {
         self.tasks.iter().map(|e| e.task.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_is_terminal() {
+        let store = TaskStore::new();
+        let (task_id, _) = store.create_task("reindex");
+        store.cancel_task(&task_id).expect("task exists");
+        store.update_progress(&task_id, "late progress");
+        store.complete_task(&task_id, serde_json::json!({"late": true}));
+        store.fail_task(&task_id, "late failure");
+
+        let task = store.get_task(&task_id).expect("task exists");
+        assert_eq!(task.status, TaskStatus::Cancelled);
+        assert_eq!(task.status_message.as_deref(), Some("Cancelled by client"));
+        assert!(store.get_result(&task_id).is_none());
+    }
+
+    #[test]
+    fn completed_task_cannot_be_cancelled() {
+        let store = TaskStore::new();
+        let (task_id, _) = store.create_task("reindex");
+        store.complete_task(&task_id, serde_json::json!({"ok": true}));
+        let task = store.cancel_task(&task_id).expect("task exists");
+
+        assert_eq!(task.status, TaskStatus::Completed);
+        assert_eq!(
+            store.get_result(&task_id),
+            Some(serde_json::json!({"ok": true}))
+        );
     }
 }

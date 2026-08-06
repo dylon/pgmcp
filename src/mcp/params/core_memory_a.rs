@@ -210,7 +210,7 @@ pub struct ProjectTreeParams {
     pub depth: Option<i32>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
 pub struct ReindexParams {
     #[schemars(
         description = "Optional: re-extract only files of this language (e.g. \"latex\"), \

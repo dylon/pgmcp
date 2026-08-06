@@ -106,7 +106,6 @@ use rmcp::service::{NotificationContext, RequestContext};
 use rmcp::tool;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::{Instrument, error, info, info_span};
 
 use crate::config::Config;
@@ -632,22 +631,6 @@ impl McpServer {
             ("meta", names(Self::router_meta())),
             ("tape", names(Self::router_tape())),
         ]
-    }
-
-    /// Escape hatch for tool methods + cron-orchestrator calls that still
-    /// need a raw `&PgPool` (inline SQL or untraited `crate::db::queries`
-    /// callers). Production: returns the underlying pool. With a mock
-    /// backend (e.g. `MockDbClient` in tests): panics — those tools are not
-    /// reachable through the trait alone and require an integration test
-    /// against real Postgres.
-    ///
-    /// Will be removed in Phase 4 once all such call sites migrate to
-    /// trait methods.
-    fn pool(&self) -> &PgPool {
-        self.db().pool().expect(
-            "this MCP tool needs a real PgPool — wrap a sqlx::PgPool as Arc<dyn DbClient> \
-             or migrate the call site to use a DbClient trait method",
-        )
     }
 }
 
@@ -1836,67 +1819,13 @@ impl ServerHandler for McpServer {
     ) -> Result<CreateTaskResult, McpError> {
         match &*request.name {
             "reindex" => {
-                let (task_id, cancel_flag) = self.task_store().create_task("reindex");
-                let task = self
-                    .task_store()
-                    .get_task(&task_id)
-                    .expect("Task was just created");
-
-                // The reindex task spawns its own future; we need an owned
-                // PgPool to pass into the spawn. Until reindex itself moves
-                // to a trait method, clone the pool out via the escape hatch.
-                let db_pool = self.pool().clone();
-                let task_store = Arc::clone(self.task_store());
-                let log_broadcaster = Arc::clone(self.log_broadcaster());
-
-                tokio::spawn(async move {
-                    task_store.update_progress(&task_id, "Clearing file chunks...");
-                    log_broadcaster.log(
-                        LoggingLevel::Info,
-                        "pgmcp::reindex",
-                        serde_json::json!({"message": "Reindex task started, clearing chunks"}),
-                    );
-
-                    if cancel_flag.load(Ordering::Acquire) {
-                        return;
-                    }
-
-                    if let Err(e) = sqlx::query("DELETE FROM file_chunks")
-                        .execute(&db_pool)
-                        .await
-                    {
-                        task_store.fail_task(&task_id, &format!("Failed to clear chunks: {}", e));
-                        return;
-                    }
-
-                    task_store.update_progress(&task_id, "Clearing indexed files...");
-
-                    if cancel_flag.load(Ordering::Acquire) {
-                        return;
-                    }
-
-                    if let Err(e) = sqlx::query("DELETE FROM indexed_files")
-                        .execute(&db_pool)
-                        .await
-                    {
-                        task_store.fail_task(&task_id, &format!("Failed to clear files: {}", e));
-                        return;
-                    }
-
-                    log_broadcaster.log(
-                        LoggingLevel::Info,
-                        "pgmcp::reindex",
-                        serde_json::json!({"message": "Index cleared, background scanner will re-index"}),
-                    );
-
-                    task_store.complete_task(
-                        &task_id,
-                        serde_json::json!({
-                            "message": "Index cleared. Files will be re-indexed automatically by the background scanner."
-                        }),
-                    );
-                });
-
+                let params = serde_json::from_value::<ReindexParams>(serde_json::Value::Object(
+                    request.arguments.unwrap_or_default(),
+                ))
+                .map_err(|e| {
+                    McpError::invalid_params(format!("invalid reindex parameters: {e}"), None)
+                })?;
+                let task = crate::mcp::tools::tool_reindex::enqueue_reindex(self.ctx(), params)?;
                 Ok(CreateTaskResult::new(task))
             }
             other => Err(McpError::internal_error(
@@ -1935,17 +1864,30 @@ impl ServerHandler for McpServer {
     ) -> Result<GetTaskPayloadResult, McpError> {
         match self.task_store().get_result(&request.task_id) {
             Some(result) => Ok(GetTaskPayloadResult::new(result)),
-            None => {
-                // Check if task exists but has no result yet
-                if self.task_store().get_task(&request.task_id).is_some() {
+            None => match self.task_store().get_task(&request.task_id) {
+                Some(task) if task.status == TaskStatus::Working => {
                     Err(McpError::internal_error("Task is still in progress", None))
-                } else {
-                    Err(McpError::internal_error(
-                        format!("Task not found: {}", request.task_id),
-                        None,
-                    ))
                 }
-            }
+                Some(task) if task.status == TaskStatus::InputRequired => Err(
+                    McpError::internal_error("Task requires additional input", None),
+                ),
+                Some(task) if task.status == TaskStatus::Failed => Err(McpError::internal_error(
+                    task.status_message
+                        .unwrap_or_else(|| "Task failed".to_string()),
+                    None,
+                )),
+                Some(task) if task.status == TaskStatus::Cancelled => {
+                    Err(McpError::internal_error("Task was cancelled", None))
+                }
+                Some(_) => Err(McpError::internal_error(
+                    "Completed task has no result payload",
+                    None,
+                )),
+                None => Err(McpError::internal_error(
+                    format!("Task not found: {}", request.task_id),
+                    None,
+                )),
+            },
         }
     }
 

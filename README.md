@@ -124,9 +124,10 @@ pgmcp upgrade-configs            # Upgrade global + all project configs
 pgmcp serve                      # Thin stdio proxy to the shared daemon
 pgmcp daemon                     # Shared core daemon (HTTP MCP + REST + DB owner)
 pgmcp stats                      # Stats from the daemon
-pgmcp reindex                    # Clear + re-index everything
-pgmcp reindex --project pgmcp    # Re-index one project through the daemon
-pgmcp reindex --file src/lib.rs  # Re-index one indexed file through the daemon
+pgmcp reindex                    # Queue a full reindex; prints taskId immediately
+pgmcp reindex --project pgmcp    # Queue one project through the daemon
+pgmcp reindex --file src/lib.rs  # Queue one indexed file through the daemon
+pgmcp task wait <taskId>         # Await and print the task result
 pgmcp context                    # Print project context (for hooks)
 pgmcp init-project               # Create .pgmcp.toml in $PWD
 pgmcp upgrade-project            # Merge new defaults into existing .pgmcp.toml
@@ -148,7 +149,7 @@ Detailed flag reference and `pgmcp context`-for-hooks integration:
 ```bash
 cargo test --bin pgmcp                          # Unit + property tests
 cargo test --release -p pgmcp-testing           # Integration tests
-./scripts/verify.sh                             # 8-gate verification (must pass before commit)
+./scripts/verify.sh                             # 9-gate verification (must pass before commit)
 ```
 
 Tier-C tests that hit a real Postgres self-skip when `PGMCP_TEST_DATABASE_URL`

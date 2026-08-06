@@ -1,24 +1,20 @@
 //! `tool_reindex` — MCP tool body, extracted from `super::super::server`.
 //!
-//! Phase D2b shadow-ASR contract (Pattern J): this is an admin tool that
-//! returns a `format!`-built status string. It does not carry a JSON
-//! envelope and is fire-and-forget at the API surface. The
-//! `effect_breakdown` channel is intentionally NOT included here.
-//! Clients can call `tool_index_stats` immediately after a reindex
-//! completes to see the post-reindex effect distribution; that tool
-//! returns the same statistics inside a JSON envelope with
-//! `effect_breakdown` populated.
+//! Every invocation registers a daemon task and returns its `taskId`
+//! immediately. The worker serializes destructive phases, deletes parent rows
+//! in bounded timeout-lifted batches, and uses tracked watcher acknowledgements
+//! so `Completed` means every submitted file has finished indexing.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use rmcp::ErrorData as McpError;
-use rmcp::model::{CallToolResult, Content, LoggingLevel};
-use tracing::{debug, error, warn};
-
 use crate::context::SystemContext;
 use crate::mcp::server::*;
+use rmcp::ErrorData as McpError;
+use rmcp::model::{CallToolResult, Content, LoggingLevel, Task};
 
 /// Number of `file_chunks` rows deleted per inner batch. Each batch
 /// commits independently so a daemon shutdown / cancellation mid-reindex
@@ -26,7 +22,45 @@ use crate::mcp::server::*;
 /// `DELETE`. 10k keeps each batch under a second on commodity hardware
 /// against the production schema (`(file_id, chunk_index)` index).
 const REINDEX_DELETE_BATCH: i64 = 10_000;
+/// Number of parent file rows deleted in one transaction. Parent deletion
+/// cascades into chunks, symbols, references, metrics, and graph edges, so a
+/// deliberately small batch keeps every transaction bounded even for projects
+/// with hundreds of thousands of dependent rows.
+const REINDEX_FILE_BATCH: i64 = 100;
 const REINDEX_LANGUAGE_MAX_LEN: usize = 64;
+
+#[derive(Debug)]
+enum ReindexTarget {
+    Full,
+    Project(String),
+    File(String),
+    Language(String),
+}
+
+impl ReindexTarget {
+    fn description(&self) -> String {
+        match self {
+            Self::Full => "all workspaces".to_string(),
+            Self::Project(project) => format!("project `{project}`"),
+            Self::File(file) => format!("file `{file}`"),
+            Self::Language(language) => format!("language `{language}`"),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum FileDeleteFilter {
+    All,
+    Project(i32),
+    File(i64),
+    Language(String),
+}
+
+#[derive(Clone, Copy)]
+enum CtidDeleteTable {
+    GitCommitChunks,
+    GitCommits,
+}
 
 fn normalize_reindex_language(raw: Option<String>) -> Result<Option<String>, McpError> {
     let Some(raw) = raw else {
@@ -61,16 +95,29 @@ pub async fn tool_reindex(
     ctx: &SystemContext,
     params: ReindexParams,
 ) -> Result<CallToolResult, McpError> {
-    let language = normalize_reindex_language(params.language.clone())?;
+    ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
+    let task = enqueue_reindex(ctx, params)?;
+    Ok(CallToolResult::success(vec![Content::text(
+        serde_json::json!({
+            "taskId": task.task_id,
+            "status": "working",
+            "pollIntervalMs": task.poll_interval,
+        })
+        .to_string(),
+    )]))
+}
+
+/// Validate a request, register it in the daemon's MCP task store, and spawn
+/// the daemon-owned worker. All transports call this same entry point.
+pub fn enqueue_reindex(ctx: &SystemContext, params: ReindexParams) -> Result<Task, McpError> {
+    let language = normalize_reindex_language(params.language)?;
     let project = params
         .project
-        .as_deref()
-        .map(str::trim)
+        .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
     let file = params
         .file
-        .as_deref()
-        .map(str::trim)
+        .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
     let selectors = usize::from(language.is_some())
         + usize::from(project.is_some())
@@ -81,226 +128,360 @@ pub async fn tool_reindex(
             None,
         ));
     }
-    let start = Instant::now();
-    ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
-    debug!(tool = "reindex", language = ?language, "MCP tool invoked");
-
-    // Refuse to run while another reindex is in flight. Two concurrent
-    // reindexes race the embed pool's FK invariants and double the
-    // wall-clock cost for no benefit.
-    let _guard = ctx.reindex_lock().try_lock().map_err(|_| {
-        warn!(
-            tool = "reindex",
-            "rejected — another reindex is in progress"
-        );
-        McpError::internal_error(
-            "Another reindex is already in progress; retry after it completes.".to_string(),
-            None,
-        )
-    })?;
-
-    let pool = ctx
-        .db()
-        .pool()
-        .expect("inline SQL needs a real PgPool — wrap a sqlx::PgPool as Arc<dyn DbClient>");
-
-    // Targeted re-extraction of a single language (no global wipe): invalidate
-    // only that language's index rows so the background scanner re-extracts them
-    // while every other file's Level-1 size+mtime skip is preserved. The narrow
-    // mechanism for re-applying an extractor change (e.g. the LaTeX
-    // pandoc→in-process cutover) without a self-DoS full rescan.
-    if let Some(lang) = language {
-        if ctx.lifecycle().is_stopping() {
-            return Err(McpError::internal_error(
-                "Reindex cancelled (daemon stopping)",
-                None,
-            ));
-        }
-        let files = crate::db::queries::delete_files_by_language(pool, &lang)
-            .await
-            .map_err(|e| {
-                error!(tool = "reindex", language = %lang, error = %e, "Failed to clear files by language");
-                McpError::internal_error(format!("Failed to clear {lang} files: {e}"), None)
-            })?;
-        ctx.log_broadcaster().log(
+    let target = match (project, file, language) {
+        (Some(project), None, None) => ReindexTarget::Project(project),
+        (None, Some(file), None) => ReindexTarget::File(file),
+        (None, None, Some(language)) => ReindexTarget::Language(language),
+        (None, None, None) => ReindexTarget::Full,
+        _ => unreachable!("selector cardinality was checked above"),
+    };
+    let description = target.description();
+    let (task_id, cancel_flag) = ctx.task_store().create_task("reindex");
+    let task = ctx
+        .task_store()
+        .get_task(&task_id)
+        .expect("task was inserted immediately before lookup");
+    let worker_ctx = ctx.clone();
+    tokio::spawn(async move {
+        let start = Instant::now();
+        worker_ctx
+            .task_store()
+            .update_progress(&task_id, &format!("Queued: {description}"));
+        worker_ctx.log_broadcaster().log(
             LoggingLevel::Info,
             "pgmcp::reindex",
             serde_json::json!({
-                "message": "Language index cleared via reindex tool",
-                "language": lang,
-                "deleted_files": files,
+                "message": "Reindex task queued",
+                "taskId": task_id,
+                "target": description,
             }),
         );
-        debug!(
-            tool = "reindex",
-            language = %lang,
-            deleted_files = files,
-            duration_ms = start.elapsed().as_millis() as u64,
-            "MCP tool completed",
-        );
-        let rescans = enqueue_rescans(ctx, workspace_rescan_targets(ctx))?;
-        return Ok(CallToolResult::success(vec![Content::text(format!(
-            "Cleared {files} `{lang}` files and enqueued {rescans} daemon rescan target(s)."
-        ))]));
-    }
-
-    if let Some(project) = project {
-        let rows = sqlx::query_as::<_, (i32, String)>(
-            "SELECT id, path FROM projects WHERE name = $1 OR path = $1 ORDER BY id LIMIT 2",
-        )
-        .bind(project)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| McpError::internal_error(format!("project lookup failed: {e}"), None))?;
-        let [(project_id, project_path)] = rows.as_slice() else {
-            return Err(if rows.is_empty() {
-                McpError::invalid_params(format!("project not found: {project}"), None)
-            } else {
-                McpError::invalid_params(
-                    format!("project target is ambiguous: {project}; use an absolute path"),
-                    None,
-                )
-            });
-        };
-        let deleted = sqlx::query("DELETE FROM indexed_files WHERE project_id = $1")
-            .bind(project_id)
-            .execute(pool)
-            .await
-            .map_err(|e| {
-                McpError::internal_error(format!("project reindex clear failed: {e}"), None)
-            })?
-            .rows_affected();
-        let rescans = enqueue_rescans(ctx, vec![PathBuf::from(project_path)])?;
-        return Ok(CallToolResult::success(vec![Content::text(format!(
-            "Cleared {deleted} file(s) for project `{project}` and enqueued {rescans} daemon rescan target(s)."
-        ))]));
-    }
-
-    if let Some(file) = file {
-        let suffix = format!("%/{}", file.trim_start_matches('/'));
-        let rows = sqlx::query_as::<_, (i64, String)>(
-            "SELECT id, path FROM indexed_files \
-             WHERE path = $1 OR relative_path = $1 OR path LIKE $2 \
-             ORDER BY CASE WHEN path = $1 THEN 0 WHEN relative_path = $1 THEN 1 ELSE 2 END, length(path) \
-             LIMIT 2",
-        )
-        .bind(file)
-        .bind(suffix)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| McpError::internal_error(format!("file lookup failed: {e}"), None))?;
-        let [(_file_id, absolute_path)] = rows.as_slice() else {
-            return Err(if rows.is_empty() {
-                McpError::invalid_params(format!("indexed file not found: {file}"), None)
-            } else {
-                McpError::invalid_params(
-                    format!("file target is ambiguous: {file}; use an absolute path"),
-                    None,
-                )
-            });
-        };
-        let deleted = ctx
-            .db()
-            .delete_files_batch(std::slice::from_ref(absolute_path))
-            .await
-            .map_err(|e| {
-                McpError::internal_error(format!("file reindex clear failed: {e}"), None)
-            })?;
-        let rescans = enqueue_rescans(ctx, vec![PathBuf::from(absolute_path)])?;
-        return Ok(CallToolResult::success(vec![Content::text(format!(
-            "Cleared {deleted} file and enqueued {rescans} daemon rescan target(s): {absolute_path}"
-        ))]));
-    }
-
-    // Batched delete with a between-batch cancel check. PostgreSQL deletes
-    // are atomic per statement, so we commit each batch's transaction
-    // before checking shutdown. Using `ctid` instead of `id` lets the
-    // planner pick a sequential scan even when the FK index would
-    // otherwise force a row-at-a-time delete.
-    let mut total_chunks: i64 = 0;
-    loop {
-        if ctx.lifecycle().is_stopping() {
-            warn!(
-                tool = "reindex",
-                deleted_chunks = total_chunks,
-                "reindex cancelled mid-DELETE: daemon shutting down"
-            );
-            return Err(McpError::internal_error(
-                format!("Reindex cancelled after deleting {total_chunks} chunks (daemon stopping)"),
-                None,
-            ));
+        match run_reindex_task(&worker_ctx, &task_id, &cancel_flag, target).await {
+            Ok(mut result) => {
+                result["taskId"] = serde_json::json!(task_id);
+                result["durationMs"] = serde_json::json!(start.elapsed().as_millis() as u64);
+                worker_ctx.task_store().complete_task(&task_id, result);
+            }
+            Err(error) => {
+                tracing::error!(tool = "reindex", task_id, error, "Reindex task failed");
+                worker_ctx.task_store().fail_task(&task_id, &error);
+            }
         }
-        let res = sqlx::query(
-            "DELETE FROM file_chunks WHERE ctid IN \
-             (SELECT ctid FROM file_chunks LIMIT $1)",
-        )
-        .bind(REINDEX_DELETE_BATCH)
-        .execute(pool)
-        .await
-        .map_err(|e| {
-            error!(tool = "reindex", error = %e, "Failed to delete chunks batch");
-            McpError::internal_error(format!("Failed to delete chunks: {}", e), None)
-        })?;
-        let affected = res.rows_affected() as i64;
-        total_chunks += affected;
-        if affected == 0 {
-            break;
+    });
+    Ok(task)
+}
+
+async fn run_reindex_task(
+    ctx: &SystemContext,
+    task_id: &str,
+    cancel_flag: &Arc<AtomicBool>,
+    target: ReindexTarget,
+) -> Result<serde_json::Value, String> {
+    // Queue rather than reject concurrent requests. The task remains visible
+    // and cancellable while it waits for the one daemon-owned mutation slot.
+    let _guard = loop {
+        check_reindex_cancel(ctx, cancel_flag)?;
+        match ctx.reindex_lock().try_lock() {
+            Ok(guard) => break guard,
+            Err(_) => {
+                ctx.task_store()
+                    .update_progress(task_id, "Queued behind another reindex task");
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+    };
+    check_reindex_cancel(ctx, cancel_flag)?;
+    let pool = ctx
+        .db()
+        .pool()
+        .ok_or_else(|| "daemon database pool is unavailable".to_string())?;
+
+    match target {
+        ReindexTarget::Project(project) => {
+            ctx.task_store()
+                .update_progress(task_id, &format!("Resolving project `{project}`"));
+            let rows = sqlx::query_as::<_, (i32, String)>(
+                "SELECT id, path FROM projects WHERE name = $1 OR path = $1 ORDER BY id LIMIT 2",
+            )
+            .bind(&project)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| format!("project lookup failed: {e}"))?;
+            let [(project_id, project_path)] = rows.as_slice() else {
+                return Err(if rows.is_empty() {
+                    format!("project not found: {project}")
+                } else {
+                    format!("project target is ambiguous: {project}; use an absolute path")
+                });
+            };
+            let deleted = delete_files_batched(
+                ctx,
+                task_id,
+                cancel_flag,
+                FileDeleteFilter::Project(*project_id),
+            )
+            .await?;
+            check_reindex_cancel(ctx, cancel_flag)?;
+            let rescans =
+                run_tracked_rescans(ctx, task_id, cancel_flag, vec![PathBuf::from(project_path)])
+                    .await?;
+            Ok(serde_json::json!({
+                "target": {"kind": "project", "value": project},
+                "deletedFiles": deleted,
+                "rescans": rescans,
+            }))
+        }
+        ReindexTarget::File(file) => {
+            ctx.task_store()
+                .update_progress(task_id, &format!("Resolving file `{file}`"));
+            let suffix = format!("%/{}", file.trim_start_matches('/'));
+            let rows = sqlx::query_as::<_, (i64, String)>(
+                "SELECT id, path FROM indexed_files \
+                 WHERE path = $1 OR relative_path = $1 OR path LIKE $2 \
+                 ORDER BY CASE WHEN path = $1 THEN 0 WHEN relative_path = $1 THEN 1 ELSE 2 END, length(path) \
+                 LIMIT 2",
+            )
+            .bind(&file)
+            .bind(suffix)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| format!("file lookup failed: {e}"))?;
+            let [(file_id, absolute_path)] = rows.as_slice() else {
+                return Err(if rows.is_empty() {
+                    format!("indexed file not found: {file}")
+                } else {
+                    format!("file target is ambiguous: {file}; use an absolute path")
+                });
+            };
+            let deleted =
+                delete_files_batched(ctx, task_id, cancel_flag, FileDeleteFilter::File(*file_id))
+                    .await?;
+            check_reindex_cancel(ctx, cancel_flag)?;
+            let rescans = run_tracked_rescans(
+                ctx,
+                task_id,
+                cancel_flag,
+                vec![PathBuf::from(absolute_path)],
+            )
+            .await?;
+            Ok(serde_json::json!({
+                "target": {"kind": "file", "value": absolute_path},
+                "deletedFiles": deleted,
+                "rescans": rescans,
+            }))
+        }
+        ReindexTarget::Language(language) => {
+            let deleted = delete_files_batched(
+                ctx,
+                task_id,
+                cancel_flag,
+                FileDeleteFilter::Language(language.clone()),
+            )
+            .await?;
+            check_reindex_cancel(ctx, cancel_flag)?;
+            let rescans =
+                run_tracked_rescans(ctx, task_id, cancel_flag, workspace_rescan_targets(ctx))
+                    .await?;
+            Ok(serde_json::json!({
+                "target": {"kind": "language", "value": language},
+                "deletedFiles": deleted,
+                "rescans": rescans,
+            }))
+        }
+        ReindexTarget::Full => {
+            let deleted =
+                delete_files_batched(ctx, task_id, cancel_flag, FileDeleteFilter::All).await?;
+            ctx.task_store()
+                .update_progress(task_id, "Clearing git-derived index state");
+            let deleted_git_chunks = delete_ctid_batched(
+                ctx,
+                cancel_flag,
+                CtidDeleteTable::GitCommitChunks,
+                REINDEX_DELETE_BATCH,
+            )
+            .await?;
+            let deleted_git_commits = delete_ctid_batched(
+                ctx,
+                cancel_flag,
+                CtidDeleteTable::GitCommits,
+                REINDEX_FILE_BATCH,
+            )
+            .await?;
+            let mut tx = crate::db::pool::begin_heavy(pool, "5min", "reindex-watermarks")
+                .await
+                .map_err(|e| format!("git watermark transaction failed: {e}"))?;
+            sqlx::query("DELETE FROM pgmcp_metadata WHERE key LIKE 'git_last_commit:%'")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("git watermark clear failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("git watermark commit failed: {e}"))?;
+            check_reindex_cancel(ctx, cancel_flag)?;
+            let rescans =
+                run_tracked_rescans(ctx, task_id, cancel_flag, workspace_rescan_targets(ctx))
+                    .await?;
+            Ok(serde_json::json!({
+                "target": {"kind": "full"},
+                "deletedFiles": deleted,
+                "deletedGitChunks": deleted_git_chunks,
+                "deletedGitCommits": deleted_git_commits,
+                "rescans": rescans,
+            }))
         }
     }
+}
 
+fn check_reindex_cancel(ctx: &SystemContext, cancel_flag: &AtomicBool) -> Result<(), String> {
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err("Reindex cancelled by client".to_string());
+    }
     if ctx.lifecycle().is_stopping() {
-        return Err(McpError::internal_error(
-            "Reindex cancelled before deleting files (daemon stopping)",
-            None,
-        ));
+        return Err("Reindex cancelled because the daemon is stopping".to_string());
     }
+    Ok(())
+}
 
-    let files_res = sqlx::query("DELETE FROM indexed_files")
-        .execute(pool)
-        .await
-        .map_err(|e| {
-            error!(tool = "reindex", error = %e, "Failed to clear files");
-            McpError::internal_error(format!("Failed to clear files: {}", e), None)
-        })?;
-    let total_files = files_res.rows_affected();
+async fn delete_files_batched(
+    ctx: &SystemContext,
+    task_id: &str,
+    cancel_flag: &AtomicBool,
+    filter: FileDeleteFilter,
+) -> Result<u64, String> {
+    let pool = ctx
+        .db()
+        .pool()
+        .ok_or_else(|| "daemon database pool is unavailable".to_string())?;
+    // Snapshot the high-water mark. Rows created by a concurrent scanner after
+    // this task starts contain freshly extracted content and must survive; the
+    // bound also guarantees termination under continuous indexing.
+    let max_id = match &filter {
+        FileDeleteFilter::All => {
+            sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(id) FROM indexed_files")
+                .fetch_one(pool)
+                .await
+        }
+        FileDeleteFilter::Project(project_id) => {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT MAX(id) FROM indexed_files WHERE project_id = $1",
+            )
+            .bind(project_id)
+            .fetch_one(pool)
+            .await
+        }
+        FileDeleteFilter::File(file_id) => {
+            sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(id) FROM indexed_files WHERE id = $1")
+                .bind(file_id)
+                .fetch_one(pool)
+                .await
+        }
+        FileDeleteFilter::Language(language) => {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT MAX(id) FROM indexed_files WHERE language = $1",
+            )
+            .bind(language)
+            .fetch_one(pool)
+            .await
+        }
+    }
+    .map_err(|e| format!("reindex high-water lookup failed: {e}"))?
+    .unwrap_or(0);
 
-    // Full reindex also invalidates git-derived state, preserving the original
-    // CLI contract while keeping the mutation daemon-owned.
-    sqlx::query("DELETE FROM git_commit_chunks")
-        .execute(pool)
-        .await
-        .map_err(|e| McpError::internal_error(format!("git chunk clear failed: {e}"), None))?;
-    sqlx::query("DELETE FROM git_commits")
-        .execute(pool)
-        .await
-        .map_err(|e| McpError::internal_error(format!("git commit clear failed: {e}"), None))?;
-    sqlx::query("DELETE FROM pgmcp_metadata WHERE key LIKE 'git_last_commit:%'")
-        .execute(pool)
-        .await
-        .map_err(|e| McpError::internal_error(format!("git watermark clear failed: {e}"), None))?;
-    let rescans = enqueue_rescans(ctx, workspace_rescan_targets(ctx))?;
+    let mut total = 0u64;
+    loop {
+        check_reindex_cancel(ctx, cancel_flag)?;
+        let mut tx = crate::db::pool::begin_heavy(pool, "5min", "reindex-files")
+            .await
+            .map_err(|e| format!("reindex batch transaction failed: {e}"))?;
+        let affected = match &filter {
+            FileDeleteFilter::All => sqlx::query(
+                "DELETE FROM indexed_files WHERE id IN \
+                 (SELECT id FROM indexed_files WHERE id <= $1 ORDER BY id LIMIT $2)",
+            )
+            .bind(max_id)
+            .bind(REINDEX_FILE_BATCH)
+            .execute(&mut *tx)
+            .await,
+            FileDeleteFilter::Project(project_id) => sqlx::query(
+                "DELETE FROM indexed_files WHERE id IN \
+                 (SELECT id FROM indexed_files WHERE project_id = $1 AND id <= $2 ORDER BY id LIMIT $3)",
+            )
+            .bind(project_id)
+            .bind(max_id)
+            .bind(REINDEX_FILE_BATCH)
+            .execute(&mut *tx)
+            .await,
+            FileDeleteFilter::File(file_id) => sqlx::query(
+                "DELETE FROM indexed_files WHERE id = $1 AND id <= $2",
+            )
+            .bind(file_id)
+            .bind(max_id)
+            .execute(&mut *tx)
+            .await,
+            FileDeleteFilter::Language(language) => sqlx::query(
+                "DELETE FROM indexed_files WHERE id IN \
+                 (SELECT id FROM indexed_files WHERE language = $1 AND id <= $2 ORDER BY id LIMIT $3)",
+            )
+            .bind(language)
+            .bind(max_id)
+            .bind(REINDEX_FILE_BATCH)
+            .execute(&mut *tx)
+            .await,
+        }
+        .map_err(|e| format!("reindex file batch failed: {e}"))?
+        .rows_affected();
+        tx.commit()
+            .await
+            .map_err(|e| format!("reindex file batch commit failed: {e}"))?;
+        total += affected;
+        ctx.task_store()
+            .update_progress(task_id, &format!("Cleared {total} indexed file(s)"));
+        if affected == 0 {
+            return Ok(total);
+        }
+    }
+}
 
-    ctx.log_broadcaster().log(
-        LoggingLevel::Info,
-        "pgmcp::reindex",
-        serde_json::json!({
-            "message": "Index cleared via reindex tool",
-            "deleted_chunks": total_chunks,
-            "deleted_files": total_files,
-        }),
-    );
-
-    debug!(
-        tool = "reindex",
-        deleted_chunks = total_chunks,
-        deleted_files = total_files,
-        duration_ms = start.elapsed().as_millis() as u64,
-        "MCP tool completed",
-    );
-
-    Ok(CallToolResult::success(vec![Content::text(format!(
-        "Index cleared ({total_chunks} chunks, {total_files} files); enqueued {rescans} daemon rescan target(s)."
-    ))]))
+async fn delete_ctid_batched(
+    ctx: &SystemContext,
+    cancel_flag: &AtomicBool,
+    table: CtidDeleteTable,
+    batch_size: i64,
+) -> Result<u64, String> {
+    let pool = ctx
+        .db()
+        .pool()
+        .ok_or_else(|| "daemon database pool is unavailable".to_string())?;
+    let mut total = 0u64;
+    loop {
+        check_reindex_cancel(ctx, cancel_flag)?;
+        let mut tx = crate::db::pool::begin_heavy(pool, "5min", "reindex-git")
+            .await
+            .map_err(|e| format!("git reindex transaction failed: {e}"))?;
+        let query = match table {
+            CtidDeleteTable::GitCommitChunks => {
+                "DELETE FROM git_commit_chunks WHERE ctid IN \
+                 (SELECT ctid FROM git_commit_chunks LIMIT $1)"
+            }
+            CtidDeleteTable::GitCommits => {
+                "DELETE FROM git_commits WHERE ctid IN \
+                 (SELECT ctid FROM git_commits LIMIT $1)"
+            }
+        };
+        let affected = sqlx::query(query)
+            .bind(batch_size)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("git reindex batch failed: {e}"))?
+            .rows_affected();
+        tx.commit()
+            .await
+            .map_err(|e| format!("git reindex batch commit failed: {e}"))?;
+        total += affected;
+        if affected == 0 {
+            return Ok(total);
+        }
+    }
 }
 
 fn workspace_rescan_targets(ctx: &SystemContext) -> Vec<PathBuf> {
@@ -313,18 +494,106 @@ fn workspace_rescan_targets(ctx: &SystemContext) -> Vec<PathBuf> {
     .collect()
 }
 
-fn enqueue_rescans(ctx: &SystemContext, targets: Vec<PathBuf>) -> Result<usize, McpError> {
-    let sender = ctx.watcher_commands().ok_or_else(|| {
-        McpError::internal_error("daemon indexer command channel is unavailable", None)
-    })?;
-    let mut enqueued = 0;
-    for path in targets {
-        sender
-            .try_send(crate::indexer::config_watcher::WatcherCommand::Rescan(path))
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to enqueue rescan: {e}"), None)
-            })?;
-        enqueued += 1;
+async fn run_tracked_rescans(
+    ctx: &SystemContext,
+    task_id: &str,
+    cancel_flag: &AtomicBool,
+    targets: Vec<PathBuf>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let sender = ctx
+        .watcher_commands()
+        .ok_or_else(|| "daemon indexer command channel is unavailable".to_string())?;
+    let target_count = targets.len();
+    let mut results = Vec::with_capacity(target_count);
+    for (index, path) in targets.into_iter().enumerate() {
+        check_reindex_cancel(ctx, cancel_flag)?;
+        ctx.task_store().update_progress(
+            task_id,
+            &format!(
+                "Rescanning {} ({}/{target_count})",
+                path.display(),
+                index + 1
+            ),
+        );
+        let (completion_tx, completion_rx) = crossbeam_channel::bounded(1);
+        let mut command = crate::indexer::config_watcher::WatcherCommand::RescanTracked {
+            path: path.clone(),
+            completion: completion_tx,
+        };
+        loop {
+            check_reindex_cancel(ctx, cancel_flag)?;
+            match sender.try_send(command) {
+                Ok(()) => break,
+                Err(crossbeam_channel::TrySendError::Full(returned)) => {
+                    command = returned;
+                    ctx.task_store()
+                        .update_progress(task_id, "Waiting for the daemon rescan queue");
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    return Err("daemon indexer command channel disconnected".to_string());
+                }
+            }
+        }
+
+        // Once per-file work is in flight, cancellation is cooperative: drain
+        // every acknowledgement before releasing the reindex lock so a
+        // following task cannot delete parents underneath earlier GPU workers.
+        let mut cancelled_while_running = false;
+        let completion = loop {
+            match completion_rx.try_recv() {
+                Ok(completion) => break completion,
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    cancelled_while_running |= cancel_flag.load(Ordering::Acquire);
+                    if ctx.lifecycle().is_stopping() {
+                        return Err("daemon stopped before tracked rescan completed".to_string());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    return Err("tracked rescan completion channel disconnected".to_string());
+                }
+            }
+        };
+        if cancelled_while_running {
+            return Err("Reindex cancelled by client after in-flight indexing drained".to_string());
+        }
+        if !completion.walk_ok {
+            return Err(format!(
+                "workspace walk failed for {}",
+                completion.path.display()
+            ));
+        }
+        if completion.completed != completion.submitted {
+            return Err(format!(
+                "tracked rescan acknowledgement mismatch for {}: submitted {}, completed {}",
+                completion.path.display(),
+                completion.submitted,
+                completion.completed
+            ));
+        }
+        if completion.failed > 0 || completion.bounded_skipped > 0 {
+            let failed_paths: Vec<String> = completion
+                .failed_paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            return Err(format!(
+                "tracked rescan incomplete for {}: {} worker failure(s), {} bounded-failure skip(s); failed paths: {}",
+                completion.path.display(),
+                completion.failed,
+                completion.bounded_skipped,
+                failed_paths.join(", ")
+            ));
+        }
+        results.push(serde_json::json!({
+            "path": completion.path,
+            "totalScanned": completion.total_scanned,
+            "submitted": completion.submitted,
+            "completed": completion.completed,
+            "failed": completion.failed,
+            "boundedSkipped": completion.bounded_skipped,
+        }));
     }
-    Ok(enqueued)
+    Ok(results)
 }

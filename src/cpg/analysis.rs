@@ -36,6 +36,7 @@ type ProjectCallGraph = DiGraphMap<i64, ()>;
 struct FileRow {
     id: i64,
     relative_path: String,
+    truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +60,7 @@ struct Coverage {
     selected_files: usize,
     analyzed_files: usize,
     unsupported_files: usize,
+    oversized_files: usize,
     failed_files: usize,
     excluded_nonproduction_files: usize,
     libcpg_call_scc_candidates: usize,
@@ -80,6 +82,16 @@ pub async fn analyze_code(
     let project_id = project_id_or_err(ctx, &params.project).await?;
     let pool = pool_or_err(ctx)?;
     let analyses = normalize_analyses(params.analyses.as_deref())?;
+    let wants_scc = analyses.contains("scc");
+    let wants_recursion = analyses.contains("recursion");
+    let wants_time = analyses.contains("time_complexity");
+    let wants_space = analyses.contains("space_complexity");
+    let wants_call_graph = wants_scc || wants_recursion;
+    // Hold the same consistency boundary as explicit reindexing for the full
+    // analysis. Otherwise a queued reindex could delete/recreate file parents
+    // between symbol refresh and CPG traversal, yielding a mixed-generation
+    // graph. Reindex tasks remain asynchronous and visibly queued on this lock.
+    let _index_consistency_guard = ctx.reindex_lock().lock().await;
     let include_nonproduction = params.include_nonproduction.unwrap_or(false);
     let min_confidence = params.min_confidence.unwrap_or(0.9).clamp(0.0, 1.0);
     let result_limit = params
@@ -121,8 +133,8 @@ pub async fn analyze_code(
         None
     };
 
-    let mut files = sqlx::query_as::<_, (i64, String, String)>(
-        "SELECT id, relative_path, language FROM indexed_files \
+    let mut files = sqlx::query_as::<_, (i64, String, String, bool)>(
+        "SELECT id, relative_path, language, truncated FROM indexed_files \
          WHERE project_id = $1 ORDER BY relative_path",
     )
     .bind(project_id)
@@ -130,7 +142,11 @@ pub async fn analyze_code(
     .await
     .map_err(|e| McpError::internal_error(format!("indexed file query failed: {e}"), None))?
     .into_iter()
-    .map(|(id, relative_path, _language)| FileRow { id, relative_path })
+    .map(|(id, relative_path, _language, truncated)| FileRow {
+        id,
+        relative_path,
+        truncated,
+    })
     .filter(|file| target_file_id.is_none_or(|id| file.id == id))
     .collect::<Vec<_>>();
 
@@ -147,11 +163,33 @@ pub async fn analyze_code(
             keep
         });
     }
-    let total_after_filter = files.len();
+    let total_after_production_filter = files.len();
+    files.retain(|file| {
+        if file.truncated {
+            coverage.oversized_files += 1;
+            false
+        } else {
+            true
+        }
+    });
+    let total_eligible_files = files.len();
     if let Some(max) = max_files {
         files.truncate(max);
     }
-    let files_truncated = files.len() < total_after_filter;
+    let files_truncated = files.len() < total_eligible_files;
+
+    // A canonical on-demand recursion/SCC request must not depend on whether a
+    // periodic symbol cron happened to run after the latest reindex. Refreshing
+    // here is incremental in steady state, prunes deleted definitions, and
+    // gives the libcpg nodes durable project-wide identities for exact edges.
+    if wants_call_graph {
+        crate::cron::symbol_extraction::run_symbol_extraction_for_project(
+            ctx.db().as_ref(),
+            ctx.stats(),
+            &params.project,
+        )
+        .await;
+    }
 
     let all_symbols = queries::list_function_nodes_with_ranges_for_project(pool, project_id)
         .await
@@ -159,12 +197,6 @@ pub async fn analyze_code(
     let symbols_by_file = group_symbols_by_file(&all_symbols);
     let symbol_by_id: HashMap<i64, &FunctionNodeRangeRow> =
         all_symbols.iter().map(|row| (row.symbol_id, row)).collect();
-
-    let wants_scc = analyses.contains("scc");
-    let wants_recursion = analyses.contains("recursion");
-    let wants_time = analyses.contains("time_complexity");
-    let wants_space = analyses.contains("space_complexity");
-    let wants_call_graph = wants_scc || wants_recursion;
 
     let mut functions = Vec::new();
     let mut cfg_components = Vec::new();
@@ -267,9 +299,11 @@ pub async fn analyze_code(
         "analyses": analysis_list,
         "coverage": {
             "selected_files": coverage.selected_files,
-            "files_after_production_filter": total_after_filter,
+            "files_after_production_filter": total_after_production_filter,
+            "eligible_files_after_size_filter": total_eligible_files,
             "analyzed_files": coverage.analyzed_files,
             "unsupported_language_files": coverage.unsupported_files,
+            "oversized_files_skipped": coverage.oversized_files,
             "failed_files": coverage.failed_files,
             "excluded_nonproduction_files": coverage.excluded_nonproduction_files,
             "libcpg_call_scc_candidates": coverage.libcpg_call_scc_candidates,
@@ -931,10 +965,27 @@ pub fn is_nonproduction_path(path: &str) -> bool {
     const DIR_MARKERS: &[&str] = &[
         "test",
         "tests",
+        "testing",
+        "test_utils",
+        "test-utils",
+        "test_support",
+        "test-support",
+        "test_gen",
+        "test-gen",
+        "testkit",
+        "test-kit",
+        "testdata",
+        "test_data",
         "spec",
         "specs",
         "fixture",
         "fixtures",
+        "mock",
+        "mocks",
+        "bench",
+        "benches",
+        "benchmark",
+        "benchmarks",
         "scratch",
         "tmp",
         "temp",
@@ -946,6 +997,9 @@ pub fn is_nonproduction_path(path: &str) -> bool {
         "build",
         "dist",
         ".git",
+        ".claude",
+        ".codex",
+        ".agents",
     ];
     if components
         .iter()
@@ -955,9 +1009,14 @@ pub fn is_nonproduction_path(path: &str) -> bool {
     }
     let file = components.last().copied().unwrap_or("");
     file.contains("_test.")
+        || file.contains("_tests.")
         || file.contains(".test.")
+        || file.contains(".tests.")
         || file.contains("_spec.")
         || file.contains(".spec.")
+        || file.starts_with("bench_")
+        || file.contains("_bench.")
+        || file.contains("_benches.")
 }
 
 #[cfg(test)]
@@ -969,7 +1028,17 @@ mod tests {
     fn production_filter_covers_reported_noise_sources() {
         assert!(is_nonproduction_path("vendor/foo/src/lib.rs"));
         assert!(is_nonproduction_path("scratch/experiment.rs"));
+        assert!(is_nonproduction_path(
+            ".claude/worktrees/stage-a/src/parser.rs"
+        ));
+        assert!(is_nonproduction_path("benches/parser.rs"));
+        assert!(is_nonproduction_path("src/test_utils/generators.rs"));
+        assert!(is_nonproduction_path("testkit/src/ctor.rs"));
+        assert!(is_nonproduction_path("src/test_gen/simulation.rs"));
+        assert!(is_nonproduction_path("src/testdata/parser/input.rs"));
         assert!(is_nonproduction_path("src/parser_test.rs"));
+        assert!(is_nonproduction_path("src/parser_tests.rs"));
+        assert!(is_nonproduction_path("src/bench_support.rs"));
         assert!(is_nonproduction_path("node_modules/pkg/index.js"));
         assert!(!is_nonproduction_path("src/parser.rs"));
         assert!(!is_nonproduction_path("src/contest.rs"));
@@ -985,6 +1054,41 @@ mod tests {
         assert!(normalized.contains("scc"));
         assert!(normalized.contains("time_complexity"));
         assert!(normalize_analyses(Some(&["guess".to_string()])).is_err());
+    }
+
+    #[test]
+    fn libcpg_locations_anchor_functions_to_durable_symbols() {
+        let source = "\n  fn located() {\n      let value = 1;\n  }\n";
+        let graph = crate::cpg::build::build(source, libcpg::Language::Rust).expect("Rust CPG");
+        let cpg = Cpg {
+            graph,
+            source: source.to_string(),
+            line_index: LineIndex::new(source),
+            file_id: 7,
+            relative_path: "src/lib.rs".into(),
+            language: libcpg::Language::Rust,
+        };
+        let symbols = [FunctionNodeRangeRow {
+            symbol_id: 42,
+            file_id: 7,
+            name: "located".into(),
+            relative_path: "src/lib.rs".into(),
+            language: "rust".into(),
+            start_line: 2,
+            end_line: 4,
+            parent_id: None,
+        }];
+        let symbol_refs = symbols.iter().collect::<Vec<_>>();
+        let mapping = map_cpg_functions_to_symbols(&cpg, &symbol_refs);
+        let function = cpg
+            .graph
+            .functions()
+            .find(|node| node.name() == Some("located"))
+            .expect("located function");
+
+        assert_eq!(function.range.start_line + 1, 2);
+        assert_eq!(function.range.start_col, 2);
+        assert_eq!(mapping.get(&function.id), Some(&42));
     }
 
     #[test]

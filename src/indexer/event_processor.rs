@@ -48,13 +48,14 @@ impl IndexerHandle {
 ///
 /// Replaces the previous 9-parameter signature. The bundled subsystems
 /// (db, stats, config) come in via `ctx`; the indexer-specific deps
-/// (work_pool, embed_tx, shutdown, project_overrides, watcher_cmd_rx,
+/// (embedding lanes, shutdown, project_overrides, watcher_cmd_rx,
 /// lifecycle) stay separate because they aren't used by tools or the
 /// REST API and don't belong in the shared `SystemContext`.
 #[allow(clippy::too_many_arguments)]
 pub fn start_indexing(
     ctx: SystemContext,
     embed_tx: Sender<EmbedIndexRequest>,
+    tracked_embed_tx: Sender<EmbedIndexRequest>,
     shutdown: ShutdownCoordinator,
     project_overrides: Arc<DashMap<PathBuf, config::ProjectOverride>>,
     watcher_cmd_rx: crossbeam_channel::Receiver<WatcherCommand>,
@@ -270,6 +271,7 @@ pub fn start_indexing(
                 db: Arc::clone(&db_for_events),
                 project_roots: Arc::clone(&project_roots_for_events),
                 project_overrides: Arc::clone(&project_overrides_for_events),
+                completion: None,
             };
             stats_for_debounce
                 .files_submitted
@@ -437,6 +439,7 @@ pub fn start_indexing(
                     db: Arc::clone(&db_for_scan),
                     project_roots: Arc::clone(&project_roots_for_scan),
                     project_overrides: Arc::clone(&project_overrides_for_scan),
+                    completion: None,
                 };
                 stats_for_scan
                     .files_submitted
@@ -587,6 +590,7 @@ pub fn start_indexing(
     let config_for_cmd = Arc::clone(&config);
     let db_for_cmd = db;
     let embed_tx_for_cmd = embed_tx;
+    let tracked_embed_tx_for_cmd = tracked_embed_tx;
     let roots_for_cmd = Arc::clone(&project_roots);
     let overrides_for_cmd = Arc::clone(&project_overrides);
     let rt_for_cmd = rt_handle;
@@ -663,7 +667,7 @@ pub fn start_indexing(
                         }
                     }
                     WatcherCommand::Rescan(path) => {
-                        rescan_workspace(
+                        let _ = rescan_workspace(
                             &path,
                             &config_for_cmd,
                             &db_for_cmd,
@@ -672,7 +676,22 @@ pub fn start_indexing(
                             &overrides_for_cmd,
                             &rt_for_cmd,
                             &stats_for_cmd,
+                            false,
                         );
+                    }
+                    WatcherCommand::RescanTracked { path, completion } => {
+                        let result = rescan_workspace(
+                            &path,
+                            &config_for_cmd,
+                            &db_for_cmd,
+                            &tracked_embed_tx_for_cmd,
+                            &roots_for_cmd,
+                            &overrides_for_cmd,
+                            &rt_for_cmd,
+                            &stats_for_cmd,
+                            true,
+                        );
+                        let _ = completion.send(result);
                     }
                     WatcherCommand::Reinit(paths) => {
                         // Inotify queue overflowed (or another watcher
@@ -759,11 +778,13 @@ fn rescan_workspace(
     project_overrides: &Arc<DashMap<PathBuf, config::ProjectOverride>>,
     rt_handle: &tokio::runtime::Handle,
     stats: &Arc<StatsTracker>,
-) {
+    tracked: bool,
+) -> crate::indexer::config_watcher::RescanCompletion {
     let workspace_path_str = workspace_path.to_string_lossy().into_owned();
     info!(path = %workspace_path_str, "Re-scanning workspace");
 
     let (file_tx, file_rx) = crossbeam_channel::bounded(4096);
+    let (completion_tx, completion_rx) = crossbeam_channel::unbounded();
     let config_snapshot = config.load().clone();
     let walk_path = workspace_path.to_path_buf();
     let walk_path_str = workspace_path_str.clone();
@@ -862,7 +883,11 @@ fn rescan_workspace(
         }
 
         // Level 0: bounded-failure gate (see initial scan for rationale).
-        if let Some(last_failed) = bounded_failures.get(&*path.to_string_lossy())
+        // An explicit tracked reindex is a user-requested retry, so it bypasses
+        // the normal reconcile retry bound. A successful worker clears the
+        // ledger entry; another failure records the fresh attempt as usual.
+        if !tracked
+            && let Some(last_failed) = bounded_failures.get(&*path.to_string_lossy())
             && let Ok(fs_meta) = std::fs::metadata(&path)
         {
             let fs_mtime: chrono::DateTime<chrono::Utc> = fs_meta
@@ -884,16 +909,31 @@ fn rescan_workspace(
             db: Arc::clone(db),
             project_roots: Arc::clone(project_roots),
             project_overrides: Arc::clone(project_overrides),
+            completion: tracked.then(|| completion_tx.clone()),
         };
-        // `rescan_workspace` doesn't currently receive a stats handle —
-        // the rescan path is a minor submitter (only fires when config
-        // adds a new workspace dir). The dominant scan + watcher paths
-        // bump `files_submitted` at their submission sites. Threading
-        // `stats` here would be additive but isn't needed for the
-        // counter to be useful.
+        stats.files_submitted.fetch_add(1, Ordering::Relaxed);
         if let Err(e) = embed_tx.send(EmbedIndexRequest::IndexFile(task)) {
             error!(error = %e, "Failed to submit IndexFile task during rescan");
             break;
+        }
+    }
+
+    // Drop the command handler's sender after the final submission. The
+    // receiver terminates once every worker-held clone has acknowledged,
+    // including the unwind path guarded in `embed::pool`.
+    drop(completion_tx);
+    let mut completed = 0u64;
+    let mut failed = 0u64;
+    let mut failed_paths = Vec::new();
+    if tracked {
+        for completion in completion_rx {
+            completed += 1;
+            if !completion.success {
+                failed += 1;
+                if failed_paths.len() < 25 {
+                    failed_paths.push(completion.path);
+                }
+            }
         }
     }
 
@@ -1002,9 +1042,9 @@ fn rescan_workspace(
     // Realtime event (topic=index): batch-level rollup for this workspace
     // rescan — NEVER per file. `submitted` is the combined added+updated count
     // (the rescan path does not distinguish the two); `phantom_deleted` is the
-    // pruned count; per-file chunk counts are embedded asynchronously downstream
-    // and so are not known here. Own-tx, best-effort, driven on the runtime the
-    // rest of this (sync) function already uses for its DB work.
+    // pruned count; per-file chunk counts are not included in this rollup.
+    // Own-tx, best-effort, driven on the runtime the rest of this (sync)
+    // function already uses for its DB work.
     if let Some(pool) = db.pool() {
         rt_handle.block_on(crate::realtime::emit(
             pool,
@@ -1017,6 +1057,17 @@ fn rescan_workspace(
                 bounded_skipped,
             ),
         ));
+    }
+
+    crate::indexer::config_watcher::RescanCompletion {
+        path: workspace_path.to_path_buf(),
+        walk_ok,
+        total_scanned,
+        submitted,
+        completed,
+        failed,
+        bounded_skipped,
+        failed_paths,
     }
 }
 

@@ -73,7 +73,9 @@ references first.
 
 The daemon's `reindex` request can target one file, project, language, or the
 whole index. All variants are serialized by the same daemon lock and enqueue
-the resident watcher rather than scanning from the caller process.
+the resident watcher rather than scanning from the caller process. They rebuild
+only their selected index-derived rows (never truncate the database), and their
+tracked file work receives bounded, fair priority over startup/reconcile work.
 
 ## Consequences
 

@@ -38,10 +38,24 @@ indexer progress, errors, and reindex lifecycle.
 
 ### Tasks
 
-The `reindex` tool can be invoked as a long-running task via `tools/call` with the task
-field set. The server returns a task ID immediately and processes the operation
-asynchronously. Clients can poll `tasks/get` for progress, retrieve results via
-`tasks/result`, list all tasks with `tasks/list`, or cancel with `tasks/cancel`.
+Every `reindex` invocation is a long-running daemon task, including ordinary
+`tools/call`, MCP task creation, REST, and the CLI. The initial response returns
+`taskId` immediately; the daemon queues concurrent reindexes behind one shared
+mutation lock and performs bounded, timeout-lifted deletion batches. Clients can
+poll `tasks/get` for progress, retrieve results via `tasks/result`, list tasks
+with `tasks/list`, or cancel with `tasks/cancel`. REST clients use the equivalent
+`/api/tasks/{taskId}` routes, and CLI clients use `pgmcp task`.
+
+Reindex never truncates the database. A file/project/language request deletes
+only that indexed slice before rebuilding it; a full request clears only
+daemon-derived file and git index rows. Tracker, session, memory, configuration,
+and other service data remain intact. Tracked file work uses a bounded priority
+lane with weighted fairness over startup/reconcile indexing.
+
+`completed` is an end-to-end guarantee: the workspace walk finished and every
+submitted file worker acknowledged successful indexing. Merely admitting work
+to the embedding queue does not complete the task. Explicit reindexes retry
+files even when the normal reconcile failure bound has been reached; worker
+failures make the task fail with affected-path evidence and refresh the ledger.
 
 ---
-

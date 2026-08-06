@@ -132,35 +132,6 @@ impl DaemonClient {
         self.request_json(Method::POST, path, Some(body)).await
     }
 
-    /// POST to a route introduced by a newer daemon version. A resident daemon
-    /// can briefly lag the just-built CLI during an upgrade; callers with a
-    /// documented loud-skip policy can distinguish that case from real HTTP or
-    /// decoding failures without opening a second database connection.
-    pub async fn post_json_if_supported<B: Serialize + ?Sized, T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> anyhow::Result<Option<T>> {
-        let response = self
-            .authorize(self.http.post(self.url(path)).json(body))
-            .send()
-            .await?;
-        let status = response.status();
-        let bytes = response.bytes().await?;
-        if status == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            anyhow::bail!(
-                "daemon returned HTTP {status}: {}",
-                String::from_utf8_lossy(&bytes)
-            );
-        }
-        serde_json::from_slice(&bytes)
-            .context("daemon returned invalid JSON")
-            .map(Some)
-    }
-
     /// Invoke an MCP tool through the resident daemon's Streamable HTTP
     /// endpoint. This is the only stateful execution path used by CLI wrappers.
     pub async fn call_tool(

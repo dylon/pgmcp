@@ -13,6 +13,10 @@ Endpoints (registered at `src/cli/daemon.rs`):
 | `/health`                 | GET    | Serving-readiness probe (no DB queries). 200 once DB+embedder are ready (during the initial scan too); 503 while warming up. |
 | `/api/search`             | POST   | Semantic search; embeds query, runs vector ranking. Used by `~/.claude/hooks/pgmcp-rag.sh`. 503 while the embedder is still warming up. |
 | `/api/analyze`            | POST   | Canonical libcpg-backed file/project SCC, recursion, and time/space-complexity report.                                     |
+| `/api/reindex`            | POST   | Queue a full, project, file, or language reindex; returns HTTP 202 and a `taskId` immediately.                             |
+| `/api/tasks/{taskId}`     | GET    | Read asynchronous task status and progress.                                                                                |
+| `/api/tasks/{taskId}/result` | GET | Read a completed result; returns HTTP 202 while running or 409 for failed/cancelled tasks.                                 |
+| `/api/tasks/{taskId}/cancel` | POST | Cooperatively cancel a queued or running task.                                                                              |
 | `/api/context`            | GET    | Project context for a working directory; used by `pgmcp context` CLI and the SessionStart hook.                  |
 | `/api/status`             | GET    | Rich status snapshot — daemon phase, pool state, embeddings config, indexing counters, MCP session counts, etc.  |
 | `/api/grep`               | POST   | Cross-project regex grep. Used by `~/.claude/hooks/pgmcp-grep-companion.sh`.                                     |
@@ -41,7 +45,41 @@ production paths in the project. Set `file_path` for one indexed file or
 
 Results include 1-based source lines, 0-based columns, libcpg complexity
 confidence/justification, analysis coverage, and counts of low-confidence or
-scope-ambiguous call edges excluded from the graph.
+scope-ambiguous call edges excluded from the graph. Files represented by the
+indexer's oversized placeholder policy are reported separately as
+`oversized_files_skipped`, not as CPG failures. SCC/recursion requests
+incrementally refresh the selected project's durable symbols before traversal,
+so they do not depend on cron timing after a reindex. Analysis and reindex share
+one generation lock: an analysis waits for an in-flight reindex and then reads a
+single, fully acknowledged index generation.
+
+### `POST /api/reindex` -- Asynchronous targeted reindex
+
+Reindexing is always daemon-owned and asynchronous. The request accepts exactly
+one optional selector; omitting all selectors requests a full reindex.
+
+```json
+{"project":"mettail-rust","file":null,"language":null}
+```
+
+The daemon replies with HTTP 202:
+
+```json
+{"taskId":"8f1a...","status":"working","pollIntervalMs":1000}
+```
+
+Poll `GET /api/tasks/8f1a...`, fetch the completed payload from
+`GET /api/tasks/8f1a.../result`, or cancel with
+`POST /api/tasks/8f1a.../cancel`. Project and language clears use bounded parent
+batches so PostgreSQL foreign-key cascades do not inherit the normal 30-second
+query ceiling. Concurrent requests remain visible as queued tasks and execute
+serially through the shared daemon lock. A task reaches `completed` only after
+the walk and all per-file indexing acknowledgements finish; queue admission
+alone is never reported as completion. Explicit reindexes bypass the normal
+bounded-failure retry suppression once, while preserving fresh failure evidence
+when a file still cannot be indexed. Reindex is scoped deletion and rebuild,
+never a database truncation: unrelated service data is preserved, and tracked
+file work receives bounded, fair priority over background indexing.
 
 ### `GET /health` -- Serving-Readiness Probe
 

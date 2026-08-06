@@ -25,6 +25,7 @@ pub mod results;
 pub mod rmas_loop;
 pub mod statistics;
 pub mod status;
+pub mod task;
 pub mod tool;
 pub mod train_link;
 pub mod train_outer_link;
@@ -49,6 +50,7 @@ mod architecture_tests {
             ("results", include_str!("results.rs")),
             ("statistics", include_str!("statistics.rs")),
             ("status", include_str!("status.rs")),
+            ("task", include_str!("task.rs")),
             ("tool", include_str!("tool.rs")),
         ];
         let forbidden = [

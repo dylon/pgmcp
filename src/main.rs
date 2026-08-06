@@ -135,6 +135,11 @@ enum Commands {
         #[arg(long, conflicts_with_all = ["project", "file"])]
         language: Option<String>,
     },
+    /// Inspect, await, or cancel an asynchronous daemon task.
+    Task {
+        #[command(subcommand)]
+        action: cli::task::TaskAction,
+    },
     /// Generate default config at ~/.config/pgmcp/config.toml
     Init,
     /// Upgrade all configs: global config.toml + .pgmcp.toml in all indexed projects
@@ -418,6 +423,7 @@ async fn async_main() -> anyhow::Result<()> {
             file,
             language,
         } => cli::reindex::run(cfg, force, project, file, language).await,
+        Commands::Task { action } => cli::task::run(cfg, action).await,
         Commands::Context { cwd, depth } => cli::context::run(cfg, cwd, depth).await,
         Commands::BugGate {
             cwd,

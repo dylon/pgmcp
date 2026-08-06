@@ -66,6 +66,17 @@ pub struct IndexFileTask {
     pub db: Arc<dyn DbClient>,
     pub project_roots: Arc<DashMap<PathBuf, scanner::ProjectRoot>>,
     pub project_overrides: Arc<DashMap<PathBuf, ProjectOverride>>,
+    /// Present for tracked on-demand rescans. The worker sends exactly one
+    /// completion from an unwind-safe guard, so a daemon task can distinguish
+    /// "queued" from "fully indexed" without polling global counters.
+    pub completion: Option<Sender<IndexFileCompletion>>,
+}
+
+/// Per-file acknowledgement for a tracked on-demand rescan.
+#[derive(Debug)]
+pub struct IndexFileCompletion {
+    pub path: PathBuf,
+    pub success: bool,
 }
 
 /// Legacy pre-chunked embed request. Retained for callers that haven't
@@ -203,18 +214,20 @@ impl QueryEmbedder {
     }
 }
 
-/// Dedicated embedding thread pool with dual channels (query priority + index).
+/// Dedicated embedding thread pool with three channels: query priority,
+/// tracked on-demand indexing, and background indexing.
 ///
 /// Resilience (the module's history with "sending on a disconnected channel"):
-/// the pool's monitor thread retains the original `index_rx`/`query_rx`
-/// receivers, so the channels can never reach `Disconnected` while the pool is
-/// alive — even if every worker thread dies, scanner/watcher sends keep
-/// buffering instead of erroring. The monitor watches the worker handles and
-/// respawns any slot that exits unexpectedly (e.g. construction-budget
-/// exhaustion under sustained VRAM pressure), so a dead worker recovers
-/// without a daemon restart.
+/// the pool's monitor thread retains the original index and query receivers,
+/// so the channels can never reach `Disconnected` while the pool is alive —
+/// even if every worker thread dies, scanner/watcher sends keep buffering
+/// instead of erroring. The monitor watches the worker handles and respawns
+/// any slot that exits unexpectedly (e.g. construction-budget exhaustion
+/// under sustained VRAM pressure), so a dead worker recovers without a daemon
+/// restart.
 pub struct EmbeddingPool {
     index_tx: Sender<EmbedIndexRequest>,
+    tracked_index_tx: Sender<EmbedIndexRequest>,
     query_tx: Sender<EmbedQueryRequest>,
     /// Worker handles, shared with the liveness monitor (it detects a dead
     /// slot via `JoinHandle::is_finished` and respawns it). A slot is briefly
@@ -239,6 +252,7 @@ impl EmbeddingPool {
         let pool_size = config.pool_size;
         let batch_size = config.batch_size;
         let (index_tx, index_rx) = bounded::<EmbedIndexRequest>(batch_size * 2);
+        let (tracked_index_tx, tracked_index_rx) = bounded::<EmbedIndexRequest>(batch_size * 2);
         let (query_tx, query_rx) = bounded::<EmbedQueryRequest>(8);
 
         // Capture the tokio runtime handle so embedding workers can run async DB queries.
@@ -252,6 +266,7 @@ impl EmbeddingPool {
                 let handle = spawn_worker(
                     i,
                     index_rx.clone(),
+                    tracked_index_rx.clone(),
                     query_rx.clone(),
                     config.clone(),
                     Arc::clone(&stats),
@@ -262,13 +277,14 @@ impl EmbeddingPool {
             }
         }
 
-        // Liveness monitor. It is also the long-lived owner of an `index_rx` /
-        // `query_rx` clone — which is what keeps the channels from ever
+        // Liveness monitor. It is also the long-lived owner of index/query
+        // receiver clones — which is what keeps the channels from ever
         // reaching `Disconnected` while the pool exists, so a fully-dead pool
         // no longer floods the scanner with "sending on a disconnected
         // channel".
         let monitor = spawn_monitor(
             index_rx,
+            tracked_index_rx,
             query_rx,
             config.clone(),
             Arc::clone(&stats),
@@ -280,6 +296,7 @@ impl EmbeddingPool {
         info!(pool_size, "Embedding pool started");
         Ok(Self {
             index_tx,
+            tracked_index_tx,
             query_tx,
             workers,
             monitor: Some(monitor),
@@ -291,6 +308,13 @@ impl EmbeddingPool {
     /// Sender for indexing requests (file chunks, git commits).
     pub fn index_sender(&self) -> Sender<EmbedIndexRequest> {
         self.index_tx.clone()
+    }
+
+    /// Sender for user-requested indexing that must not wait behind a startup
+    /// or reconcile scan. This bounded lane has the same health backpressure
+    /// as ordinary indexing and remains subordinate to query traffic.
+    pub fn tracked_index_sender(&self) -> Sender<EmbedIndexRequest> {
+        self.tracked_index_tx.clone()
     }
 
     /// Backward-compatible alias for `index_sender()`.
@@ -325,6 +349,7 @@ impl EmbeddingPool {
         // the monitor stops respawning and workers exit their loops.
         self.shutdown.store(true, Ordering::Release);
         drop(self.index_tx);
+        drop(self.tracked_index_tx);
         drop(self.query_tx);
         // Join the monitor first so it cannot respawn a worker we are about to
         // reap. Its loop is shutdown-aware (wakes within ~100ms), so this is
@@ -383,6 +408,7 @@ const RESPAWN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30)
 fn spawn_worker(
     id: usize,
     index_rx: Receiver<EmbedIndexRequest>,
+    tracked_index_rx: Receiver<EmbedIndexRequest>,
     query_rx: Receiver<EmbedQueryRequest>,
     config: EmbeddingsConfig,
     stats: Arc<StatsTracker>,
@@ -392,7 +418,16 @@ fn spawn_worker(
     thread::Builder::new()
         .name(format!("pgmcp-embed-{}", id))
         .spawn(move || {
-            embedding_worker(id, index_rx, query_rx, &config, &stats, &shutdown, &rt);
+            embedding_worker(
+                id,
+                index_rx,
+                tracked_index_rx,
+                query_rx,
+                &config,
+                &stats,
+                &shutdown,
+                &rt,
+            );
         })
         .map_err(|e| PgmcpError::Other(format!("Failed to spawn embedding worker: {}", e)))
 }
@@ -402,11 +437,12 @@ fn spawn_worker(
 /// supervisor's re-entry, a worker should only exit on shutdown or after
 /// exhausting its construction-retry budget; this recovers the latter case
 /// (once VRAM/driver pressure clears) without a daemon restart. Holding the
-/// `index_rx`/`query_rx` clones for the monitor's lifetime also keeps the
-/// channels alive (never `Disconnected`) regardless of worker deaths.
+/// receiver clones for the monitor's lifetime also keeps the channels alive
+/// (never `Disconnected`) regardless of worker deaths.
 #[allow(clippy::too_many_arguments)]
 fn spawn_monitor(
     index_rx: Receiver<EmbedIndexRequest>,
+    tracked_index_rx: Receiver<EmbedIndexRequest>,
     query_rx: Receiver<EmbedQueryRequest>,
     config: EmbeddingsConfig,
     stats: Arc<StatsTracker>,
@@ -454,6 +490,7 @@ fn spawn_monitor(
                     match spawn_worker(
                         id,
                         index_rx.clone(),
+                        tracked_index_rx.clone(),
                         query_rx.clone(),
                         config.clone(),
                         Arc::clone(&stats),
@@ -484,6 +521,7 @@ fn spawn_monitor(
 fn embedding_worker(
     id: usize,
     index_rx: Receiver<EmbedIndexRequest>,
+    tracked_index_rx: Receiver<EmbedIndexRequest>,
     query_rx: Receiver<EmbedQueryRequest>,
     config: &EmbeddingsConfig,
     stats: &StatsTracker,
@@ -566,7 +604,16 @@ fn embedding_worker(
 
         stats.embed_workers_alive.fetch_add(1, Ordering::Relaxed);
         debug!(worker_id = id, "Embedding worker started");
-        run_worker_event_loop(id, &model, &index_rx, &query_rx, stats, shutdown, rt);
+        run_worker_event_loop(
+            id,
+            &model,
+            &index_rx,
+            &tracked_index_rx,
+            &query_rx,
+            stats,
+            shutdown,
+            rt,
+        );
         stats.embed_workers_alive.fetch_sub(1, Ordering::Relaxed);
 
         if shutdown.load(Ordering::Acquire) {
@@ -660,15 +707,54 @@ fn handle_query_select(
     }
 }
 
+/// Handle one request from either indexing lane. Returns `false` when the
+/// channel has disconnected and the worker should exit.
+fn handle_index_select(
+    id: usize,
+    model: &Embedder,
+    stats: &StatsTracker,
+    rt: &tokio::runtime::Handle,
+    kind: &'static str,
+    msg: std::result::Result<EmbedIndexRequest, crossbeam_channel::RecvError>,
+) -> bool {
+    let Ok(req) = msg else {
+        return false;
+    };
+    let start = std::time::Instant::now();
+    run_task_caught(id, stats, kind, || match req {
+        EmbedIndexRequest::IndexFile(task) => {
+            process_index_file_task(model, task, stats, rt, id);
+        }
+        EmbedIndexRequest::File(file_req) => {
+            process_file_request(model, file_req, stats, rt, id);
+        }
+        EmbedIndexRequest::Commit(commit_req) => {
+            process_commit_request(model, commit_req, stats, rt, id);
+        }
+    });
+    let elapsed = start.elapsed().as_millis() as u64;
+    stats
+        .embedding_duration_ms
+        .fetch_add(elapsed, Ordering::Relaxed);
+    true
+}
+
+/// Maximum consecutive tracked requests per worker before one already-queued
+/// background request gets a turn. This preserves prompt on-demand progress
+/// without starving file-watcher reconciliation during a large project task.
+const TRACKED_INDEX_BURST: u8 = 8;
+
 fn run_worker_event_loop(
     id: usize,
     model: &Embedder,
     index_rx: &Receiver<EmbedIndexRequest>,
+    tracked_index_rx: &Receiver<EmbedIndexRequest>,
     query_rx: &Receiver<EmbedQueryRequest>,
     stats: &StatsTracker,
     shutdown: &AtomicBool,
     rt: &tokio::runtime::Handle,
 ) {
+    let mut tracked_since_background = 0u8;
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -700,32 +786,52 @@ fn run_worker_event_loop(
             && !stats.disk_pressure().is_paused()
             && !stats.memory_pressure().is_paused();
         if intake_open {
+            // A user-requested reindex is bounded and should make progress
+            // ahead of unrelated startup/reconcile work. Queries were already
+            // drained above, and this remains behind the same health gate as
+            // ordinary indexing.
+            if tracked_since_background >= TRACKED_INDEX_BURST {
+                match index_rx.try_recv() {
+                    Ok(req) => {
+                        if !handle_index_select(id, model, stats, rt, "index", Ok(req)) {
+                            return;
+                        }
+                        tracked_since_background = 0;
+                        continue;
+                    }
+                    Err(TryRecvError::Empty) => tracked_since_background = 0,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            match tracked_index_rx.try_recv() {
+                Ok(req) => {
+                    if !handle_index_select(id, model, stats, rt, "tracked-index", Ok(req)) {
+                        return;
+                    }
+                    tracked_since_background += 1;
+                    continue;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => return,
+            }
+
             crossbeam_channel::select! {
                 recv(query_rx) -> msg => {
                     if !handle_query_select(id, model, stats, msg) {
                         return;
                     }
                 }
-                recv(index_rx) -> msg => {
-                    match msg {
-                        Ok(req) => {
-                            let start = std::time::Instant::now();
-                            run_task_caught(id, stats, "index", || match req {
-                                EmbedIndexRequest::IndexFile(task) => {
-                                    process_index_file_task(model, task, stats, rt, id);
-                                }
-                                EmbedIndexRequest::File(file_req) => {
-                                    process_file_request(model, file_req, stats, rt, id);
-                                }
-                                EmbedIndexRequest::Commit(commit_req) => {
-                                    process_commit_request(model, commit_req, stats, rt, id);
-                                }
-                            });
-                            let elapsed = start.elapsed().as_millis() as u64;
-                            stats.embedding_duration_ms.fetch_add(elapsed, Ordering::Relaxed);
-                        }
-                        Err(_) => return,
+                recv(tracked_index_rx) -> msg => {
+                    if !handle_index_select(id, model, stats, rt, "tracked-index", msg) {
+                        return;
                     }
+                    tracked_since_background = tracked_since_background.saturating_add(1);
+                }
+                recv(index_rx) -> msg => {
+                    if !handle_index_select(id, model, stats, rt, "index", msg) {
+                        return;
+                    }
+                    tracked_since_background = 0;
                 }
                 default(std::time::Duration::from_millis(500)) => {}
             }
@@ -896,11 +1002,42 @@ fn process_commit_request(
 /// at most one file's content + chunks at a time.
 fn process_index_file_task(
     model: &Embedder,
-    task: IndexFileTask,
+    mut task: IndexFileTask,
     stats: &StatsTracker,
     rt: &tokio::runtime::Handle,
     worker_id: usize,
 ) {
+    struct CompletionGuard {
+        sender: Option<Sender<IndexFileCompletion>>,
+        path: PathBuf,
+        success: bool,
+    }
+    impl Drop for CompletionGuard {
+        fn drop(&mut self) {
+            if let Some(sender) = self.sender.take() {
+                let _ = sender.send(IndexFileCompletion {
+                    path: self.path.clone(),
+                    success: self.success,
+                });
+            }
+        }
+    }
+
+    let mut completion = CompletionGuard {
+        sender: task.completion.take(),
+        path: task.path.clone(),
+        success: false,
+    };
+    completion.success = process_index_file_task_inner(model, task, stats, rt, worker_id);
+}
+
+fn process_index_file_task_inner(
+    model: &Embedder,
+    task: IndexFileTask,
+    stats: &StatsTracker,
+    rt: &tokio::runtime::Handle,
+    worker_id: usize,
+) -> bool {
     use chrono::{DateTime, Utc};
     use xxhash_rust::xxh3::xxh3_64;
 
@@ -918,14 +1055,15 @@ fn process_index_file_task(
             error!(path = %path_str, worker_id, error = %e,
                    "Failed to delete file from index");
             stats.embed_errors.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
-        return;
+        return true;
     }
 
     // Configured-extension check (else silently skip).
     let language = match cfg.indexer.language_for_path(&path) {
         Some(l) => l,
-        None => return,
+        None => return true,
     };
 
     // Stat the file (sync: fs metadata).
@@ -945,12 +1083,12 @@ fn process_index_file_task(
             );
             let _ = rt.block_on(db.delete_file(&path_str));
             stats.files_failed.fetch_add(1, Ordering::Relaxed);
-            return;
+            return true;
         }
         Err(e) => {
             error!(path = %path_str, worker_id, error = %e, "fs::metadata failed");
             stats.files_failed.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
     };
     let size_bytes = metadata.len() as i64;
@@ -1041,7 +1179,7 @@ fn process_index_file_task(
         Err(e) => {
             error!(path = %path_str, worker_id, error = %e, "Failed to upsert project");
             stats.files_failed.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
     };
 
@@ -1157,22 +1295,25 @@ fn process_index_file_task(
             .await?;
             Ok(false)
         });
-        match res {
+        let success = match res {
             Ok(true) => {
                 // Oversize file unchanged (size+mtime hash matched) — confirm
                 // verified so it doesn't read as falsely stale.
                 let _ = rt.block_on(db.mark_file_verified(&path_str));
+                true
             }
             Ok(false) => {
                 stats.files_indexed.fetch_add(1, Ordering::Relaxed);
+                true
             }
             Err(e) => {
                 error!(path = %path_str, worker_id, error = %e,
                        "Oversized-file registration failed");
                 stats.files_failed.fetch_add(1, Ordering::Relaxed);
+                false
             }
-        }
-        return;
+        };
+        return success;
     }
 
     // For PDFs, compute the byte-hash up front so the OCR cache can
@@ -1235,7 +1376,7 @@ fn process_index_file_task(
                     FailureKind::DocExtractFailed,
                     "document extractor returned None",
                 ));
-                return;
+                return false;
             }
             Err(extract::ExtractError::ToolMissing { tool }) => {
                 debug!(
@@ -1248,7 +1389,7 @@ fn process_index_file_task(
                 stats
                     .documents_skipped_no_tool
                     .fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
             Err(extract::ExtractError::Timeout) => {
                 // F4: per-file extraction timeout is a content/tool
@@ -1275,7 +1416,7 @@ fn process_index_file_task(
                     FailureKind::DocExtractTimeout,
                     "document extraction timed out",
                 ));
-                return;
+                return false;
             }
             Err(extract::ExtractError::SubprocessKilled { tool, signal }) => {
                 error!(
@@ -1294,7 +1435,7 @@ fn process_index_file_task(
                     FailureKind::DocExtractOom,
                     "document extraction subprocess killed (rlimit/OOM)",
                 ));
-                return;
+                return false;
             }
             Err(e) => {
                 // F4: per-file extraction failure (pandoc / pdftotext /
@@ -1315,7 +1456,7 @@ fn process_index_file_task(
                     FailureKind::DocExtractFailed,
                     &e.to_string(),
                 ));
-                return;
+                return false;
             }
         }
     } else {
@@ -1341,7 +1482,7 @@ fn process_index_file_task(
                     error!(path = %path_str, worker_id, error = %e, "fs::read_to_string failed");
                 }
                 stats.files_failed.fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
         }
     };
@@ -1412,7 +1553,7 @@ fn process_index_file_task(
             // without changing bytes) — stamp verified so `file_info`/`orient`
             // stop reporting it as stale even though `indexed_at` is unchanged.
             let _ = rt.block_on(db.mark_file_verified(&path_str));
-            return;
+            return true;
         }
         Ok(DedupAction::Rename {
             canonical_id,
@@ -1423,7 +1564,7 @@ fn process_index_file_task(
                 db.update_file_path_in_place(canonical_id, &path_str, &relative_path, modified_at)
                     .await
             });
-            match res {
+            let success = match res {
                 Ok(()) => {
                     stats.documents_renamed.fetch_add(1, Ordering::Relaxed);
                     info!(
@@ -1432,13 +1573,15 @@ fn process_index_file_task(
                         canonical_id,
                         "Rename detected — path updated, chunks reused"
                     );
+                    true
                 }
                 Err(e) => {
                     error!(path = %path_str, error = %e, "rename update failed");
                     stats.files_failed.fetch_add(1, Ordering::Relaxed);
+                    false
                 }
-            }
-            return;
+            };
+            return success;
         }
         Ok(DedupAction::Duplicate {
             canonical_id,
@@ -1459,7 +1602,7 @@ fn process_index_file_task(
                 )
                 .await
             });
-            match res {
+            let success = match res {
                 Ok(_) => {
                     stats.documents_deduplicated.fetch_add(1, Ordering::Relaxed);
                     info!(
@@ -1468,13 +1611,15 @@ fn process_index_file_task(
                         canonical_id,
                         "Duplicate detected — pointer stored, extraction skipped"
                     );
+                    true
                 }
                 Err(e) => {
                     error!(path = %path_str, error = %e, "duplicate-pointer insert failed");
                     stats.files_failed.fetch_add(1, Ordering::Relaxed);
+                    false
                 }
-            }
-            return;
+            };
+            return success;
         }
         Ok(DedupAction::ProceedNormal) => {}
         Err(e) => {
@@ -1518,13 +1663,13 @@ fn process_index_file_task(
         Ok(true) => {
             // Content unchanged — stamp verified (the false-staleness fix).
             let _ = rt.block_on(db.mark_file_verified(&path_str));
-            return;
+            return true;
         }
         Ok(false) => {}
         Err(e) => {
             error!(path = %path_str, worker_id, error = %e, "content-hash check failed");
             stats.files_failed.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
     }
     let line_count = content.lines().count() as i32;
@@ -1581,7 +1726,7 @@ fn process_index_file_task(
 
     if chunks.is_empty() {
         let empty_chunks: &[crate::db::queries::ChunkInsert<'_>] = &[];
-        if let Err(e) = rt.block_on(replace_indexed_file_with_retry(
+        let success = if let Err(e) = rt.block_on(replace_indexed_file_with_retry(
             db.as_ref(),
             &path_str,
             worker_id,
@@ -1603,8 +1748,11 @@ fn process_index_file_task(
             error!(path = %path_str, worker_id, error = %e,
                    "replace_indexed_file failed (empty chunks)");
             stats.files_failed.fetch_add(1, Ordering::Relaxed);
-        }
-        return;
+            false
+        } else {
+            true
+        };
+        return success;
     }
 
     // Embed inline (one or more sub-batches inside Embedder::embed).
@@ -1614,7 +1762,7 @@ fn process_index_file_task(
         Err(e) => {
             error!(path = %path_str, worker_id, error = %e, "Embedding failed");
             stats.embed_errors.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
     };
 
@@ -1713,12 +1861,15 @@ fn process_index_file_task(
                 .fetch_add(total_chunks as u64, Ordering::Relaxed);
             stats.embed_file_batches.fetch_add(1, Ordering::Relaxed);
             debug!(path = %path_str, worker_id, language, "File indexed");
+            true
         }
         InsertOutcome::AbortedFk => {
             stats.files_aborted_fk.fetch_add(1, Ordering::Relaxed);
+            false
         }
         InsertOutcome::OtherErr => {
             stats.files_failed.fetch_add(1, Ordering::Relaxed);
+            false
         }
     }
 }
