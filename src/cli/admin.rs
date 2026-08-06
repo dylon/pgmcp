@@ -5,8 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::api::handlers::ProjectSummary;
+use crate::cli::daemon_client::DaemonClient;
 use crate::config::{self, Config};
-use crate::db;
 
 pub fn init() -> anyhow::Result<()> {
     let path = Config::write_default()?;
@@ -25,9 +26,9 @@ pub async fn upgrade_configs(
     // Phase 2: Load freshly-upgraded config for DB connection
     let config = Config::load(config_override)?;
 
-    // Phase 3: DB-driven project discovery + upgrade
-    println!("Connecting to database for project discovery...");
-    if let Err(e) = upgrade_all_project_configs(&config.database, interactive).await {
+    // Phase 3: daemon-driven project discovery + local config-file upgrade.
+    println!("Connecting to pgmcp daemon for project discovery...");
+    if let Err(e) = upgrade_all_project_configs(config_override, &config, interactive).await {
         eprintln!(
             "Warning: Could not upgrade project configs: {}\n\
              Use `pgmcp upgrade-project --cwd <DIR>` for individual projects.",
@@ -54,16 +55,12 @@ pub fn upgrade_project(cwd: Option<PathBuf>) -> anyhow::Result<()> {
 }
 
 async fn upgrade_all_project_configs(
-    db_config: &config::DatabaseConfig,
+    config_override: Option<&Path>,
+    config: &Config,
     interactive: bool,
 ) -> anyhow::Result<()> {
-    let pool = db::pool::create_pool(db_config)
-        .await
-        .map_err(|e| anyhow::anyhow!("Database connection failed: {}", e))?;
-
-    let projects = db::queries::list_projects(&pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to list projects: {}", e))?;
+    let daemon = DaemonClient::connect(config_override, config).await?;
+    let projects: Vec<ProjectSummary> = daemon.get_json("/api/cli/projects").await?;
 
     if projects.is_empty() {
         println!("No indexed projects found.");

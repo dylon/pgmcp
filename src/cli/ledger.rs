@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use clap::Subcommand;
 
+use crate::cli::daemon_client::DaemonClient;
 use crate::config::Config;
 use crate::indexer::frontmatter;
 
@@ -46,18 +47,18 @@ pub async fn run(config_override: Option<&Path>, sub: LedgerCmd) -> anyhow::Resu
             slug,
             dry_run,
         } => {
-            let server = super::experiment::build_cli_server(config).await?;
+            let daemon = DaemonClient::connect(config_override, &config).await?;
             let args = serde_json::json!({
                 "experiment_id": experiment,
                 "slug": slug,
                 "dry_run": dry_run,
             });
-            match server.call_tool_cli("experiment_render_ledger", args).await {
+            match daemon.call_tool("experiment_render_ledger", args).await {
                 Ok(r) => {
                     super::experiment::print_result("ledger", &r);
                     Ok(())
                 }
-                Err(e) => anyhow::bail!("render_ledger: {}", e.message),
+                Err(e) => anyhow::bail!("render_ledger: {e}"),
             }
         }
         LedgerCmd::Import { files } => {

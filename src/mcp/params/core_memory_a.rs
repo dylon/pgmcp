@@ -218,6 +218,14 @@ pub struct ReindexParams {
                        clear and rebuild the entire index."
     )]
     pub language: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional project name or absolute project root to re-index.")]
+    pub project: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional project-relative or absolute file path to re-index immediately."
+    )]
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

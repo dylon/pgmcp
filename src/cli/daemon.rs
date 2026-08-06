@@ -1,10 +1,9 @@
-//! `serve` and `daemon` subcommands: bring up the full pgmcp daemon
-//! (DB pool + cron + indexer + embed pool + MCP server + REST API),
-//! plus orderly shutdown.
+//! `daemon` brings up the one full pgmcp core (DB pool + migrations + cron +
+//! indexer + embed pool + MCP + REST). `serve` is only a stdio-to-daemon MCP
+//! proxy for clients that launch a command transport.
 //!
-//! Foreground (`serve`) talks MCP over stdio for a single client, intended
-//! for debugging. Daemon (`daemon`) talks MCP over Streamable HTTP for many
-//! clients and notifies systemd via `sd-notify`.
+//! The daemon talks MCP over Streamable HTTP for many clients and notifies
+//! systemd via `sd-notify`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +11,6 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use rmcp::ServiceExt;
 use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
 use rmcp::transport::streamable_http_server::session::{
     ServerSseMessage, SessionId, SessionManager,
@@ -112,11 +110,11 @@ impl<M: SessionManager> SessionManager for CountingSessionManager<M> {
 }
 
 pub async fn serve(config_override: Option<&Path>) -> anyhow::Result<()> {
-    let config_path = Config::resolve_path(config_override);
     let config = Config::load(config_override)?;
     logging::init_foreground(&config);
-    info!("pgmcp starting in foreground mode");
-    run_server(config, false, config_path).await
+    info!("pgmcp stdio proxy connecting to resident daemon");
+    let daemon = crate::cli::daemon_client::DaemonClient::connect(config_override, &config).await?;
+    crate::cli::mcp_proxy::serve(&daemon).await
 }
 
 pub async fn daemon(config_override: Option<&Path>) -> anyhow::Result<()> {
@@ -124,7 +122,7 @@ pub async fn daemon(config_override: Option<&Path>) -> anyhow::Result<()> {
     let config = Config::load(config_override)?;
     logging::init_daemon(&config);
     info!("pgmcp starting in daemon mode");
-    run_server(config, true, config_path).await?;
+    run_daemon_server(config, config_path).await?;
     daemon::notify_stopping();
     Ok(())
 }
@@ -186,7 +184,7 @@ fn webui_options_from_config(config: &Config) -> pgmcp_webui::WebuiOptions {
     }
 }
 
-async fn run_server(config: Config, is_daemon: bool, config_path: PathBuf) -> anyhow::Result<()> {
+async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Result<()> {
     let shutdown = ShutdownCoordinator::new();
     let lifecycle = daemon_state::DaemonLifecycle::new();
     let config = Arc::new(ArcSwap::from_pointee(config));
@@ -606,6 +604,9 @@ async fn run_server(config: Config, is_daemon: bool, config_path: PathBuf) -> an
     let project_overrides: Arc<DashMap<PathBuf, config::ProjectOverride>> =
         Arc::new(DashMap::new());
     let (watcher_cmd_tx, watcher_cmd_rx) = crossbeam_channel::bounded(64);
+    system_ctx
+        .install_watcher_commands(watcher_cmd_tx.clone())
+        .map_err(|_| anyhow::anyhow!("watcher command channel was already installed"))?;
 
     let indexer_handle = indexer::event_processor::start_indexing(
         system_ctx.clone(),
@@ -1439,7 +1440,7 @@ async fn run_server(config: Config, is_daemon: bool, config_path: PathBuf) -> an
 
     let cancel_token = shutdown.cancellation_token();
 
-    if is_daemon {
+    {
         // Daemon mode: Streamable HTTP transport — multiple clients can connect
         let bind_addr = format!("{}:{}", config_snapshot.mcp.host, config_snapshot.mcp.port);
         info!(
@@ -1649,7 +1650,27 @@ async fn run_server(config: Config, is_daemon: bool, config_path: PathBuf) -> an
             .nest_service("/mcp", mcp_service)
             .route("/health", axum::routing::get(api::handlers::health))
             .route("/api/search", axum::routing::post(api::handlers::search))
+            .route(
+                "/api/analyze",
+                axum::routing::post(api::handlers::analyze_code),
+            )
             .route("/api/context", axum::routing::get(api::handlers::context))
+            .route(
+                "/api/cli/projects",
+                axum::routing::get(api::handlers::cli_projects),
+            )
+            .route(
+                "/api/cli/bug_gate",
+                axum::routing::post(api::handlers::cli_bug_gate),
+            )
+            .route(
+                "/api/cli/import_advisories",
+                axum::routing::post(api::handlers::cli_import_advisories),
+            )
+            .route(
+                "/api/cli/results",
+                axum::routing::get(api::handlers::cli_results),
+            )
             .route("/api/grep", axum::routing::post(api::handlers::grep))
             .route(
                 "/api/file_envelope",
@@ -1750,9 +1771,7 @@ async fn run_server(config: Config, is_daemon: bool, config_path: PathBuf) -> an
             .await
             .map_err(|e| anyhow::anyhow!("Failed to bind MCP server to {}: {}", bind_addr, e))?;
 
-        if is_daemon {
-            daemon::notify_ready();
-        }
+        daemon::notify_ready();
 
         // `[a2a] autostart_adapters`: spawn in-process claude + codex A2A leaf
         // adapters so the peer registry is non-empty out of the box (otherwise
@@ -1828,27 +1847,6 @@ async fn run_server(config: Config, is_daemon: bool, config_path: PathBuf) -> an
         }
 
         info!("MCP HTTP server stopped");
-    } else {
-        // Foreground mode: stdio transport — single client (debugging)
-        info!("Starting MCP server on stdio");
-
-        let mcp_service = mcp_server
-            .serve(rmcp::transport::stdio())
-            .await
-            .map_err(|e| anyhow::anyhow!("MCP server error: {:?}", e))?;
-
-        // Wait for MCP service to finish (client disconnected) or shutdown signal
-        tokio::select! {
-            result = mcp_service.waiting() => {
-                if let Err(e) = result {
-                    tracing::error!("MCP service ended with error: {:?}", e);
-                }
-                info!("MCP client disconnected");
-            }
-            _ = cancel_token.cancelled() => {
-                info!("Shutdown signal received");
-            }
-        }
     }
 
     // Orderly shutdown

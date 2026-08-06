@@ -1,6 +1,4 @@
-//! `status` subcommand: print model & runtime state from the daemon
-//! (via `GET /api/status`), with a DB-only fallback when the daemon
-//! is unreachable.
+//! `status` subcommand: print model & runtime state from the resident daemon.
 //!
 //! Usage:
 //!   pgmcp status                  # all sections
@@ -12,6 +10,7 @@
 
 use std::path::Path;
 
+use crate::cli::daemon_client::DaemonClient;
 use crate::config::Config;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -25,32 +24,8 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let config = Config::load(config_override)?;
     crate::logging::init_cli_with_config(Some(&config));
-    // /api/* routes are mounted on the MCP Streamable HTTP server
-    // (config.mcp.host:port), NOT on the Prometheus metrics server.
-    let url = format!("http://{}:{}/api/status", config.mcp.host, config.mcp.port);
-
-    // Prefer the daemon — only it has live counters and session count.
-    // On any error, fall back to building the snapshot directly from
-    // the database.
-    let snapshot = match http_get(&url).await {
-        Ok(body) => match serde_json::from_str::<StatusResponse>(&body) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("warning: daemon at {url} returned unparseable JSON: {e}");
-                None
-            }
-        },
-        Err(e) => {
-            eprintln!("warning: daemon at {url} unreachable: {e}");
-            eprintln!("         falling back to DB-only snapshot (no live counters / sessions).");
-            None
-        }
-    };
-
-    let snapshot = match snapshot {
-        Some(s) => s,
-        None => fallback_snapshot(&config).await?,
-    };
+    let daemon = DaemonClient::connect(config_override, &config).await?;
+    let snapshot: StatusResponse = daemon.get_json("/api/status").await?;
 
     if json {
         let pretty = serde_json::to_string_pretty(&snapshot)?;
@@ -225,145 +200,6 @@ pub struct GitProjectStat {
     pub commit_count: i64,
     pub last_commit_hash: Option<String>,
     pub last_commit_date: Option<DateTime<Utc>>,
-}
-
-// ============================================================================
-// DB-only fallback snapshot
-// ============================================================================
-
-async fn fallback_snapshot(config: &Config) -> anyhow::Result<StatusResponse> {
-    // Route through `create_pool` so the fallback inherits the same
-    // session timeouts and acquire safeguards as the daemon pool — a
-    // status check should fail fast on a degraded DB, not hang.
-    let mut db_cfg = config.database.clone();
-    db_cfg.max_connections = 2;
-    let pool = crate::db::pool::create_pool(&db_cfg).await?;
-
-    let snap = crate::db::queries::status_snapshot(&pool).await?;
-    let pool_size = pool.size();
-    let pool_idle = pool.num_idle();
-    let pool_active = pool_size.saturating_sub(pool_idle as u32);
-
-    Ok(StatusResponse {
-        daemon: DaemonInfo {
-            version: env!("CARGO_PKG_VERSION").into(),
-            uptime_secs: 0,
-            current_rss_bytes: 0,
-            peak_rss_bytes: 0,
-            heavy_cron_running: false,
-            http_mcp_sessions: 0,
-            bind_addr: format!("{}:{}", config.mcp.host, config.mcp.port),
-            log_path: config.logging.file.clone(),
-        },
-        database: DatabaseInfo {
-            url: config.database.connection_url_redacted(),
-            host: config.database.host.clone(),
-            port: config.database.port,
-            name: config.database.name.clone(),
-            max_connections: config.database.max_connections,
-            pool_size,
-            pool_idle,
-            pool_active,
-            server_version: snap.server_version.clone(),
-            vector_extension_version: snap.vector_extension_version.clone(),
-        },
-        embeddings: EmbeddingsInfo {
-            model: config.embeddings.model.clone(),
-            dimensions: config.embeddings.dimensions,
-            pool_size: config.embeddings.pool_size,
-            backend: "candle".into(),
-            device: if config.embeddings.use_gpu {
-                "cuda:0".into()
-            } else {
-                "cpu".into()
-            },
-            max_length: config.embeddings.max_length,
-            inference_batch_size: config.embeddings.inference_batch_size,
-        },
-        pools: PoolsInfo {
-            inference: InferencePoolInfo {
-                configured_workers: config.embeddings.pool_size,
-            },
-            // Mirrors the hardcoded `cron_pool` in `src/cli/daemon.rs`.
-            cron: CronPoolInfo {
-                configured_workers: 2,
-            },
-            general: GeneralPoolInfo {
-                min_threads: config.work_pool.min_threads,
-                max_threads: config.work_pool.resolved_max_threads(),
-                // No live counts in DB-fallback mode.
-                active_workers: 0,
-                queue_depth: 0,
-            },
-        },
-        similarity_config: SimilarityConfigInfo {
-            threshold: config.cron.similarity_threshold,
-            top_k: config.cron.similarity_top_k,
-        },
-        model_state: ModelStateSnapshot {
-            project_count: snap.project_count,
-            indexed_file_count: snap.indexed_file_count,
-            chunk_count: snap.chunk_count,
-            git_commit_count: snap.git_commit_count,
-            git_commit_chunk_count: snap.git_commit_chunk_count,
-            topic_count_global: snap.topic_count_global,
-            topic_count_total: snap.topic_count_total,
-            topic_assignments_total: snap.topic_assignments_total,
-            topic_last_computed: snap.topic_last_computed,
-            topic_noise_chunk_count: snap.topic_noise_chunk_count,
-            topic_breakdown_by_scope: snap
-                .topic_breakdown_by_scope
-                .into_iter()
-                .map(|s| TopicScopeStat {
-                    scope: s.scope,
-                    topic_count: s.topic_count,
-                    last_computed: s.last_computed,
-                })
-                .collect(),
-            similarity_pair_count: snap.similarity_pair_count,
-            similarity_distinct_files: snap.similarity_distinct_files,
-            similarity_last_computed: snap.similarity_last_computed,
-            file_metric_count: snap.file_metric_count,
-            graph_edge_count: snap.graph_edge_count,
-            graph_edges_by_type: snap
-                .graph_edges_by_type
-                .into_iter()
-                .map(|e| EdgeTypeCount {
-                    edge_type: e.edge_type,
-                    count: e.count,
-                })
-                .collect(),
-            graph_metric_last_computed: snap.graph_metric_last_computed,
-            graph_edge_last_computed: snap.graph_edge_last_computed,
-            blame_coverage_with: snap.blame_coverage_with,
-            blame_coverage_total: snap.blame_coverage_total,
-            per_project: snap
-                .per_project
-                .into_iter()
-                .map(|p| PerProjectStat {
-                    project_name: p.project_name,
-                    indexed_file_count: p.indexed_file_count,
-                    chunk_count: p.chunk_count,
-                    file_metric_count: p.file_metric_count,
-                    last_indexed_at: p.last_indexed_at,
-                })
-                .collect(),
-            git_per_project: snap
-                .git_per_project
-                .into_iter()
-                .map(|g| GitProjectStat {
-                    project_name: g.project_name,
-                    commit_count: g.commit_count,
-                    last_commit_hash: g.last_commit_hash,
-                    last_commit_date: g.last_commit_date,
-                })
-                .collect(),
-            last_indexed_at: snap.last_indexed_at,
-            server_version: snap.server_version,
-            vector_extension_version: snap.vector_extension_version,
-        },
-        counters: serde_json::Value::Null,
-    })
 }
 
 // ============================================================================
@@ -698,31 +534,4 @@ fn fmt_bytes(b: u64) -> String {
     } else {
         format!("{b} B")
     }
-}
-
-// ============================================================================
-// Tiny HTTP GET (no extra deps; mirrors src/stats/cli.rs::reqwest_get)
-// ============================================================================
-
-async fn http_get(url: &str) -> anyhow::Result<String> {
-    let url = url
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow::anyhow!("Only http:// URLs supported"))?;
-    let (host_port, path) = url.split_once('/').unwrap_or((url, "api/status"));
-
-    let stream = tokio::net::TcpStream::connect(host_port).await?;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut reader, mut writer) = stream.into_split();
-
-    let request = format!(
-        "GET /{} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-        path, host_port
-    );
-    writer.write_all(request.as_bytes()).await?;
-
-    let mut response = String::new();
-    reader.read_to_string(&mut response).await?;
-
-    let body = response.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-    Ok(body)
 }

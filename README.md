@@ -121,14 +121,17 @@ Or add to `.mcp.json` in your project root:
 ```bash
 pgmcp init                       # Generate default config
 pgmcp upgrade-configs            # Upgrade global + all project configs
-pgmcp serve                      # Foreground (stdio MCP)
-pgmcp daemon                     # Daemon (HTTP MCP)
-pgmcp stats                      # Stats from the database
+pgmcp serve                      # Thin stdio proxy to the shared daemon
+pgmcp daemon                     # Shared core daemon (HTTP MCP + REST + DB owner)
+pgmcp stats                      # Stats from the daemon
 pgmcp reindex                    # Clear + re-index everything
+pgmcp reindex --project pgmcp    # Re-index one project through the daemon
+pgmcp reindex --file src/lib.rs  # Re-index one indexed file through the daemon
 pgmcp context                    # Print project context (for hooks)
 pgmcp init-project               # Create .pgmcp.toml in $PWD
 pgmcp upgrade-project            # Merge new defaults into existing .pgmcp.toml
 pgmcp analyze                    # Run all analysis jobs
+pgmcp analyze code --project pgmcp --analysis scc --analysis recursion
 pgmcp results                    # Print cached analysis results
 pgmcp tool                       # List all MCP tools
 pgmcp tool <name> [KEY=VALUE]    # Run any MCP tool from the CLI

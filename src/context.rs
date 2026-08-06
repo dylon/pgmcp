@@ -127,6 +127,10 @@ pub struct SystemContext {
     /// RAM (+ optional spill files) — never the user's files, never the corpus.
     /// Empty until the first paging operation touches a tree.
     tape_registry: Arc<crate::tape::registry::TapeRegistry>,
+    /// Daemon indexer command channel. Installed once after the watcher channel
+    /// is created; absent only in isolated unit-test contexts.
+    watcher_commands:
+        Arc<OnceLock<crossbeam_channel::Sender<crate::indexer::config_watcher::WatcherCommand>>>,
 }
 
 impl SystemContext {
@@ -134,6 +138,9 @@ impl SystemContext {
     /// after each component is constructed; passed by-clone (Arc-clone on
     /// every field) into `McpServer::new`, `start_indexing`, the cron
     /// scheduler, and the REST API.
+    // Public for pgmcp-testing and downstream embedders; the pgmcp binary now
+    // constructs production state exclusively through `production_daemon`.
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub fn production(
         db: Arc<dyn DbClient>,
@@ -167,6 +174,7 @@ impl SystemContext {
             )),
             cron_history,
             tape_registry: Arc::new(crate::tape::registry::TapeRegistry::new()),
+            watcher_commands: Arc::new(OnceLock::new()),
         }
     }
 
@@ -206,6 +214,7 @@ impl SystemContext {
             )),
             cron_history,
             tape_registry: Arc::new(crate::tape::registry::TapeRegistry::new()),
+            watcher_commands: Arc::new(OnceLock::new()),
         }
     }
 
@@ -349,6 +358,19 @@ impl SystemContext {
 
     pub fn lifecycle(&self) -> &DaemonLifecycle {
         &self.lifecycle
+    }
+
+    pub fn install_watcher_commands(
+        &self,
+        sender: crossbeam_channel::Sender<crate::indexer::config_watcher::WatcherCommand>,
+    ) -> Result<(), crossbeam_channel::Sender<crate::indexer::config_watcher::WatcherCommand>> {
+        self.watcher_commands.set(sender)
+    }
+
+    pub fn watcher_commands(
+        &self,
+    ) -> Option<&crossbeam_channel::Sender<crate::indexer::config_watcher::WatcherCommand>> {
+        self.watcher_commands.get()
     }
 
     /// Returns the current LLM extractor handle (owned `Arc`), or `None` when

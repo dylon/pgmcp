@@ -46,6 +46,8 @@ pub async fn tool_trigger_cron(
     }
 
     const VALID_JOBS: &[&str] = &[
+        "similarity",
+        "topic-bakeoff",
         "symbol-extraction",
         "call-graph",
         "function-metrics",
@@ -65,7 +67,7 @@ pub async fn tool_trigger_cron(
     if !VALID_JOBS.contains(&job) {
         return Err(McpError::invalid_params(
             format!(
-                "Unknown job {job:?}. Valid: symbol-extraction | call-graph | function-metrics | graph-analysis | a2a-reflect | msm-calibrate | fuzzy-sync | target-cleanup | security-scan | findings-promotion | topic-clustering | topics-size-history | code-raptor | topic-dendrogram | memory-raptor"
+                "Unknown job {job:?}. Valid: similarity | topic-bakeoff | symbol-extraction | call-graph | function-metrics | graph-analysis | a2a-reflect | msm-calibrate | fuzzy-sync | target-cleanup | security-scan | findings-promotion | topic-clustering | topics-size-history | code-raptor | topic-dendrogram | memory-raptor"
             ),
             None,
         ));
@@ -100,7 +102,7 @@ pub async fn tool_trigger_cron(
     // bytes) so the manual run's `cron_run_history.counters` matches what the
     // scheduled path records via `spawn_recorded_with` — instead of an empty `{}`.
     let mut counters: Option<serde_json::Value> = None;
-    let result = trigger_cron_dispatch(ctx, job, project, &mut counters).await;
+    let result = trigger_cron_dispatch(ctx, job, project, &params, &mut counters).await;
     match &result {
         Ok(_) => match counters {
             Some(c) => run.ok_with(c),
@@ -119,11 +121,62 @@ async fn trigger_cron_dispatch(
     ctx: &SystemContext,
     job: &str,
     project: Option<String>,
+    params: &TriggerCronParams,
     counters_out: &mut Option<serde_json::Value>,
 ) -> Result<CallToolResult, McpError> {
     let db = ctx.db();
     let stats = ctx.stats();
     match job {
+        "similarity" => {
+            let mut cron_cfg = ctx.config().load().cron.clone();
+            if let Some(value) = params.similarity_threshold {
+                cron_cfg.similarity_threshold = value;
+            }
+            if let Some(value) = params.similarity_top_k {
+                cron_cfg.similarity_top_k = value;
+            }
+            let ef_search = ctx.config().load().vector.ef_search;
+            crate::cron::similarity::run_similarity_scan(
+                db.as_ref(),
+                &cron_cfg,
+                ef_search,
+                stats,
+                ctx.lifecycle(),
+            )
+            .await;
+            json_result(&json!({
+                "job": job,
+                "status": "completed",
+                "threshold": cron_cfg.similarity_threshold,
+                "top_k": cron_cfg.similarity_top_k,
+                "pairs_found": stats.similarity_pairs_found.load(Ordering::Relaxed),
+            }))
+        }
+        "topic-bakeoff" => {
+            let mut cron_cfg = ctx.config().load().cron.clone();
+            apply_topic_overrides(&mut cron_cfg, params);
+            let projects = project.into_iter().collect::<Vec<_>>();
+            let projects = if projects.is_empty() {
+                crate::cron::topic_bakeoff::default_projects()
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>()
+            } else {
+                projects
+            };
+            let report =
+                crate::cron::topic_bakeoff::run_bakeoff(db.as_ref(), &cron_cfg, &projects, stats)
+                    .await
+                    .map_err(|e| {
+                        McpError::internal_error(format!("topic bakeoff failed: {e}"), None)
+                    })?;
+            json_result(&json!({
+                "job": job,
+                "status": "completed",
+                "projects": projects,
+                "report_markdown": report,
+            }))
+        }
         "target-cleanup" => {
             // Disk reclamation: tiered `target/` removal + provenance-first
             // tmp sweep. Honors the live `[cron.target_cleanup]` config, so a
@@ -236,6 +289,22 @@ async fn trigger_cron_dispatch(
             }))
         }
         "call-graph" => {
+            // A call graph is meaningful only over the current symbol set.
+            // Refresh symbols first so deleted definitions and their FK-linked
+            // references are pruned before rebuilding graph edges.
+            match project.as_deref() {
+                Some(p) => {
+                    crate::cron::symbol_extraction::run_symbol_extraction_for_project(
+                        db.as_ref(),
+                        stats,
+                        p,
+                    )
+                    .await
+                }
+                None => {
+                    crate::cron::symbol_extraction::run_symbol_extraction(db.as_ref(), stats).await
+                }
+            }
             // Manual trigger: no general WorkPool in scope, so betweenness runs
             // sequentially (gated by DENSE_CENTRALITY_MAX_NODES in the cron).
             match project.as_deref() {
@@ -427,10 +496,11 @@ async fn trigger_cron_dispatch(
             // Topic engine (default: graph-hybrid per-project + global roll-up +
             // hierarchy + LLM labels), with the degeneracy gate. Forces an
             // immediate refresh without waiting for the 12h interval / ready delay.
-            let config = ctx.config().load();
+            let mut cron_cfg = ctx.config().load().cron.clone();
+            apply_topic_overrides(&mut cron_cfg, params);
             crate::cron::topic_clustering::run_global_topic_scan(
                 db.as_ref(),
-                &config.cron,
+                &cron_cfg,
                 stats,
                 ctx.lifecycle(),
             )
@@ -438,7 +508,7 @@ async fn trigger_cron_dispatch(
             json_result(&json!({
                 "job": job,
                 "status": "completed",
-                "method": config.cron.topic_clustering_method.clone(),
+                "method": cron_cfg.topic_clustering_method,
                 "topics_discovered": stats.topics_discovered.load(Ordering::Relaxed),
                 "degenerate_refusals": stats.topic_degenerate_refusals.load(Ordering::Relaxed),
                 "guidance": "Topics recomputed. discover_topics (per-project scope='project:NAME' + a 'global' roll-up) and topic quality (orient health / pgmcp_metadata['topics_quality']) are refreshed. The degeneracy gate preserves prior topics if the new model is degenerate.",
@@ -543,5 +613,17 @@ async fn trigger_cron_dispatch(
             }
         }
         _ => unreachable!("validated trigger_cron job must match a branch"),
+    }
+}
+
+fn apply_topic_overrides(config: &mut crate::config::CronConfig, params: &TriggerCronParams) {
+    if let Some(value) = params.min_cluster_size {
+        config.topic_min_cluster_size = value;
+    }
+    if let Some(value) = params.num_clusters {
+        config.topic_num_clusters = Some(value);
+    }
+    if let Some(value) = params.fuzziness {
+        config.topic_fuzziness = value;
     }
 }

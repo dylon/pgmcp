@@ -2687,7 +2687,7 @@ pub async fn resolve_file_id_by_path(
 /// of the given paths. Backs the boyscout `pgmcp bug-gate` verify step (ADR-022):
 /// it flags bugs the author should fix before pushing changes that touch the same
 /// files. "Open" = not yet terminal (`verified`/`cancelled`/`deferred`).
-#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct OpenBugAnchor {
     pub public_id: String,
     pub title: String,

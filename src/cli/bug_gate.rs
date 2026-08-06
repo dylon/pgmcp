@@ -16,8 +16,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::api::handlers::{BugGateRequest, BugGateResponse};
+use crate::cli::daemon_client::DaemonClient;
 use crate::config::Config;
-use crate::db;
 
 pub async fn run(
     config_override: Option<&Path>,
@@ -49,21 +50,38 @@ pub async fn run(
         println!("bug-gate: no changed files; nothing to check.");
         return Ok(());
     }
+    let path_count = paths.len();
 
-    let pool = match db::pool::create_pool(&config.database).await {
-        Ok(p) => p,
+    let daemon = match DaemonClient::connect(config_override, &config).await {
+        Ok(client) => client,
         Err(e) => {
-            tracing::warn!(error = %e, "bug-gate: database unavailable; skipping");
-            println!("bug-gate: SKIPPED (database unavailable: {e})");
+            tracing::warn!(error = %e, "bug-gate: daemon unavailable; skipping");
+            println!("bug-gate: SKIPPED (daemon unavailable: {e})");
             return Ok(());
         }
     };
 
-    let bugs = db::queries::open_bugs_anchored_to_paths(&pool, &paths, limit).await?;
+    let Some(response): Option<BugGateResponse> = daemon
+        .post_json_if_supported("/api/cli/bug_gate", &BugGateRequest { paths, limit })
+        .await?
+    else {
+        // A just-built CLI can run before the already-resident daemon has been
+        // upgraded. Keep the boyscout gate's established no-DB behavior: skip
+        // loudly, never construct a local pool, and become a real gate after
+        // the daemon restart exposes this route.
+        tracing::warn!(
+            "bug-gate: resident daemon predates the bug-gate API; skipping until daemon upgrade"
+        );
+        println!(
+            "bug-gate: SKIPPED (resident daemon upgrade required: /api/cli/bug_gate unavailable)"
+        );
+        return Ok(());
+    };
+    let bugs = response.bugs;
     if bugs.is_empty() {
         println!(
             "bug-gate: ✓ no open bugs anchored to {} changed file(s).",
-            paths.len()
+            path_count
         );
         return Ok(());
     }

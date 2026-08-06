@@ -9,6 +9,7 @@
 //! returns the same statistics inside a JSON envelope with
 //! `effect_breakdown` populated.
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -60,7 +61,26 @@ pub async fn tool_reindex(
     ctx: &SystemContext,
     params: ReindexParams,
 ) -> Result<CallToolResult, McpError> {
-    let language = normalize_reindex_language(params.language)?;
+    let language = normalize_reindex_language(params.language.clone())?;
+    let project = params
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let file = params
+        .file
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let selectors = usize::from(language.is_some())
+        + usize::from(project.is_some())
+        + usize::from(file.is_some());
+    if selectors > 1 {
+        return Err(McpError::invalid_params(
+            "language, project, and file are mutually exclusive reindex targets",
+            None,
+        ));
+    }
     let start = Instant::now();
     ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
     debug!(tool = "reindex", language = ?language, "MCP tool invoked");
@@ -118,9 +138,77 @@ pub async fn tool_reindex(
             duration_ms = start.elapsed().as_millis() as u64,
             "MCP tool completed",
         );
+        let rescans = enqueue_rescans(ctx, workspace_rescan_targets(ctx))?;
         return Ok(CallToolResult::success(vec![Content::text(format!(
-            "Cleared {files} `{lang}` files from the index. They will be re-extracted \
-             by the background scanner (restart the daemon to force an immediate full scan)."
+            "Cleared {files} `{lang}` files and enqueued {rescans} daemon rescan target(s)."
+        ))]));
+    }
+
+    if let Some(project) = project {
+        let rows = sqlx::query_as::<_, (i32, String)>(
+            "SELECT id, path FROM projects WHERE name = $1 OR path = $1 ORDER BY id LIMIT 2",
+        )
+        .bind(project)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| McpError::internal_error(format!("project lookup failed: {e}"), None))?;
+        let [(project_id, project_path)] = rows.as_slice() else {
+            return Err(if rows.is_empty() {
+                McpError::invalid_params(format!("project not found: {project}"), None)
+            } else {
+                McpError::invalid_params(
+                    format!("project target is ambiguous: {project}; use an absolute path"),
+                    None,
+                )
+            });
+        };
+        let deleted = sqlx::query("DELETE FROM indexed_files WHERE project_id = $1")
+            .bind(project_id)
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                McpError::internal_error(format!("project reindex clear failed: {e}"), None)
+            })?
+            .rows_affected();
+        let rescans = enqueue_rescans(ctx, vec![PathBuf::from(project_path)])?;
+        return Ok(CallToolResult::success(vec![Content::text(format!(
+            "Cleared {deleted} file(s) for project `{project}` and enqueued {rescans} daemon rescan target(s)."
+        ))]));
+    }
+
+    if let Some(file) = file {
+        let suffix = format!("%/{}", file.trim_start_matches('/'));
+        let rows = sqlx::query_as::<_, (i64, String)>(
+            "SELECT id, path FROM indexed_files \
+             WHERE path = $1 OR relative_path = $1 OR path LIKE $2 \
+             ORDER BY CASE WHEN path = $1 THEN 0 WHEN relative_path = $1 THEN 1 ELSE 2 END, length(path) \
+             LIMIT 2",
+        )
+        .bind(file)
+        .bind(suffix)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| McpError::internal_error(format!("file lookup failed: {e}"), None))?;
+        let [(_file_id, absolute_path)] = rows.as_slice() else {
+            return Err(if rows.is_empty() {
+                McpError::invalid_params(format!("indexed file not found: {file}"), None)
+            } else {
+                McpError::invalid_params(
+                    format!("file target is ambiguous: {file}; use an absolute path"),
+                    None,
+                )
+            });
+        };
+        let deleted = ctx
+            .db()
+            .delete_files_batch(std::slice::from_ref(absolute_path))
+            .await
+            .map_err(|e| {
+                McpError::internal_error(format!("file reindex clear failed: {e}"), None)
+            })?;
+        let rescans = enqueue_rescans(ctx, vec![PathBuf::from(absolute_path)])?;
+        return Ok(CallToolResult::success(vec![Content::text(format!(
+            "Cleared {deleted} file and enqueued {rescans} daemon rescan target(s): {absolute_path}"
         ))]));
     }
 
@@ -176,6 +264,22 @@ pub async fn tool_reindex(
         })?;
     let total_files = files_res.rows_affected();
 
+    // Full reindex also invalidates git-derived state, preserving the original
+    // CLI contract while keeping the mutation daemon-owned.
+    sqlx::query("DELETE FROM git_commit_chunks")
+        .execute(pool)
+        .await
+        .map_err(|e| McpError::internal_error(format!("git chunk clear failed: {e}"), None))?;
+    sqlx::query("DELETE FROM git_commits")
+        .execute(pool)
+        .await
+        .map_err(|e| McpError::internal_error(format!("git commit clear failed: {e}"), None))?;
+    sqlx::query("DELETE FROM pgmcp_metadata WHERE key LIKE 'git_last_commit:%'")
+        .execute(pool)
+        .await
+        .map_err(|e| McpError::internal_error(format!("git watermark clear failed: {e}"), None))?;
+    let rescans = enqueue_rescans(ctx, workspace_rescan_targets(ctx))?;
+
     ctx.log_broadcaster().log(
         LoggingLevel::Info,
         "pgmcp::reindex",
@@ -195,7 +299,32 @@ pub async fn tool_reindex(
     );
 
     Ok(CallToolResult::success(vec![Content::text(format!(
-        "Index cleared ({total_chunks} chunks, {total_files} files). \
-         Files will be re-indexed automatically by the background scanner."
+        "Index cleared ({total_chunks} chunks, {total_files} files); enqueued {rescans} daemon rescan target(s)."
     ))]))
+}
+
+fn workspace_rescan_targets(ctx: &SystemContext) -> Vec<PathBuf> {
+    crate::indexer::scanner::effective_workspace_paths(
+        &ctx.config().load(),
+        &crate::indexer::scanner::SyntheticRoots::from_home(),
+    )
+    .into_iter()
+    .map(PathBuf::from)
+    .collect()
+}
+
+fn enqueue_rescans(ctx: &SystemContext, targets: Vec<PathBuf>) -> Result<usize, McpError> {
+    let sender = ctx.watcher_commands().ok_or_else(|| {
+        McpError::internal_error("daemon indexer command channel is unavailable", None)
+    })?;
+    let mut enqueued = 0;
+    for path in targets {
+        sender
+            .try_send(crate::indexer::config_watcher::WatcherCommand::Rescan(path))
+            .map_err(|e| {
+                McpError::internal_error(format!("failed to enqueue rescan: {e}"), None)
+            })?;
+        enqueued += 1;
+    }
+    Ok(enqueued)
 }

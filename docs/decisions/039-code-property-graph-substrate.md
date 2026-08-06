@@ -49,9 +49,9 @@ and patching it, and add a pgmcp-side service + three read-only MCP tools.
 
 ### pgmcp side
 
-- **`libcpg` path dep**, bring-up feature set **`lang-rust` only**: pgmcp parses Rust with `syn`, so
-  there is zero `tree-sitter-rust` grammar overlap → provably no duplicate-C-symbol link error
-  (verified by the first green build). Mode-B languages are added later.
+- **`libcpg` path dep.** The initial bring-up enabled `lang-rust` only. **Superseded
+  2026-08-06 by ADR-044:** pgmcp now enables libcpg `lang-all`; its generic language mapper routes
+  every Mode-A frontend through the same CPG/SCC/complexity service.
 - **`src/cpg/` service** (`mod.rs` `CpgService`, `build.rs`, `anchor.rs`, `cache.rs`, `slice.rs`,
   `dataflow.rs`, `pattern.rs`). `CpgService::get(pool, file_id)` builds a CPG on demand and caches a
   bincode blob keyed by the source content hash (`cpg_cache`, migration **v79**); a hit whose
@@ -69,8 +69,8 @@ and patching it, and add a pgmcp-side service + three read-only MCP tools.
 
 ## Consequences
 
-- Agents can request a program slice, a data-flow path, or a structural pattern match — shipping
-  *derived facts* (a minimal slice, a witness path, a match) instead of whole source, on Rust files.
+- Agents can request a program slice, a data-flow path, a structural pattern match, or the
+  ADR-044 SCC/recursion/complexity report — shipping *derived facts* instead of whole source.
 - Cheap re-derivation + a content-hashed cache keeps the cost bounded; a stock install pays nothing
   until a tool is called on a Rust file.
 

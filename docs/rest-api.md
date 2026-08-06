@@ -12,6 +12,7 @@ Endpoints (registered at `src/cli/daemon.rs`):
 |---------------------------|--------|------------------------------------------------------------------------------------------------------------------|
 | `/health`                 | GET    | Serving-readiness probe (no DB queries). 200 once DB+embedder are ready (during the initial scan too); 503 while warming up. |
 | `/api/search`             | POST   | Semantic search; embeds query, runs vector ranking. Used by `~/.claude/hooks/pgmcp-rag.sh`. 503 while the embedder is still warming up. |
+| `/api/analyze`            | POST   | Canonical libcpg-backed file/project SCC, recursion, and time/space-complexity report.                                     |
 | `/api/context`            | GET    | Project context for a working directory; used by `pgmcp context` CLI and the SessionStart hook.                  |
 | `/api/status`             | GET    | Rich status snapshot — daemon phase, pool state, embeddings config, indexing counters, MCP session counts, etc.  |
 | `/api/grep`               | POST   | Cross-project regex grep. Used by `~/.claude/hooks/pgmcp-grep-companion.sh`.                                     |
@@ -20,6 +21,27 @@ Endpoints (registered at `src/cli/daemon.rs`):
 The MCP server is also mounted at `/mcp` (Streamable HTTP transport). All
 endpoints share a single Axum router and an `ApiState` that includes the
 `DbClient`, query embedder, config, stats tracker, and `DaemonLifecycle`.
+
+### `POST /api/analyze` -- Structural and complexity analysis
+
+The REST endpoint and MCP `analyze_code` tool call the same daemon-owned core.
+The default runs SCC, recursion, time complexity, and space complexity over
+production paths in the project. Set `file_path` for one indexed file or
+`analyses` for a subset.
+
+```json
+{
+  "project": "pgmcp",
+  "file_path": "src/cpg/analysis.rs",
+  "analyses": ["scc", "recursion", "time_complexity", "space_complexity"],
+  "include_nonproduction": false,
+  "min_confidence": 0.9
+}
+```
+
+Results include 1-based source lines, 0-based columns, libcpg complexity
+confidence/justification, analysis coverage, and counts of low-confidence or
+scope-ambiguous call edges excluded from the graph.
 
 ### `GET /health` -- Serving-Readiness Probe
 
@@ -254,4 +276,3 @@ block alongside any `Read` tool call.
 ```
 
 ---
-

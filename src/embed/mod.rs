@@ -32,6 +32,9 @@ pub enum EmbedSource {
     /// `embed` call inside `embed_query` doesn't park the calling tokio
     /// task with a tokio mutex held — see the rationale on
     /// [`backend::CandleBackend`].
+    // Kept for cross-crate integration tests and embedders that intentionally
+    // construct a context without the resident daemon.
+    #[allow(dead_code)]
     Lazy {
         cell: Arc<tokio::sync::OnceCell<Arc<parking_lot::Mutex<Embedder>>>>,
         config: EmbeddingsConfig,
@@ -46,6 +49,7 @@ pub enum EmbedSource {
 
 impl EmbedSource {
     /// Convenience constructor for CLI lazy mode.
+    #[allow(dead_code)]
     pub fn lazy(config: EmbeddingsConfig) -> Self {
         Self::Lazy {
             cell: Arc::new(tokio::sync::OnceCell::new()),

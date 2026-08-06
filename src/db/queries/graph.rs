@@ -292,6 +292,11 @@ pub struct RawCallEdgeRow {
     pub target_file_id: Option<i64>,
     pub target_symbol_id: Option<i64>,
     pub target_raw: String,
+    /// 1-based source location of the call expression.
+    pub source_line: i32,
+    /// Resolver tier. Structural analyses use this in addition to confidence:
+    /// a high numeric score alone is not evidence of receiver/type identity.
+    pub resolution_kind: Option<String>,
     /// Resolution confidence of the underlying `symbol_reference` (Phase 4.1):
     /// the call edge's weight, so probability-weighted graph algorithms discount
     /// low-confidence (ambiguous bare-name) edges.
@@ -309,6 +314,8 @@ pub async fn list_call_edges_for_project(
                 sr.target_file_id,
                 sr.target_symbol_id,
                 sr.target_raw,
+                sr.source_line,
+                sr.resolution_kind,
                 -- `symbol_references.resolution_confidence` is `real` (FLOAT4);
                 -- cast to FLOAT8 so it decodes into the `Option<f64>` field
                 -- (sqlx rejects FLOAT4->f64). Shared by recursive_clusters + the
@@ -350,7 +357,11 @@ pub async fn bulk_insert_call_edges(
     }
     let valid: Vec<&RawCallEdgeRow> = edges
         .iter()
-        .filter(|e| e.source_symbol_id.is_some())
+        .filter(|e| {
+            e.source_symbol_id.is_some()
+                && e.resolution_confidence.unwrap_or(0.0)
+                    >= crate::graph::call_graph::MIN_STRUCTURAL_CALL_CONFIDENCE
+        })
         .collect();
     if valid.is_empty() {
         return Ok(0);
@@ -364,18 +375,22 @@ pub async fn bulk_insert_call_edges(
         .collect();
     let target_symbols: Vec<Option<i64>> = valid.iter().map(|e| e.target_symbol_id).collect();
     let target_raws: Vec<String> = valid.iter().map(|e| e.target_raw.clone()).collect();
+    let weights: Vec<f64> = valid
+        .iter()
+        .map(|e| e.resolution_confidence.unwrap_or(0.0))
+        .collect();
 
     let res = sqlx::query(
         "INSERT INTO code_graph_edges
             (project_id, source_file_id, target_file_id, source_symbol_id,
              target_symbol_id, edge_type, target_raw, weight, computed_at)
          SELECT u.project_id, u.source_file_id, u.target_file_id, u.source_symbol_id,
-                u.target_symbol_id, 'call', u.target_raw, 1.0, NOW()
+                u.target_symbol_id, 'call', u.target_raw, u.weight, NOW()
          FROM UNNEST(
              $1::int4[], $2::int8[], $3::int8[], $4::int8[],
-             $5::int8[], $6::text[]
+             $5::int8[], $6::text[], $7::float8[]
          ) AS u(project_id, source_file_id, target_file_id, source_symbol_id,
-                target_symbol_id, target_raw)
+                target_symbol_id, target_raw, weight)
          ON CONFLICT (source_file_id, COALESCE(target_file_id, -1::BIGINT), edge_type, COALESCE(target_raw, '')) DO NOTHING",
     )
     .bind(&project_ids)
@@ -384,6 +399,7 @@ pub async fn bulk_insert_call_edges(
     .bind(&source_symbols)
     .bind(&target_symbols)
     .bind(&target_raws)
+    .bind(&weights)
     .execute(pool)
     .await?;
     Ok(res.rows_affected())

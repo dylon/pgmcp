@@ -517,6 +517,21 @@ pub struct TriggerCronParams {
         description = "Optional project name or numeric id. When set, the symbol-extraction / call-graph / function-metrics jobs run for just that project — keeping a manual trigger within its time budget on a large workspace — instead of looping every project. Ignored by jobs that are not per-project (fuzzy-sync / a2a-reflect / msm-calibrate / graph-analysis)."
     )]
     pub project: Option<String>,
+    /// Optional one-shot similarity threshold override (not persisted).
+    #[serde(default)]
+    pub similarity_threshold: Option<f64>,
+    /// Optional one-shot similarity top-k override (not persisted).
+    #[serde(default)]
+    pub similarity_top_k: Option<i32>,
+    /// Optional one-shot topic minimum-cluster-size override (not persisted).
+    #[serde(default)]
+    pub min_cluster_size: Option<usize>,
+    /// Optional one-shot topic cluster-count override (not persisted).
+    #[serde(default)]
+    pub num_clusters: Option<usize>,
+    /// Optional one-shot FCM fuzziness override (not persisted).
+    #[serde(default)]
+    pub fuzziness: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

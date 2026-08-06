@@ -921,6 +921,7 @@ impl McpServer {
             "function_communities"   => function_communities(FunctionCommunitiesParams),
             "function_kcore"         => function_kcore(FunctionKcoreParams),
             "recursive_clusters"     => recursive_clusters(RecursiveClustersParams),
+            "analyze_code"           => analyze_code(AnalyzeCodeParams) in tool_analyze_code,
             "extended_centrality"    => extended_centrality(ExtendedCentralityParams),
             "articulation_points"    => articulation_points(ArticulationPointsParams),
             "hits"                   => hits(HitsParams),

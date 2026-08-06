@@ -8,19 +8,15 @@
 //! artifact as samples. The thin CRUD operations (open/protocol/search/get/…)
 //! are available via `pgmcp tool experiment_<op> key=value`.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
 use anyhow::Context as _;
-use arc_swap::ArcSwap;
 use clap::Subcommand;
+use std::path::{Path, PathBuf};
 
+use crate::cli::daemon_client::DaemonClient;
 use crate::config::Config;
-use crate::context::SystemContext;
 use crate::experiment::extract;
 use crate::experiment::runner;
 use crate::experiment::spec::RunRequest;
-use crate::{db, embed, mcp, stats};
 
 #[derive(Subcommand, Debug)]
 pub enum ExperimentCmd {
@@ -52,29 +48,6 @@ pub enum ExperimentCmd {
     },
 }
 
-/// Build the same CLI-mode `McpServer` that `pgmcp tool` uses (lazy embedder).
-pub(crate) async fn build_cli_server(config: Config) -> anyhow::Result<mcp::server::McpServer> {
-    let pool = db::pool::create_pool(&config.database).await?;
-    db::migrations::run_migrations(&pool, &config.vector, false).await?;
-    let stats = Arc::new(stats::tracker::StatsTracker::new());
-    let config_arc = Arc::new(ArcSwap::from_pointee(config));
-    let log_broadcaster = Arc::new(mcp::logging::LogBroadcaster::new());
-    let task_store = Arc::new(mcp::tasks::TaskStore::new());
-    let db: Arc<dyn db::DbClient> = Arc::new(pool);
-    let lifecycle = crate::daemon_state::DaemonLifecycle::new();
-    lifecycle.transition(crate::daemon_state::DaemonPhase::Ready);
-    let ctx = SystemContext::production(
-        db,
-        embed::EmbedSource::lazy(config_arc.load().embeddings.clone()),
-        stats,
-        config_arc,
-        log_broadcaster,
-        task_store,
-        lifecycle,
-    );
-    Ok(mcp::server::McpServer::new(ctx))
-}
-
 pub(crate) fn print_result(label: &str, result: &rmcp::model::CallToolResult) {
     println!("=== {label} ===");
     for content in &result.content {
@@ -93,10 +66,10 @@ pub(crate) fn print_result(label: &str, result: &rmcp::model::CallToolResult) {
 pub async fn run(config_override: Option<&Path>, sub: ExperimentCmd) -> anyhow::Result<()> {
     let config = Config::load(config_override)?;
     crate::logging::init_cli_with_config(Some(&config));
-    let server = build_cli_server(config).await?;
+    let daemon = DaemonClient::connect(config_override, &config).await?;
 
     match sub {
-        ExperimentCmd::Run { spec } => cmd_run(&server, &spec).await,
+        ExperimentCmd::Run { spec } => cmd_run(&daemon, &spec).await,
         ExperimentCmd::Ingest {
             path,
             kind,
@@ -104,11 +77,11 @@ pub async fn run(config_override: Option<&Path>, sub: ExperimentCmd) -> anyhow::
             hypothesis,
             arm,
             metric,
-        } => cmd_ingest(&server, &path, &kind, experiment, hypothesis, &arm, &metric).await,
+        } => cmd_ingest(&daemon, &path, &kind, experiment, hypothesis, &arm, &metric).await,
     }
 }
 
-async fn cmd_run(server: &mcp::server::McpServer, spec_path: &Path) -> anyhow::Result<()> {
+async fn cmd_run(daemon: &DaemonClient, spec_path: &Path) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(spec_path)
         .with_context(|| format!("reading run spec {}", spec_path.display()))?;
     let req: RunRequest = serde_json::from_str(&text).context("parsing RunRequest JSON")?;
@@ -145,15 +118,15 @@ async fn cmd_run(server: &mcp::server::McpServer, spec_path: &Path) -> anyhow::R
             "host_meta": outcome.host_meta,
             "git_ref": arm.git_ref,
         });
-        match server
-            .call_tool_cli("experiment_record_measurement", args)
+        match daemon
+            .call_tool("experiment_record_measurement", args)
             .await
         {
             Ok(r) => print_result(
                 &format!("recorded {} ({} samples)", arm.name, samples.len()),
                 &r,
             ),
-            Err(e) => anyhow::bail!("record_measurement for arm '{}': {}", arm.name, e.message),
+            Err(e) => anyhow::bail!("record_measurement for arm '{}': {e}", arm.name),
         }
     }
 
@@ -162,16 +135,16 @@ async fn cmd_run(server: &mcp::server::McpServer, spec_path: &Path) -> anyhow::R
             .hypothesis_id
             .context("decide=true requires hypothesis_id in the spec")?;
         let args = serde_json::json!({ "hypothesis_id": hyp });
-        match server.call_tool_cli("experiment_decide", args).await {
+        match daemon.call_tool("experiment_decide", args).await {
             Ok(r) => print_result("decision", &r),
-            Err(e) => anyhow::bail!("decide: {}", e.message),
+            Err(e) => anyhow::bail!("decide: {e}"),
         }
     }
     Ok(())
 }
 
 async fn cmd_ingest(
-    server: &mcp::server::McpServer,
+    daemon: &DaemonClient,
     path: &Path,
     kind: &str,
     experiment: i64,
@@ -204,12 +177,12 @@ async fn cmd_ingest(
         "samples": samples,
         "source": kind,
     });
-    match server
-        .call_tool_cli("experiment_record_measurement", rec_args)
+    match daemon
+        .call_tool("experiment_record_measurement", rec_args)
         .await
     {
         Ok(r) => print_result(&format!("recorded {} samples", samples.len()), &r),
-        Err(e) => anyhow::bail!("record_measurement: {}", e.message),
+        Err(e) => anyhow::bail!("record_measurement: {e}"),
     }
 
     // Also archive the raw artifact (parsed into a metrics summary).
@@ -221,12 +194,9 @@ async fn cmd_ingest(
         "content": content,
         "parse": true,
     });
-    match server
-        .call_tool_cli("experiment_log_artifact", art_args)
-        .await
-    {
+    match daemon.call_tool("experiment_log_artifact", art_args).await {
         Ok(r) => print_result("artifact", &r),
-        Err(e) => eprintln!("warning: log_artifact failed: {}", e.message),
+        Err(e) => eprintln!("warning: log_artifact failed: {e}"),
     }
     Ok(())
 }

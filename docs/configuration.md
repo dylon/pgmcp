@@ -443,14 +443,12 @@ populated `quality_report_history` (so set `[cron] quality_history_interval_secs
 
 Every CLI subcommand (`analyze`, `reindex`, `tool`, `context`, `statistics`,
 `status`, `results`) installs a tracing subscriber that writes to stderr,
-respecting `RUST_LOG`. If a CLI run finishes with surprising output (zero
-results, empty tables), re-run with `RUST_LOG=info` (or `debug`) to see the
-internal log stream. Long-running analyses (topic clustering on a large
-corpus, full reindex) emit progress + error messages along the way.
+respecting `RUST_LOG`, and connects to the resident daemon rather than opening
+the database. If a CLI run finishes with surprising output, inspect the daemon
+log as well; long-running analysis/reindex work is owned and logged there.
 
 ```bash
 RUST_LOG=info pgmcp analyze topics 2>&1 | tee /tmp/topics.log
 ```
 
 ---
-

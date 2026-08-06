@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use futures::{StreamExt, stream::BoxStream};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, WWW_AUTHENTICATE};
 use rmcp::model::{
@@ -23,12 +22,9 @@ use rmcp::transport::streamable_http_client::{
 };
 use sse_stream::{Sse, SseStream};
 
+use crate::cli::daemon_client::DaemonClient;
 use crate::config::Config;
-use crate::context::SystemContext;
-use crate::db;
-use crate::embed;
 use crate::mcp;
-use crate::stats;
 
 pub async fn run(
     config_override: Option<&Path>,
@@ -55,109 +51,43 @@ pub async fn run(
         }
         Some(ref tool_name) => {
             let tool_args = parse_tool_args(&args);
-            if should_forward_tool_to_daemon(tool_name) {
-                match call_daemon_tool(&config, tool_name, tool_args.clone()).await {
-                    Ok(result) => {
-                        print_tool_result(&result, json);
-                        if result.is_error == Some(true) {
-                            std::process::exit(1);
-                        }
-                        return Ok(());
-                    }
-                    Err(DaemonToolError::Unavailable(e)) => {
-                        eprintln!(
-                            "warning: daemon at {} unavailable ({e}); running {tool_name} locally",
-                            daemon_mcp_url(&config)
-                        );
-                    }
-                    Err(DaemonToolError::Remote(e)) => {
-                        eprintln!("Error: daemon {tool_name} failed: {e}");
-                        std::process::exit(1);
-                    }
-                }
+            let daemon = DaemonClient::connect(config_override, &config).await?;
+            let result = daemon.call_tool(tool_name, tool_args).await?;
+            print_tool_result(&result, json);
+            if result.is_error == Some(true) {
+                std::process::exit(1);
             }
-
-            // Tier 2+3: tool execution — DB required, embed model lazy
-            let pool = db::pool::create_pool(&config.database).await?;
-            db::migrations::run_migrations(&pool, &config.vector, false).await?;
-            let stats = Arc::new(stats::tracker::StatsTracker::new());
-            let config_arc = Arc::new(ArcSwap::from_pointee(config));
-            let log_broadcaster = Arc::new(mcp::logging::LogBroadcaster::new());
-            let task_store = Arc::new(mcp::tasks::TaskStore::new());
-            // Lazy embed: no pool running, model created on first embedding tool call
-            let db: Arc<dyn db::DbClient> = Arc::new(pool);
-            // CLI-mode lifecycle: pre-Ready since the CLI doesn't run a
-            // scanner. Tools that need lifecycle info (orient's `health`
-            // envelope) get a sensible answer instead of None.
-            let lifecycle = crate::daemon_state::DaemonLifecycle::new();
-            lifecycle.transition(crate::daemon_state::DaemonPhase::Ready);
-            let cli_ctx = SystemContext::production(
-                db,
-                embed::EmbedSource::lazy(config_arc.load().embeddings.clone()),
-                stats,
-                config_arc,
-                log_broadcaster,
-                task_store,
-                lifecycle,
-            );
-            let server = mcp::server::McpServer::new(cli_ctx);
-
-            match server.call_tool_cli(tool_name, tool_args).await {
-                Ok(result) => {
-                    print_tool_result(&result, json);
-                    if result.is_error == Some(true) {
-                        std::process::exit(1);
-                    }
-                    Ok(())
-                }
-                Err(e) => {
-                    eprintln!("Error: {}", e.message);
-                    std::process::exit(1);
-                }
-            }
+            Ok(())
         }
     }
 }
 
-#[derive(Debug)]
-enum DaemonToolError {
-    Unavailable(anyhow::Error),
-    Remote(anyhow::Error),
-}
-
-fn should_forward_tool_to_daemon(tool_name: &str) -> bool {
-    tool_name == "refresh_pattern_catalog"
-}
-
-fn daemon_mcp_url(config: &Config) -> String {
-    format!("http://{}:{}/mcp", config.mcp.host, config.mcp.port)
-}
-
-async fn call_daemon_tool(
-    config: &Config,
+pub(crate) async fn call_daemon_tool_url(
+    mcp_url: &str,
     tool_name: &str,
     args: serde_json::Value,
-) -> Result<CallToolResult, DaemonToolError> {
+) -> anyhow::Result<CallToolResult> {
     let transport = StreamableHttpClientTransport::with_client(
         Reqwest12StreamableClient::default(),
-        StreamableHttpClientTransportConfig::with_uri(daemon_mcp_url(config)),
+        StreamableHttpClientTransportConfig::with_uri(mcp_url.to_string()),
     );
     let client = rmcp::serve_client((), transport)
         .await
-        .map_err(|e| DaemonToolError::Unavailable(anyhow::anyhow!("{e}")))?;
-    let arguments = args.as_object().cloned().ok_or_else(|| {
-        DaemonToolError::Remote(anyhow::anyhow!("tool arguments must be a JSON object"))
-    })?;
+        .map_err(|e| anyhow::anyhow!("failed to connect to daemon MCP endpoint: {e}"))?;
+    let arguments = args
+        .as_object()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("tool arguments must be a JSON object"))?;
     let request = CallToolRequestParams::new(tool_name.to_string()).with_arguments(arguments);
     client
         .peer()
         .call_tool(request)
         .await
-        .map_err(|e| DaemonToolError::Remote(anyhow::anyhow!("{e}")))
+        .map_err(|e| anyhow::anyhow!("daemon tool {tool_name} failed: {e}"))
 }
 
 #[derive(Clone, Default)]
-struct Reqwest12StreamableClient {
+pub(crate) struct Reqwest12StreamableClient {
     client: reqwest::Client,
 }
 
@@ -719,18 +649,12 @@ mod tests {
     }
 
     #[test]
-    fn only_refresh_pattern_catalog_forwards_to_daemon() {
-        assert!(should_forward_tool_to_daemon("refresh_pattern_catalog"));
-        assert!(!should_forward_tool_to_daemon("pattern_catalog_stats"));
-        assert!(!should_forward_tool_to_daemon("semantic_search"));
-    }
-
-    #[test]
-    fn daemon_mcp_url_uses_config_host_and_port() {
+    fn daemon_client_mcp_url_uses_config_host_and_port() {
         let mut cfg = Config::default();
         cfg.mcp.host = "127.0.0.2".to_string();
         cfg.mcp.port = 31337;
-        assert_eq!(daemon_mcp_url(&cfg), "http://127.0.0.2:31337/mcp");
+        let client = crate::cli::daemon_client::DaemonClient::new(&cfg).expect("client");
+        assert_eq!(client.mcp_url(), "http://127.0.0.2:31337/mcp");
     }
 
     proptest! {

@@ -1,5 +1,5 @@
 //! Integration-coverage smoke tests for the P6f/P7b/P7f tools
-//! (`route_query`, `program_slice`, `data_flow_query`,
+//! (`route_query`, `analyze_code`, `program_slice`, `data_flow_query`,
 //! `structural_pattern_search`, `polyglot_references`).
 //!
 //! Satisfies the `query_inventory_vs_coverage::every_dispatched_tool_has_an_
@@ -33,6 +33,29 @@ async fn tool_route_query_classifies_ok() {
         v["recommended_tools"].is_array(),
         "route_query must recommend tools"
     );
+}
+
+#[tokio::test]
+async fn tool_analyze_code_ok_on_empty_project() {
+    let db = require_test_db!();
+    let pool = db.pool().clone();
+    seed_project(&pool, "cpg-analysis", "/ws/cpg-analysis").await;
+    let server = server_with_pool(pool);
+    let result = server
+        .call_tool_cli(
+            "analyze_code",
+            json!({
+                "project": "cpg-analysis",
+                "analyses": ["scc", "recursion", "time_complexity", "space_complexity"]
+            }),
+        )
+        .await
+        .expect("analyze_code must return Ok on a project with no indexed files");
+    let v: serde_json::Value = serde_json::from_str(&text_of(&result)).expect("json envelope");
+    assert_eq!(v["project"].as_str(), Some("cpg-analysis"));
+    assert_eq!(v["coverage"]["selected_files"].as_u64(), Some(0));
+    assert!(v["direct_recursion"].is_array());
+    assert!(v["mutual_recursion"].is_array());
 }
 
 #[tokio::test]

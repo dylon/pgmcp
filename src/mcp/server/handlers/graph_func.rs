@@ -97,6 +97,24 @@ complicate testing, and risk unbounded recursion."
         .await
     }
     #[tool(
+        description = "Canonical libcpg-backed SCC, direct/mutual-recursion, and time/space-complexity analysis for one indexed file or project. Returns source locations, coverage/noise statistics, and conservative cross-file call evidence. USE WHEN: identifying stack-safety refactors or asymptotic optimization candidates without trusting ambiguous same-named method resolution."
+    )]
+    async fn analyze_code(
+        &self,
+        Parameters(params): Parameters<AnalyzeCodeParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "analyze_code",
+            600,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_analyze_code::tool_analyze_code(self.ctx(), params),
+        )
+        .await
+    }
+    #[tool(
         description = "Extended centrality (eigenvector / Katz / harmonic / closeness / reverse-PageRank) over \
 the file import graph or the function call graph. USE WHEN: `centrality_analysis` (PageRank / betweenness / degree) \
 isn't the right lens — influence among important neighbours (eigenvector/Katz), reach (harmonic/closeness), or \

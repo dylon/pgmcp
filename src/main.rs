@@ -119,14 +119,21 @@ enum Commands {
     /// Print statistics from running instance (alias: `stats`)
     #[command(alias = "stats")]
     Statistics,
-    /// Trigger full re-index of all workspaces. Refuses to run if the
-    /// daemon is currently listening on `mcp.host:port` — stop the daemon
-    /// first or pass `--force` to bypass.
+    /// Ask the resident daemon to re-index all workspaces, one project, one
+    /// file, or one language.
     Reindex {
-        /// Bypass the running-daemon check. Use only when you're certain
-        /// the daemon is stopped (e.g. socket is lingering after kill).
+        /// Deprecated compatibility flag; the daemon always serializes reindexing.
         #[arg(long)]
         force: bool,
+        /// Re-index one project by exact name or configured path.
+        #[arg(long, conflicts_with_all = ["file", "language"])]
+        project: Option<String>,
+        /// Re-index one indexed file by project-relative, absolute, or unique suffix path.
+        #[arg(long, conflicts_with_all = ["project", "language"])]
+        file: Option<String>,
+        /// Re-index files of one language across configured workspaces.
+        #[arg(long, conflicts_with_all = ["project", "file"])]
+        language: Option<String>,
     },
     /// Generate default config at ~/.config/pgmcp/config.toml
     Init,
@@ -405,7 +412,12 @@ async fn async_main() -> anyhow::Result<()> {
         Commands::Serve => cli::daemon::serve(cfg).await,
         Commands::Daemon => cli::daemon::daemon(cfg).await,
         Commands::Statistics => cli::statistics::run(cfg).await,
-        Commands::Reindex { force } => cli::reindex::run(cfg, force).await,
+        Commands::Reindex {
+            force,
+            project,
+            file,
+            language,
+        } => cli::reindex::run(cfg, force, project, file, language).await,
         Commands::Context { cwd, depth } => cli::context::run(cfg, cwd, depth).await,
         Commands::BugGate {
             cwd,

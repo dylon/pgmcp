@@ -11,7 +11,41 @@
 
 use super::*;
 use rmcp::schemars;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+/// Parameters for the canonical libcpg-backed code-analysis report.
+///
+/// A project is always named explicitly so an absolute or suffix file match
+/// cannot silently select a file from another indexed project.
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct AnalyzeCodeParams {
+    #[schemars(description = "Project name (as in list_projects).")]
+    pub project: String,
+    #[schemars(
+        description = "Optional project-relative, absolute, or suffix file path. Omit to analyze the project."
+    )]
+    pub file_path: Option<String>,
+    #[schemars(
+        description = "Analyses to run: scc, recursion, time_complexity, space_complexity. Omit for all."
+    )]
+    pub analyses: Option<Vec<String>>,
+    #[schemars(
+        description = "Include tests, fixtures, scratch files, build output, and vendored dependencies (default false)."
+    )]
+    pub include_nonproduction: Option<bool>,
+    #[schemars(
+        description = "Minimum confidence for persisted cross-file call edges (default 0.9, range 0-1)."
+    )]
+    pub min_confidence: Option<f64>,
+    #[schemars(
+        description = "Optional maximum files to inspect. Omit for complete project coverage (max 5000)."
+    )]
+    pub max_files: Option<usize>,
+    #[schemars(
+        description = "Maximum function/cluster records returned per section (default 500, max 5000)."
+    )]
+    pub limit: Option<usize>,
+}
 
 /// Parameters for `program_slice` — a Weiser slice over the Program Dependence
 /// Graph.

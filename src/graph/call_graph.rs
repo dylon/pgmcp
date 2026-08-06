@@ -21,6 +21,11 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use crate::graph::types::EdgeCost;
 use crate::work_pool::pool::WorkPool;
 
+/// Ambiguous bare-name resolution is scored 0.3.  It may be useful as a search
+/// hint, but it is not structural evidence and must not alter SCCs,
+/// centralities, communities, fan-in, or fan-out.
+pub const MIN_STRUCTURAL_CALL_CONFIDENCE: f64 = 0.5;
+
 /// One function node in the call graph.
 #[derive(Debug, Clone)]
 pub struct FunctionNode {
@@ -84,6 +89,9 @@ impl CallGraph {
             symbol_to_node.insert(id, idx);
         }
         for edge in edges {
+            if edge.weight < MIN_STRUCTURAL_CALL_CONFIDENCE {
+                continue;
+            }
             let Some(&src) = symbol_to_node.get(&edge.source_symbol_id) else {
                 continue;
             };
@@ -254,6 +262,14 @@ mod tests {
     fn unresolved_edges_are_skipped() {
         let g = CallGraph::build(vec![node(1, "a"), node(2, "b")], vec![edge(1, None)]);
         assert_eq!(g.node_count(), 2);
+        assert_eq!(g.edge_count(), 0);
+    }
+
+    #[test]
+    fn ambiguous_name_edges_do_not_change_graph_topology() {
+        let mut ambiguous = edge(1, Some(2));
+        ambiguous.weight = 0.3;
+        let g = CallGraph::build(vec![node(1, "get"), node(2, "get")], vec![ambiguous]);
         assert_eq!(g.edge_count(), 0);
     }
 

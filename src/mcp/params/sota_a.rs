@@ -96,6 +96,12 @@ pub struct RecursiveClustersParams {
     pub max_cycle_len: Option<i32>,
     #[schemars(description = "Max recursion clusters to return, largest first (default: 50)")]
     pub limit: Option<i32>,
+    #[schemars(
+        description = "Include tests, fixtures, scratch files, build output, and vendored dependencies (default false)"
+    )]
+    pub include_nonproduction: Option<bool>,
+    #[schemars(description = "Minimum confidence for cross-file call edges (default 0.9)")]
+    pub min_confidence: Option<f64>,
 }
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ExtendedCentralityParams {

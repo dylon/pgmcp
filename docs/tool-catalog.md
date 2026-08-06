@@ -56,7 +56,7 @@ Discover, navigate, and manage indexed projects.
 | `project_tree`  | Show the file tree for a project at configurable depth                                                                                                                                   |
 | `file_info`     | Get metadata (size, language, line count, timestamps) for a file                                                                                                                         |
 | `index_stats`   | Overall indexing statistics, pool state, and analysis counters                                                                                                                           |
-| `reindex`       | Clear the index and re-index all workspaces (async task with progress)                                                                                                                   |
+| `reindex`       | Daemon-owned re-index of all workspaces, one project, one file, or one language                                                                                                          |
 
 `orient` is the recommended first call when entering an unfamiliar codebase or
 starting a non-trivial task. It bundles what the model would otherwise spread
@@ -102,6 +102,18 @@ Build and query the import dependency graph using PageRank, Louvain, and Tarjan'
 | `community_detection`    | Louvain community detection vs. directory structure alignment              |
 | `circular_dependencies`  | Find dependency cycles via Tarjan's SCC + DFS cycle extraction             |
 | `change_impact_analysis` | Predict affected files from import graph + co-change + semantic similarity |
+
+### Stack-safety and asymptotic analysis
+
+| Tool                 | Description |
+|----------------------|-------------|
+| `analyze_code`       | Canonical libcpg-backed CFG/call SCCs, direct and mutual recursion, source locations, and heuristic time/space complexity for one file or project. Production-only by default; reports coverage and rejected ambiguous edges. |
+| `recursive_clusters` | Compatibility entry point for recursion callers; delegates to `analyze_code` and therefore uses the same conservative evidence policy. |
+
+`analyze_code` accepts `analyses=["scc","recursion","time_complexity",
+"space_complexity"]`, an optional `file_path`, and an opt-in
+`include_nonproduction=true`. Name-only call resolution is never accepted as
+structural cycle evidence.
 
 ### Architecture & Design Quality (6 tools)
 
@@ -188,4 +200,3 @@ CLI: `pgmcp experiment run --spec <file>` (CPU-pinned, `performance`-governor-ch
 executor) · `pgmcp experiment ingest` (hyperfine/criterion import) · `pgmcp ledger render|import`.
 
 ---
-

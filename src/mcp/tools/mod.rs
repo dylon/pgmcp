@@ -268,6 +268,7 @@ pub mod tool_shotgun_surgery;
 
 // Graph-roadmap Phase 1.1 — function-level graph analytics (the file-graph
 // algorithm library, genericized to also run on the symbol call graph).
+pub mod tool_analyze_code;
 pub mod tool_central_functions;
 pub mod tool_extended_centrality;
 pub mod tool_function_communities;

@@ -79,6 +79,7 @@ impl CronHistoryWriter {
     /// A no-op writer (no channel). Used by `SystemContext::production` (the
     /// non-daemon/test constructor) and the CLI. Records are silently dropped;
     /// the drop counter is **not** bumped (there is no writer to overflow).
+    #[allow(dead_code)]
     pub fn null(stats: Arc<StatsTracker>) -> Self {
         Self { tx: None, stats }
     }

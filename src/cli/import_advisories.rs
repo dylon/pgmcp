@@ -10,6 +10,8 @@
 
 use std::path::Path;
 
+use crate::api::handlers::ImportAdvisoriesRequest;
+use crate::cli::daemon_client::DaemonClient;
 use crate::code_analysis::vuln_match::{Advisory, parse_osv};
 use crate::config::Config;
 use crate::db;
@@ -18,15 +20,28 @@ use crate::db::queries::VulnAdvisoryRow;
 pub async fn run(config_override: Option<&Path>, path: std::path::PathBuf) -> anyhow::Result<()> {
     let config = Config::load(config_override)?;
     crate::logging::init_cli_with_config(Some(&config));
-    let pool = db::pool::create_pool(&config.database).await?;
-    db::migrations::run_migrations(&pool, &config.vector, false).await?;
+    let daemon = DaemonClient::connect(config_override, &config).await?;
+    let response: serde_json::Value = daemon
+        .post_json(
+            "/api/cli/import_advisories",
+            &ImportAdvisoriesRequest {
+                path: path.to_string_lossy().into_owned(),
+            },
+        )
+        .await?;
+    println!("{}", serde_json::to_string_pretty(&response)?);
+    Ok(())
+}
 
+/// Daemon-owned import implementation. The CLI sends only the local path; all
+/// database replacement work executes in the resident process.
+pub async fn import_path(pool: &sqlx::PgPool, path: &Path) -> anyhow::Result<serde_json::Value> {
     if !path.exists() {
         anyhow::bail!("advisory dump path does not exist: {}", path.display());
     }
 
     let mut docs: Vec<serde_json::Value> = Vec::new();
-    collect_docs(&path, &mut docs)?;
+    collect_docs(path, &mut docs)?;
     if docs.is_empty() {
         anyhow::bail!(
             "no JSON advisory documents found under {} (expected .json / .jsonl)",
@@ -55,19 +70,20 @@ pub async fn run(config_override: Option<&Path>, path: std::path::PathBuf) -> an
         }
     }
 
-    let deleted = db::queries::clear_vuln_advisories(&pool).await?;
+    let deleted = db::queries::clear_vuln_advisories(pool).await?;
     // Insert in batches to keep the UNNEST arrays reasonable.
     let mut inserted = 0u64;
     for chunk in rows.chunks(2000) {
-        inserted += db::queries::bulk_insert_vuln_advisories(&pool, chunk).await?;
+        inserted += db::queries::bulk_insert_vuln_advisories(pool, chunk).await?;
     }
 
-    println!(
-        "Imported {inserted} advisory ranges ({} advisories) from {} document(s); cleared {deleted} prior rows.",
-        advisory_ids.len(),
-        docs.len()
-    );
-    Ok(())
+    Ok(serde_json::json!({
+        "inserted_ranges": inserted,
+        "advisories": advisory_ids.len(),
+        "documents": docs.len(),
+        "cleared_prior_rows": deleted,
+        "path": path,
+    }))
 }
 
 /// Expand a single JSON document into advisories, handling the common dump

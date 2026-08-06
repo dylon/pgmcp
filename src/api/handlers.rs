@@ -16,6 +16,18 @@ use crate::db::queries::{
     resolve_project_id, status_snapshot, work_item_timeline,
 };
 
+/// REST mirror of the canonical MCP `analyze_code` tool.  Both interfaces call
+/// the same daemon-owned core and therefore observe the same index/cache state.
+pub async fn analyze_code(
+    State(state): State<ApiState>,
+    Json(params): Json<crate::mcp::server::AnalyzeCodeParams>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    crate::cpg::analysis::analyze_code(&state.system_ctx, params)
+        .await
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:?}")))
+}
+
 // ============================================================================
 // GET /health — Cheap liveness probe (no DB queries, no model touch)
 // ============================================================================
@@ -1372,14 +1384,16 @@ pub struct ContextQuery {
     pub depth: Option<i32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ContextResponse {
     pub found: bool,
     pub project: Option<ProjectContext>,
     pub indexed_projects: Option<Vec<ProjectSummary>>,
+    /// Effective mandates plus the optional proactive SessionStart digest.
+    pub additional_context: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ProjectContext {
     pub name: String,
     pub path: String,
@@ -1389,13 +1403,13 @@ pub struct ProjectContext {
     pub tree: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct LanguageEntry {
     pub language: String,
     pub count: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ProjectSummary {
     pub name: String,
     pub path: String,
@@ -1427,6 +1441,17 @@ pub async fn context(
 
     match project {
         Some(p) => {
+            let project_id = p.id;
+            let mut additional_context = crate::mandates::render_mandates_markdown(
+                &crate::mandates::resolve_effective_mandates(&state.config.load(), Some(&p)),
+            );
+            append_context_digest(
+                &state,
+                Some(project_id),
+                &cwd_normalized,
+                &mut additional_context,
+            )
+            .await;
             let languages = state.db.language_summary(&p.name).await.map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1460,9 +1485,14 @@ pub async fn context(
                     tree,
                 }),
                 indexed_projects: None,
+                additional_context,
             }))
         }
         None => {
+            let mut additional_context = crate::mandates::render_mandates_markdown(
+                &crate::mandates::resolve_effective_mandates(&state.config.load(), None),
+            );
+            append_context_digest(&state, None, &cwd_normalized, &mut additional_context).await;
             let projects = state.db.list_projects().await.map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1483,7 +1513,169 @@ pub async fn context(
                         })
                         .collect(),
                 ),
+                additional_context,
             }))
+        }
+    }
+}
+
+// ============================================================================
+// Thin CLI control/read surfaces — all state remains daemon-owned
+// ============================================================================
+
+pub async fn cli_projects(
+    State(state): State<ApiState>,
+) -> Result<Json<Vec<ProjectSummary>>, (StatusCode, String)> {
+    let projects = state.db.list_projects().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("List projects failed: {e}"),
+        )
+    })?;
+    Ok(Json(
+        projects
+            .into_iter()
+            .map(|p| ProjectSummary {
+                name: p.name,
+                path: p.path,
+                file_count: p.file_count.unwrap_or(0),
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BugGateRequest {
+    pub paths: Vec<String>,
+    pub limit: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BugGateResponse {
+    pub bugs: Vec<crate::db::queries::OpenBugAnchor>,
+}
+
+pub async fn cli_bug_gate(
+    State(state): State<ApiState>,
+    Json(req): Json<BugGateRequest>,
+) -> Result<Json<BugGateResponse>, (StatusCode, String)> {
+    let pool = state.db.pool().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "daemon database pool unavailable".to_string(),
+        )
+    })?;
+    let bugs =
+        crate::db::queries::open_bugs_anchored_to_paths(pool, &req.paths, req.limit.clamp(1, 1000))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("bug-gate query failed: {e}"),
+                )
+            })?;
+    Ok(Json(BugGateResponse { bugs }))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ImportAdvisoriesRequest {
+    pub path: String,
+}
+
+pub async fn cli_import_advisories(
+    State(state): State<ApiState>,
+    Json(req): Json<ImportAdvisoriesRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let pool = state.db.pool().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "daemon database pool unavailable".to_string(),
+        )
+    })?;
+    crate::cli::import_advisories::import_path(pool, std::path::Path::new(&req.path))
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CliResultsQuery {
+    pub kind: Option<String>,
+    pub limit: Option<i32>,
+}
+
+pub async fn cli_results(
+    State(state): State<ApiState>,
+    Query(req): Query<CliResultsQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let pool = state.db.pool().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "daemon database pool unavailable".to_string(),
+        )
+    })?;
+    let limit = req.limit.unwrap_or(20).clamp(1, 1000);
+    let kind = req.kind.as_deref().unwrap_or("all");
+    let mut value = serde_json::Map::new();
+    if matches!(kind, "all" | "similarity") {
+        let total = crate::db::queries::count_similarity_pairs(pool)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let pairs = crate::db::queries::top_similar_file_pairs(pool, limit)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        value.insert(
+            "similarity".into(),
+            serde_json::json!({ "total": total, "pairs": pairs }),
+        );
+    }
+    if matches!(kind, "all" | "topics") {
+        let topics = crate::db::queries::load_cached_topics(pool, "global", limit)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        value.insert("topics".into(), serde_json::json!(topics));
+    }
+    if !matches!(kind, "all" | "similarity" | "topics") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "kind must be all, similarity, or topics".to_string(),
+        ));
+    }
+    Ok(Json(serde_json::Value::Object(value)))
+}
+
+async fn append_context_digest(
+    state: &ApiState,
+    project_id: Option<i32>,
+    cwd: &str,
+    output: &mut String,
+) {
+    let cfg = state.config.load().digest.clone();
+    if !cfg.enabled || !cfg.session_start {
+        return;
+    }
+    let Some(pool) = state.db.pool() else {
+        return;
+    };
+    let digest = crate::digest::compose_digest(pool, project_id, Some(&state.stats), &cfg).await;
+    if digest.is_empty() {
+        return;
+    }
+    let session_key = format!("session-start:{}", crate::sessions::prompt_sha256(cwd));
+    if crate::digest::maybe_emit(
+        pool,
+        &session_key,
+        crate::digest::DigestChannel::SessionStart,
+        project_id,
+        &cfg,
+        &digest,
+    )
+    .await
+    {
+        let block = digest.render_markdown(cfg.max_bytes);
+        if !block.is_empty() {
+            output.push('\n');
+            output.push_str(&block);
         }
     }
 }

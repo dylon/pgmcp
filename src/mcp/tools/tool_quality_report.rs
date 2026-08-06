@@ -99,7 +99,15 @@ pub async fn tool_quality_report(
     for job in refresh_jobs {
         crate::mcp::tools::tool_trigger_cron::tool_trigger_cron(
             ctx,
-            TriggerCronParams { job, project: None },
+            TriggerCronParams {
+                job,
+                project: None,
+                similarity_threshold: None,
+                similarity_top_k: None,
+                min_cluster_size: None,
+                num_clusters: None,
+                fuzziness: None,
+            },
         )
         .await?;
     }

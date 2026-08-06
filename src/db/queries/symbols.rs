@@ -8,6 +8,11 @@ use crate::parsing::resolution_kind::ResolutionKind;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
+/// Bump when resolver semantics change in a way that must be applied to rows
+/// whose source content did not change.  v2 makes the exact-in-file and
+/// exact-via-import tiers uniqueness-gated instead of arbitrary on duplicates.
+const SYMBOL_RESOLUTION_SIGNATURE: &str = "unique-exact-v2";
+
 // ============================================================================
 // Tier-0e — Symbol extraction (file_symbols + symbol_references)
 // ============================================================================
@@ -41,6 +46,13 @@ pub async fn list_files_for_symbol_extraction(
            AND language = ANY($2::text[])
            AND (
                  ($3::timestamptz IS NULL OR modified_at > $3)
+                 -- Content identity is the authoritative freshness signal.
+                 -- A checkout/restore can preserve or rewind mtime, leaving a
+                 -- changed indexed row below the project watermark.  Always
+                 -- re-list a successfully indexed file whose current hash no
+                 -- longer matches the hash its symbols were extracted from.
+                 OR (content_hash IS NOT NULL
+                     AND extracted_content_hash IS DISTINCT FROM content_hash)
                  -- Self-healing arm: always (re)list a file whose text is
                  -- recoverable from disk but was never successfully extracted,
                  -- regardless of the watermark. Without this an unchanged file
@@ -754,8 +766,8 @@ async fn run_resolution_phase(
 
 /// Per-project second pass — resolve `target_symbol_id` and `target_file_id`
 /// for any unresolved `symbol_references` rows by joining `target_raw` against
-/// `file_symbols.name` within the project. Multi-match by name picks one
-/// arbitrarily; the confidence score in downstream tools accounts for this.
+/// `file_symbols.name` within the project. Exact tiers require one candidate;
+/// ambiguous name-only references stay in the explicitly low-confidence tier.
 pub async fn resolve_symbol_reference_targets(
     pool: &PgPool,
     project_id: i32,
@@ -784,6 +796,34 @@ pub async fn resolve_symbol_reference_targets(
     // Each UPDATE is gated by `resolution_kind IS NULL` so the earlier-tier
     // assignments stick even when a later phase would also match.
 
+    // Resolver semantics are versioned independently from parser signatures.
+    // Re-grade every reference once after an upgrade; otherwise already-marked
+    // `exact_in_file` rows would retain the old arbitrary same-name target
+    // forever because every phase below intentionally touches only NULL rows.
+    let resolution_key = format!("symbol_resolution_signature:{project_id}");
+    let stored_resolution_signature: Option<String> =
+        sqlx::query_scalar("SELECT value FROM pgmcp_metadata WHERE key = $1")
+            .bind(&resolution_key)
+            .fetch_optional(pool)
+            .await?;
+    let resolver_changed =
+        stored_resolution_signature.as_deref() != Some(SYMBOL_RESOLUTION_SIGNATURE);
+    if resolver_changed {
+        sqlx::query(
+            "UPDATE symbol_references sr
+                SET target_file_id = NULL,
+                    target_symbol_id = NULL,
+                    target_path = NULL,
+                    resolution_kind = NULL,
+                    resolution_confidence = NULL
+              FROM indexed_files f
+             WHERE f.id = sr.source_file_id AND f.project_id = $1",
+        )
+        .bind(project_id)
+        .execute(pool)
+        .await?;
+    }
+
     // Cheap backlog guard: if the project has no unresolved references, skip the
     // whole pass — including phase 3's project-wide aggregation. This makes it
     // safe (and near-free, via the partial `idx_symbol_refs_unresolved` index
@@ -802,6 +842,16 @@ pub async fn resolve_symbol_reference_targets(
     .fetch_one(pool)
     .await?;
     if !has_unresolved {
+        if resolver_changed {
+            sqlx::query(
+                "INSERT INTO pgmcp_metadata (key, value) VALUES ($1, $2)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            )
+            .bind(&resolution_key)
+            .bind(SYMBOL_RESOLUTION_SIGNATURE)
+            .execute(pool)
+            .await?;
+        }
         return Ok(0);
     }
 
@@ -818,20 +868,31 @@ pub async fn resolve_symbol_reference_targets(
     // written here cannot drift from the `chk_symbol_refs_resolution_kind`
     // CHECK (built from the same enum in `v14_resolution_kind_vocab`).
     let phase1_sql = format!(
-        "UPDATE symbol_references sr
-         SET target_symbol_id = fs.id,
-             target_file_id = fs.file_id,
-             target_path = fs.scope_path,
+        "WITH cand AS (
+             SELECT sr.id AS ref_id, fs.id AS sym_id, fs.file_id AS sym_file,
+                    fs.scope_path AS sym_path,
+                    COUNT(*) OVER (PARTITION BY sr.id) AS n_cand
+             FROM symbol_references sr
+             JOIN file_symbols fs
+               ON fs.file_id = sr.source_file_id
+              AND sr.target_raw = fs.name
+             WHERE sr.resolution_kind IS NULL
+               AND EXISTS (
+                   SELECT 1 FROM indexed_files f
+                    WHERE f.id = sr.source_file_id AND f.project_id = $1
+               )
+         )
+         UPDATE symbol_references sr
+         SET target_symbol_id = c.sym_id,
+             target_file_id = c.sym_file,
+             target_path = c.sym_path,
              resolution_kind = '{kind}',
              resolution_confidence = {conf}
-         FROM file_symbols fs
-         WHERE fs.file_id = sr.source_file_id
-           AND sr.target_raw = fs.name
+         FROM cand c
+         WHERE c.ref_id = sr.id
+           AND c.n_cand = 1
            AND sr.resolution_kind IS NULL
-           AND EXISTS (
-               SELECT 1 FROM indexed_files f
-                WHERE f.id = sr.source_file_id AND f.project_id = $1
-           )",
+        ",
         kind = ResolutionKind::ExactInFile.as_db_str(),
         conf = ResolutionKind::ExactInFile.confidence(),
     );
@@ -849,25 +910,37 @@ pub async fn resolve_symbol_reference_targets(
     // correlation belongs in WHERE, not in the JOIN ON. See plan
     // ~/.claude/plans/pgmcp-is-already-partially-glittery-graham.md F2.
     let phase2_sql = format!(
-        "UPDATE symbol_references sr
-         SET target_symbol_id = fs.id,
-             target_file_id = fs.file_id,
-             target_path = fs.scope_path,
+        "WITH candidates AS (
+             SELECT DISTINCT sr.id AS ref_id, fs.id AS sym_id,
+                    fs.file_id AS sym_file, fs.scope_path AS sym_path
+             FROM symbol_references sr
+             JOIN file_symbols fs ON sr.target_raw = fs.name
+             JOIN indexed_files tgt_f ON tgt_f.id = fs.file_id
+             JOIN code_graph_edges e
+               ON e.target_file_id = fs.file_id
+              AND e.edge_type = 'import'
+             WHERE sr.resolution_kind IS NULL
+               AND tgt_f.project_id = $1
+               AND e.source_file_id = sr.source_file_id
+               AND EXISTS (
+                   SELECT 1 FROM indexed_files f
+                    WHERE f.id = sr.source_file_id AND f.project_id = $1
+               )
+         ), cand AS (
+             SELECT candidates.*,
+                    COUNT(*) OVER (PARTITION BY ref_id) AS n_cand
+             FROM candidates
+         )
+         UPDATE symbol_references sr
+         SET target_symbol_id = c.sym_id,
+             target_file_id = c.sym_file,
+             target_path = c.sym_path,
              resolution_kind = '{kind}',
              resolution_confidence = {conf}
-         FROM file_symbols fs
-         JOIN indexed_files tgt_f ON tgt_f.id = fs.file_id
-         JOIN code_graph_edges e
-           ON e.target_file_id = fs.file_id
-          AND e.edge_type = 'import'
-         WHERE sr.target_raw = fs.name
-           AND sr.resolution_kind IS NULL
-           AND tgt_f.project_id = $1
-           AND e.source_file_id = sr.source_file_id
-           AND EXISTS (
-               SELECT 1 FROM indexed_files f
-                WHERE f.id = sr.source_file_id AND f.project_id = $1
-           )",
+         FROM cand c
+         WHERE c.ref_id = sr.id
+           AND c.n_cand = 1
+           AND sr.resolution_kind IS NULL",
         kind = ResolutionKind::ExactViaImport.as_db_str(),
         conf = ResolutionKind::ExactViaImport.confidence(),
     );
@@ -1021,6 +1094,15 @@ pub async fn resolve_symbol_reference_targets(
         conf = ResolutionKind::Unresolved.confidence(),
     );
     let phase4 = run_resolution_phase(pool, project_id, &phase4_sql).await?;
+
+    sqlx::query(
+        "INSERT INTO pgmcp_metadata (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(&resolution_key)
+    .bind(SYMBOL_RESOLUTION_SIGNATURE)
+    .execute(pool)
+    .await?;
 
     Ok(phase1 + phase2 + phase25 + phase3 + phase37 + phase4)
 }

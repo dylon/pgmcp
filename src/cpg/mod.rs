@@ -26,6 +26,7 @@
 //! producing it is fixed (ADR-043 §4). Bump the signature whenever libcpg, its
 //! grammar, or [`build`] changes; the cache then invalidates once and re-warms.
 
+pub mod analysis;
 pub mod anchor;
 pub mod build;
 pub mod cache;
@@ -65,8 +66,8 @@ impl CpgService {
     /// Returns the CPG for `file_id`, building it (and caching the blob) on a
     /// miss and reusing the cached blob on a content-hash hit.
     ///
-    /// Returns `Ok(None)` when pgmcp has no CPG backend for the file's language
-    /// yet (only Rust is wired at bring-up); the caller surfaces a benign
+    /// Returns `Ok(None)` when pgmcp has no CPG backend for the file's language;
+    /// the caller surfaces a benign
     /// "no CPG for this language" message. Errors are reserved for genuine
     /// failures (unknown `file_id`, unrecoverable/stale source, build failure).
     pub async fn get(pool: &PgPool, file_id: i64) -> Result<Option<Cpg>, McpError> {
@@ -91,7 +92,7 @@ impl CpgService {
             tracing::warn!(
                 file_id,
                 language = %language,
-                "no CPG backend for this language yet; only Rust is wired at P7b bring-up"
+                "no libcpg Mode-A backend for this language"
             );
             return Ok(None);
         };
@@ -140,7 +141,7 @@ impl CpgService {
         }
 
         // Cache miss (or stale/corrupt): build fresh and upsert.
-        let graph = build::build_rust(&source)?;
+        let graph = build::build(&source, libcpg_lang)?;
         let blob = cache::serialize_cpg(&graph)?;
         let node_count = graph.node_count() as i32;
 
