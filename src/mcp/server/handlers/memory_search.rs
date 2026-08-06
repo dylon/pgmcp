@@ -474,4 +474,26 @@ extractor is disabled or `[memory.reflection] agent_enabled = false`."
         )
         .await
     }
+
+    #[tool(
+        description = "Explicitly record that a later session mandate supersedes an older mandate in the same project/history scope. Retains the original row, marks it superseded, and atomically records the direct A-supersedes-B link plus a required reason in the audit log. Idempotent for the same pair and reason."
+    )]
+    async fn supersede_session_mandate(
+        &self,
+        Parameters(params): Parameters<SupersedeSessionMandateParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "supersede_session_mandate",
+            30,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_session_mandates::tool_supersede_session_mandate(
+                self.ctx(),
+                params,
+            ),
+        )
+        .await
+    }
 }

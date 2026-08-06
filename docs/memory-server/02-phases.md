@@ -44,15 +44,18 @@ Three near-free improvements unblocked by the
   over `imperative || target` first; add a
   `mandate_embedding VECTOR(d)` column in Phase 2 once embeddings
   are upgraded.
-- **Mandate supersession.** `MandateStatus::Superseded` exists but no
-  code path sets it. Add a consolidation step in the existing
-  session observation pipeline: when a new mandate is inserted and
-  an active mandate exists with `lower(imperative)` Levenshtein ≤ 3,
-  mark the prior as `Superseded` and link via `source_mandate_id`.
-  No LLM needed.
+- **Mandate supersession.** Consolidate older active mandates across
+  session boundaries within one project/history scope. Automatic
+  consolidation is deliberately narrow: same polarity and
+  `lower(imperative)` Damerau–Levenshtein distance ≤ 3. Contradictory
+  rulings that are not lexically similar use the explicit
+  `supersede_session_mandate(A, B, reason)` tool. Both paths retain B,
+  mark it `superseded`, and atomically record the direct A→B link and
+  reason in the audit ledger. Resolved, different projects never share
+  history merely because their sessions report the same cwd.
 
-**Deliverables:** 2 MCP tools + 1 background hook. **No schema
-change.**
+**Deliverables:** 3 MCP tools + 1 observation-pipeline hook. **No
+schema change.**
 **Verification:** `scripts/verify.sh` + new integration tests in
 `pgmcp-testing/tests/memory_phase0.rs`.
 

@@ -24,7 +24,7 @@ use liblevenshtein::transducer::Transducer;
 use std::collections::HashMap;
 
 /// Mirror the helper logic in `sessions::mark_near_duplicate_superseded`:
-/// build the per-session DAWG + transducer over active mandates,
+/// build the scope-filtered DAWG + transducer over active mandates,
 /// query for terms within `max_distance` of the new imperative, and
 /// return the matched row ids.
 fn dedupe_candidates(

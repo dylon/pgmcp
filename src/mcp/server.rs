@@ -828,9 +828,10 @@ impl McpServer {
             "toolbox_get"                => toolbox_get(ToolboxGetParams) in tool_toolbox,
             "toolbox_list"               => toolbox_list(ToolboxListParams) in tool_toolbox,
             "toolbox_refresh"            => toolbox_refresh(ToolboxRefreshParams) in tool_toolbox,
-            // Session-level mandates — `promote_session_mandate` shares the `tool_session_mandates` module.
+            // Session-level mandates — the write tools share the `tool_session_mandates` module.
             "session_mandates"           => session_mandates(SessionMandatesParams),
             "promote_session_mandate"    => promote_session_mandate(PromoteSessionMandateParams) in tool_session_mandates,
+            "supersede_session_mandate"  => supersede_session_mandate(SupersedeSessionMandateParams) in tool_session_mandates,
             // Memory-server Phase 0 quick wins.
             "recall_prompts"             => recall_prompts(RecallPromptsParams),
             "search_mandates"            => search_mandates(SearchMandatesParams),

@@ -205,6 +205,47 @@ pub async fn tool_session_mandates(
     };
 
     let rendered = sessions::render_session_mandates_md(&mandates, 4096);
+    let mandate_ids: Vec<String> = mandates
+        .iter()
+        .map(|mandate| mandate.id.to_string())
+        .collect();
+    let supersessions: Vec<serde_json::Value> = if mandate_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as::<
+            _,
+            (
+                String,
+                Option<String>,
+                Option<String>,
+                chrono::DateTime<chrono::Utc>,
+            ),
+        >(
+            "SELECT target_id, after->>'superseded_by_mandate_id', reason, at
+               FROM webui_audit_log
+              WHERE action = 'mandate_update'
+                AND target_kind = 'session_mandate'
+                AND after->>'status' = 'superseded'
+                AND target_id = ANY($1)
+              ORDER BY at DESC, id DESC",
+        )
+        .bind(&mandate_ids)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| {
+            McpError::internal_error(format!("query supersession history failed: {error}"), None)
+        })?
+        .into_iter()
+        .map(|(superseded_id, superseding_id, reason, at)| {
+            json!({
+                "superseded_mandate_id": superseded_id,
+                "superseding_mandate_id": superseding_id,
+                "reason": reason,
+                "at": at,
+            })
+        })
+        .collect()
+    };
 
     json_result(json!({
         "session_id": session_id,
@@ -213,6 +254,7 @@ pub async fn tool_session_mandates(
         "limit": limit,
         "count": mandates.len(),
         "mandates": mandates,
+        "supersessions": supersessions,
         "rendered_markdown": rendered,
     }))
 }
@@ -314,6 +356,38 @@ pub async fn tool_promote_session_mandate(
         "scope": scope,
         "project_id": project_id,
         "wrote_file": written_path,
+    }))
+}
+
+pub async fn tool_supersede_session_mandate(
+    ctx: &SystemContext,
+    params: SupersedeSessionMandateParams,
+) -> Result<CallToolResult, McpError> {
+    ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
+    let pool = raw_pool(ctx)?;
+
+    let changed = sessions::supersede_mandate(
+        pool,
+        params.superseding_mandate_id,
+        params.superseded_mandate_id,
+        &params.reason,
+        "mcp:supersede_session_mandate",
+    )
+    .await
+    .map_err(|error| match error {
+        sqlx::Error::RowNotFound => {
+            McpError::invalid_params("one or both session mandate ids do not exist", None)
+        }
+        sqlx::Error::Protocol(message) => McpError::invalid_params(message, None),
+        other => McpError::internal_error(format!("supersede_mandate failed: {other}"), None),
+    })?;
+
+    json_result(json!({
+        "ok": true,
+        "changed": changed,
+        "superseding_mandate_id": params.superseding_mandate_id,
+        "superseded_mandate_id": params.superseded_mandate_id,
+        "reason": params.reason.trim(),
     }))
 }
 

@@ -148,22 +148,27 @@ facts_at, anchors).
     `polarity`, `scope`, and `project_id` filters. The same tool
     will gain a semantic mode after Phase 1 cutover adds a 1024d
     embedding column.
-  - **Mandate supersession**: `mark_near_duplicate_superseded` marks
-    active session mandates with `lower(imperative)` Levenshtein
-    ≤ 3 (same session, same polarity) as `'superseded'`. Wired into
-    `POST /api/session/observe` after `upsert_mandate` runs.
-    Requires `CREATE EXTENSION fuzzystrmatch` (added to migrations).
-    Counter: `pgmcp_memory_mandate_supersessions`.
+  - **Mandate supersession**: `mark_near_duplicate_superseded` uses
+    the in-process Damerau–Levenshtein transducer to retire older,
+    same-polarity near-duplicates across session boundaries within
+    one project/history scope. Project identity wins when both
+    sessions resolve; cwd is only the unresolved-project fallback.
+    `supersede_session_mandate` records non-lexical A→B rulings with
+    a required reason. Both paths retain the historical row and commit
+    its status, direct link, audit record, and realtime removal
+    atomically. Counter: `pgmcp_memory_mandate_supersessions`.
   - **Telemetry**: three new Prometheus counters
     (`pgmcp_memory_recall_prompts`,
     `pgmcp_memory_search_mandates`,
     `pgmcp_memory_mandate_supersessions`) and matching
     `AtomicU64` fields on `StatsTracker`.
-  - **Tests**: 8 new integration tests in
+  - **Tests**: 11 integration tests in
     `pgmcp-testing/tests/memory_phase0.rs` covering top-k vector
     search, session filtering, FTS match, polarity filter,
     invalid-polarity rejection, edit-distance dedupe (positive,
-    negative, and polarity-isolation cases). All pass.
+    negative, and polarity-isolation cases), same-scope cross-session
+    supersession, different-project isolation even at an equal cwd,
+    and explicit relationship history/idempotence.
   - **Verification gate**: `./scripts/verify.sh` green.
 - **Sub-step 3 (Phase 1 embedding upgrade):** ✅ shipped —
   - **Schema**: `file_chunks` and `session_prompts` gained

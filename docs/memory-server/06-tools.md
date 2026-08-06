@@ -36,6 +36,12 @@ PR that registers each tool in `src/mcp/server.rs`.
 - `search_mandates(query: string, polarity?: enum, scope?: enum, k=20)`
   — FTS over `durable_mandates.imperative || target` (text only
   until Phase 2 cutover; semantic after).
+- `supersede_session_mandate(superseding_mandate_id: i64,
+  superseded_mandate_id: i64, reason: string)` — record that a later
+  mandate supersedes an older mandate in the same project/history
+  scope. Retains the older row, requires a durable explanation, and
+  records the direct relationship atomically in the audit ledger.
+  Repeating the same relationship and reason is idempotent.
 
 ---
 

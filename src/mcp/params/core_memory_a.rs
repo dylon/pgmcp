@@ -282,7 +282,9 @@ pub struct SessionMandatesParams {
         description = "Working directory; returns mandates from any session matching this cwd."
     )]
     pub cwd: Option<String>,
-    #[schemars(description = "Status filter: 'active' (default), 'all', 'promoted', 'retired'.")]
+    #[schemars(
+        description = "Status filter: 'active' (default), 'all', 'promoted', 'retired', or 'superseded'."
+    )]
     pub status: Option<String>,
     #[schemars(description = "Max rows (1..=100, default 20).")]
     pub limit: Option<i32>,
@@ -308,6 +310,18 @@ pub struct PromoteSessionMandateParams {
         description = "Optional explicit file path to write to. If omitted, the handler picks CLAUDE.md / AGENTS.md per scope."
     )]
     pub target_file: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SupersedeSessionMandateParams {
+    #[schemars(description = "The later session_mandates.id whose ruling remains effective.")]
+    pub superseding_mandate_id: i64,
+    #[schemars(description = "The older active session_mandates.id to mark superseded.")]
+    pub superseded_mandate_id: i64,
+    #[schemars(
+        description = "Non-empty durable explanation of why the later mandate supersedes the earlier one (max 4096 bytes)."
+    )]
+    pub reason: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

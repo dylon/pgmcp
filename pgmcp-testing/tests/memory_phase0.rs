@@ -8,9 +8,9 @@
 //!   readers.
 //! - `search_mandates` MCP tool — full-text search over
 //!   `durable_mandates`, which previously had only a project-scope dump.
-//! - Mandate supersession — `mark_near_duplicate_superseded` marks active
-//!   mandates with `lower(imperative)` Levenshtein ≤ N as `superseded`,
-//!   keeping the active list scannable across reinforcements.
+//! - Mandate supersession — near-duplicates cross session boundaries within
+//!   one project/history scope, while explicit contradictory rulings retain a
+//!   direct superseding-mandate link and reason.
 //!
 //! Skips cleanly with `SKIPPED:` if no test DB is configured.
 
@@ -359,10 +359,9 @@ async fn mark_near_duplicate_superseded_collapses_edit_distance_3() {
     );
 
     // Now mark near-dups of b_id within distance 3.
-    let count =
-        sessions::mark_near_duplicate_superseded(pool, session_id, b_id, "never", "use unwraps", 3)
-            .await
-            .expect("mark_near_duplicate_superseded");
+    let count = sessions::mark_near_duplicate_superseded(pool, b_id, 3)
+        .await
+        .expect("mark_near_duplicate_superseded");
     assert!(count >= 1, "expected to mark ≥1 row, got {count}");
 
     // Verify a_id is now superseded and b_id is still active.
@@ -417,16 +416,9 @@ async fn mark_near_duplicate_superseded_ignores_distant_imperatives() {
         .await
         .expect("upsert b");
 
-    let count = sessions::mark_near_duplicate_superseded(
-        pool,
-        session_id,
-        b_id,
-        "never",
-        "skip integration tests",
-        3,
-    )
-    .await
-    .expect("mark_near_duplicate_superseded");
+    let count = sessions::mark_near_duplicate_superseded(pool, b_id, 3)
+        .await
+        .expect("mark_near_duplicate_superseded");
     assert_eq!(
         count, 0,
         "edit distance >> 3 should not be marked: marked {count}"
@@ -481,16 +473,9 @@ async fn mark_near_duplicate_respects_polarity_separation() {
 
     // Dedupe should not see the opposite-polarity row even though the text
     // matches exactly.
-    let count = sessions::mark_near_duplicate_superseded(
-        pool,
-        session_id,
-        prefer_id,
-        "prefer",
-        "use unwrap",
-        3,
-    )
-    .await
-    .expect("mark_near_duplicate_superseded");
+    let count = sessions::mark_near_duplicate_superseded(pool, prefer_id, 3)
+        .await
+        .expect("mark_near_duplicate_superseded");
     assert_eq!(count, 0, "polarity should isolate dedupe scope");
 
     let never_status: String =
@@ -502,5 +487,378 @@ async fn mark_near_duplicate_respects_polarity_separation() {
     assert_eq!(
         never_status, "active",
         "opposite-polarity row must remain untouched"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mark_near_duplicate_superseded_crosses_session_boundaries_in_one_scope() {
+    let db = require_test_db!();
+    let pool = db.pool();
+    let older_session = Uuid::new_v4();
+    let newer_session = Uuid::new_v4();
+    let cwd = "/ws/cross-session-dedupe";
+    sessions::upsert_session(pool, older_session, cwd, None)
+        .await
+        .expect("upsert older session");
+    sessions::upsert_session(pool, newer_session, cwd, None)
+        .await
+        .expect("upsert newer session");
+
+    let older_prompt = sessions::insert_prompt(
+        pool,
+        older_session,
+        "old wording",
+        &sessions::prompt_sha256("old wording"),
+        None,
+    )
+    .await
+    .expect("insert older prompt");
+    let newer_prompt = sessions::insert_prompt(
+        pool,
+        newer_session,
+        "new wording",
+        &sessions::prompt_sha256("new wording"),
+        None,
+    )
+    .await
+    .expect("insert newer prompt");
+
+    let old = sessions::ExtractedMandate {
+        polarity: MandatePolarity::Never,
+        imperative: "use recursive traversal".into(),
+        target: None,
+        cwd_prefix: None,
+        cue_tier: sessions::CueTier::A,
+        salience: 1.0,
+    };
+    let new = sessions::ExtractedMandate {
+        polarity: MandatePolarity::Never,
+        imperative: "use recursive traversals".into(),
+        target: None,
+        cwd_prefix: None,
+        cue_tier: sessions::CueTier::A,
+        salience: 1.0,
+    };
+    let old_id = sessions::upsert_mandate(pool, older_session, older_prompt, &old)
+        .await
+        .expect("insert older mandate");
+    let new_id = sessions::upsert_mandate(pool, newer_session, newer_prompt, &new)
+        .await
+        .expect("insert newer mandate");
+
+    assert_eq!(
+        sessions::mark_near_duplicate_superseded(pool, new_id, 3)
+            .await
+            .expect("cross-session dedupe"),
+        1
+    );
+    let old_status: String =
+        sqlx::query_scalar("SELECT status FROM session_mandates WHERE id = $1")
+            .bind(old_id)
+            .fetch_one(pool)
+            .await
+            .expect("older status");
+    assert_eq!(old_status, "superseded");
+
+    let audit: (String, String) = sqlx::query_as(
+        "SELECT reason, after->>'superseded_by_mandate_id'
+           FROM webui_audit_log
+          WHERE target_kind = 'session_mandate' AND target_id = $1
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(old_id.to_string())
+    .fetch_one(pool)
+    .await
+    .expect("supersession audit");
+    assert!(audit.0.contains("near-duplicate"));
+    assert_eq!(audit.1, new_id.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn supersession_does_not_cross_resolved_project_boundaries_with_the_same_cwd() {
+    let db = require_test_db!();
+    let pool = db.pool();
+    let discriminator = Uuid::new_v4();
+    let shared_cwd = format!("/ws/shared-checkout-{discriminator}");
+    let older_project_path = format!("/ws/supersession-project-a-{discriminator}");
+    let newer_project_path = format!("/ws/supersession-project-b-{discriminator}");
+
+    let older_project_id: i32 = sqlx::query_scalar(
+        "INSERT INTO projects (workspace_path, path, name)
+         VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind("/ws")
+    .bind(&older_project_path)
+    .bind(format!("supersession-project-a-{discriminator}"))
+    .fetch_one(pool)
+    .await
+    .expect("insert older project");
+    let newer_project_id: i32 = sqlx::query_scalar(
+        "INSERT INTO projects (workspace_path, path, name)
+         VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind("/ws")
+    .bind(&newer_project_path)
+    .bind(format!("supersession-project-b-{discriminator}"))
+    .fetch_one(pool)
+    .await
+    .expect("insert newer project");
+
+    let older_session = Uuid::new_v4();
+    let newer_session = Uuid::new_v4();
+    sessions::upsert_session(pool, older_session, &shared_cwd, Some(older_project_id))
+        .await
+        .expect("upsert older-project session");
+    sessions::upsert_session(pool, newer_session, &shared_cwd, Some(newer_project_id))
+        .await
+        .expect("upsert newer-project session");
+
+    let older_prompt = sessions::insert_prompt(
+        pool,
+        older_session,
+        "older project wording",
+        &sessions::prompt_sha256("older project wording"),
+        None,
+    )
+    .await
+    .expect("insert older-project prompt");
+    let newer_prompt = sessions::insert_prompt(
+        pool,
+        newer_session,
+        "newer project wording",
+        &sessions::prompt_sha256("newer project wording"),
+        None,
+    )
+    .await
+    .expect("insert newer-project prompt");
+    let old = sessions::ExtractedMandate {
+        polarity: MandatePolarity::Never,
+        imperative: "use recursive traversal".into(),
+        target: None,
+        cwd_prefix: None,
+        cue_tier: sessions::CueTier::A,
+        salience: 1.0,
+    };
+    let new = sessions::ExtractedMandate {
+        polarity: MandatePolarity::Never,
+        imperative: "use recursive traversals".into(),
+        target: None,
+        cwd_prefix: None,
+        cue_tier: sessions::CueTier::A,
+        salience: 1.0,
+    };
+    let old_id = sessions::upsert_mandate(pool, older_session, older_prompt, &old)
+        .await
+        .expect("insert older-project mandate");
+    let new_id = sessions::upsert_mandate(pool, newer_session, newer_prompt, &new)
+        .await
+        .expect("insert newer-project mandate");
+
+    assert_eq!(
+        sessions::mark_near_duplicate_superseded(pool, new_id, 3)
+            .await
+            .expect("cross-project near-duplicate scan"),
+        0,
+        "a shared cwd must not merge mandates when both project ids resolve and differ"
+    );
+    let explicit_error =
+        sessions::supersede_mandate(pool, new_id, old_id, "must stay isolated", "test")
+            .await
+            .expect_err("explicit supersession must enforce the same project boundary");
+    assert!(
+        matches!(
+            &explicit_error,
+            sqlx::Error::Protocol(message)
+                if message.contains("same project/history scope")
+        ),
+        "unexpected cross-project error: {explicit_error}"
+    );
+
+    let old_status: String =
+        sqlx::query_scalar("SELECT status FROM session_mandates WHERE id = $1")
+            .bind(old_id)
+            .fetch_one(pool)
+            .await
+            .expect("older-project status");
+    assert_eq!(
+        old_status, "active",
+        "cross-project history must remain untouched"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_supersession_records_direct_link_and_reason_without_deleting_history() {
+    let db = require_test_db!();
+    let pool = db.pool();
+    let older_session = Uuid::new_v4();
+    let newer_session = Uuid::new_v4();
+    let cwd = "/ws/explicit-supersession";
+    sessions::upsert_session(pool, older_session, cwd, None)
+        .await
+        .expect("upsert older session");
+    sessions::upsert_session(pool, newer_session, cwd, None)
+        .await
+        .expect("upsert newer session");
+
+    let older_prompt = sessions::insert_prompt(
+        pool,
+        older_session,
+        "keep limits optional",
+        &sessions::prompt_sha256("keep limits optional"),
+        None,
+    )
+    .await
+    .expect("insert older prompt");
+    let newer_prompt = sessions::insert_prompt(
+        pool,
+        newer_session,
+        "remove artificial limits",
+        &sessions::prompt_sha256("remove artificial limits"),
+        None,
+    )
+    .await
+    .expect("insert newer prompt");
+    let older = sessions::ExtractedMandate {
+        polarity: MandatePolarity::Prefer,
+        imperative: "keep recursion limits optional".into(),
+        target: None,
+        cwd_prefix: None,
+        cue_tier: sessions::CueTier::A,
+        salience: 1.0,
+    };
+    let newer = sessions::ExtractedMandate {
+        polarity: MandatePolarity::Never,
+        imperative: "retain artificial traversal depth limits".into(),
+        target: None,
+        cwd_prefix: None,
+        cue_tier: sessions::CueTier::A,
+        salience: 1.0,
+    };
+    let older_id = sessions::upsert_mandate(pool, older_session, older_prompt, &older)
+        .await
+        .expect("insert older mandate");
+    let newer_id = sessions::upsert_mandate(pool, newer_session, newer_prompt, &newer)
+        .await
+        .expect("insert newer mandate");
+    let reason = "The later ruling removes artificial traversal limits outright.";
+
+    let server = server_with_pool(pool.clone());
+    let first = server
+        .call_tool_cli(
+            "supersede_session_mandate",
+            serde_json::json!({
+                "superseding_mandate_id": newer_id,
+                "superseded_mandate_id": older_id,
+                "reason": reason,
+            }),
+        )
+        .await
+        .expect("explicit supersession tool call");
+    let first_body = extract_json(&first);
+    assert!(
+        first_body.get("changed").and_then(Value::as_bool) == Some(true),
+        "first supersession must change the target: {first_body}"
+    );
+    let repeated = server
+        .call_tool_cli(
+            "supersede_session_mandate",
+            serde_json::json!({
+                "superseding_mandate_id": newer_id,
+                "superseded_mandate_id": older_id,
+                "reason": reason,
+            }),
+        )
+        .await
+        .expect("idempotent supersession tool call");
+    let repeated_body = extract_json(&repeated);
+    assert!(
+        repeated_body.get("changed").and_then(Value::as_bool) == Some(false),
+        "same relation and reason must be idempotent: {repeated_body}"
+    );
+
+    let retained: (String, String) =
+        sqlx::query_as("SELECT imperative, status FROM session_mandates WHERE id = $1")
+            .bind(older_id)
+            .fetch_one(pool)
+            .await
+            .expect("superseded row remains");
+    assert_eq!(retained.0, older.imperative);
+    assert_eq!(retained.1, "superseded");
+
+    let audit: (String, String) = sqlx::query_as(
+        "SELECT reason, after->>'superseded_by_mandate_id'
+           FROM webui_audit_log
+          WHERE target_kind = 'session_mandate' AND target_id = $1
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(older_id.to_string())
+    .fetch_one(pool)
+    .await
+    .expect("explicit supersession audit");
+    assert_eq!(audit.0, reason);
+    assert_eq!(audit.1, newer_id.to_string());
+
+    // Idempotency is historical, not conditional on the superseding mandate
+    // remaining current forever. Retire it with a third mandate, then replay
+    // the original relationship and require the same no-op result.
+    let latest_session = Uuid::new_v4();
+    sessions::upsert_session(pool, latest_session, cwd, None)
+        .await
+        .expect("upsert latest session");
+    let latest_prompt = sessions::insert_prompt(
+        pool,
+        latest_session,
+        "replace the intermediate ruling",
+        &sessions::prompt_sha256("replace the intermediate ruling"),
+        None,
+    )
+    .await
+    .expect("insert latest prompt");
+    let latest = sessions::ExtractedMandate {
+        polarity: MandatePolarity::Always,
+        imperative: "derive traversal limits from available resources".into(),
+        target: None,
+        cwd_prefix: None,
+        cue_tier: sessions::CueTier::A,
+        salience: 1.0,
+    };
+    let latest_id = sessions::upsert_mandate(pool, latest_session, latest_prompt, &latest)
+        .await
+        .expect("insert latest mandate");
+    assert!(
+        sessions::supersede_mandate(
+            pool,
+            latest_id,
+            newer_id,
+            "A still later ruling replaces the intermediate mandate.",
+            "test",
+        )
+        .await
+        .expect("supersede the original keeper")
+    );
+
+    let historical_replay = sessions::supersede_mandate(pool, newer_id, older_id, reason, "test")
+        .await
+        .expect("historical idempotent replay");
+    assert!(
+        !historical_replay,
+        "an exact historical replay must remain idempotent after its keeper is superseded"
+    );
+    let original_relation_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*)
+           FROM webui_audit_log
+          WHERE action = 'mandate_update'
+            AND target_kind = 'session_mandate'
+            AND target_id = $1
+            AND after->>'superseded_by_mandate_id' = $2",
+    )
+    .bind(older_id.to_string())
+    .bind(newer_id.to_string())
+    .fetch_one(pool)
+    .await
+    .expect("count original relation audits");
+    assert_eq!(
+        original_relation_audits, 1,
+        "idempotent replays must not duplicate audit history"
     );
 }

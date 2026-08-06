@@ -1138,75 +1138,151 @@ pub async fn upsert_mandate(
     Ok(id)
 }
 
-/// Memory-server Phase 0: mark active session-mandate near-duplicates of the
-/// newly upserted mandate as `Superseded` and link them via
-/// `source_mandate_id`.
+/// One mandate together with the session scope needed to compare it with
+/// mandates recorded in other sessions.
+#[derive(Debug, sqlx::FromRow)]
+struct SupersessionCandidate {
+    id: i64,
+    session_id: Uuid,
+    polarity: String,
+    imperative: String,
+    status: String,
+    last_reinforced_at: DateTime<Utc>,
+    project_id: Option<i32>,
+    session_cwd: String,
+}
+
+fn is_later_than(left: &SupersessionCandidate, right: &SupersessionCandidate) -> bool {
+    (left.last_reinforced_at, left.id) > (right.last_reinforced_at, right.id)
+}
+
+fn shares_mandate_scope(left: &SupersessionCandidate, right: &SupersessionCandidate) -> bool {
+    match (left.project_id, right.project_id) {
+        (Some(left_project), Some(right_project)) => left_project == right_project,
+        _ => left.session_cwd == right.session_cwd,
+    }
+}
+
+async fn audit_supersession(
+    tx: &mut Transaction<'_, Postgres>,
+    target: &SupersessionCandidate,
+    keeper: &SupersessionCandidate,
+    reason: &str,
+    actor: &str,
+) -> Result<(), sqlx::Error> {
+    crate::api::audit::audit_write_tx(
+        tx,
+        &crate::api::audit::AuditEntry {
+            actor: actor.to_string(),
+            action: crate::api::audit::AuditAction::MandateUpdate,
+            target_kind: Some("session_mandate".to_string()),
+            target_id: Some(target.id.to_string()),
+            request_ip: None,
+            before: Some(serde_json::json!({
+                "id": target.id,
+                "session_id": target.session_id,
+                "status": target.status,
+                "polarity": target.polarity,
+                "imperative": target.imperative,
+            })),
+            after: Some(serde_json::json!({
+                "id": target.id,
+                "status": "superseded",
+                "superseded_by_mandate_id": keeper.id,
+                "superseded_by_session_id": keeper.session_id,
+            })),
+            reason: Some(reason.to_string()),
+            ok: true,
+            error: None,
+        },
+    )
+    .await
+}
+
+/// Mark active near-duplicates of a newly upserted mandate as `superseded`
+/// across the current project's session history.
 ///
-/// Near-duplicate = same `session_id` and `polarity`, different `lower(imperative)`
-/// (the exact match path is already handled by the UNIQUE constraint in
-/// `upsert_mandate`), with Damerau-Levenshtein distance ≤ `max_distance` on
-/// the lowercased imperatives. The dedup runs in-process via a
-/// `liblevenshtein::Transducer` over a `DynamicDawgChar` built from the
-/// session's current active imperatives — no Postgres extension required
-/// (the legacy `fuzzystrmatch` path is gone, see the integration plan
-/// `~/.claude/plans/pgmcp-is-already-partially-glittery-graham.md` Phase 3).
+/// The keeper row identifies the scope. Candidates are active, older mandates
+/// with the same polarity from any session in the same project; exact-cwd
+/// equality is the fallback for sessions whose project could not be resolved.
+/// Exact lower-cased duplicates are included across sessions (the UNIQUE
+/// constraint only deduplicates within one session). Approximate matching uses
+/// Damerau-Levenshtein distance ≤ `max_distance` over lower-cased imperatives.
 ///
-/// `max_distance` should be small (default 3): we are de-duplicating
-/// near-identical phrasings ("use rust" vs "use Rust", "use_rust"), not
-/// merging semantically distinct mandates. Cross-imperative pairs that
-/// happen to have a small edit distance but mean different things would
-/// be a false positive — accept this for Phase 0; Phase 4 will replace
-/// the regex+Levenshtein pipeline with the LLM extractor entirely.
-///
-/// Returns the number of rows marked superseded.
+/// The historical row is retained. Its direct superseding-mandate link and the
+/// inferred reason are committed to `webui_audit_log` atomically with the
+/// status change.
 pub async fn mark_near_duplicate_superseded(
     pool: &PgPool,
-    session_id: Uuid,
     keeper_id: i64,
-    polarity: &str,
-    imperative: &str,
     max_distance: i32,
 ) -> Result<u64, sqlx::Error> {
     use libdictenstein::dynamic_dawg::char::DynamicDawgChar;
     use liblevenshtein::transducer::Transducer;
 
-    // 1. Pull candidate active mandates for the same session + polarity.
-    //    Exact-case-insensitive duplicates are excluded server-side
-    //    (`lower(imperative) <> lower($4)`); approximate matches are
-    //    selected in-process via the Levenshtein transducer.
-    let rows: Vec<(i64, String)> = sqlx::query_as::<_, (i64, String)>(
-        "SELECT id, imperative FROM session_mandates
-          WHERE session_id = $1
-            AND status = 'active'
-            AND id <> $2
-            AND polarity = $3
-            AND lower(imperative) <> lower($4)",
+    let mut tx = pool.begin().await?;
+    let keeper = sqlx::query_as::<_, SupersessionCandidate>(
+        "SELECT m.id, m.session_id, m.polarity, m.imperative, m.status,
+                m.last_reinforced_at, s.project_id, s.cwd AS session_cwd
+           FROM session_mandates m
+           JOIN sessions s ON s.id = m.session_id
+          WHERE m.id = $1
+          FOR UPDATE OF m",
     )
-    .bind(session_id)
     .bind(keeper_id)
-    .bind(polarity)
-    .bind(imperative)
-    .fetch_all(pool)
+    .fetch_one(&mut *tx)
     .await?;
+    if keeper.status != "active" {
+        return Err(sqlx::Error::Protocol(
+            "near-duplicate keeper mandate must be active".to_string(),
+        ));
+    }
 
+    // The timestamp/id tuple is a total recency order even when PostgreSQL
+    // assigns two statements the same microsecond timestamp.
+    let rows = sqlx::query_as::<_, SupersessionCandidate>(
+        "SELECT m.id, m.session_id, m.polarity, m.imperative, m.status,
+                m.last_reinforced_at, s.project_id, s.cwd AS session_cwd
+           FROM session_mandates m
+           JOIN sessions s ON s.id = m.session_id
+          WHERE m.status = 'active'
+            AND m.id <> $1
+            AND m.polarity = $2
+            AND (
+                ($3::integer IS NOT NULL AND s.project_id = $3)
+                OR (($3::integer IS NULL OR s.project_id IS NULL) AND s.cwd = $4)
+            )
+            AND (
+                m.last_reinforced_at < $5
+                OR (m.last_reinforced_at = $5 AND m.id < $1)
+            )
+          FOR UPDATE OF m",
+    )
+    .bind(keeper.id)
+    .bind(&keeper.polarity)
+    .bind(keeper.project_id)
+    .bind(&keeper.session_cwd)
+    .bind(keeper.last_reinforced_at)
+    .fetch_all(&mut *tx)
+    .await?;
     if rows.is_empty() {
+        tx.commit().await?;
         return Ok(0);
     }
 
-    // 2. Build a `DynamicDawgChar` keyed by lowercase imperative; remember
-    //    each term's row ids so the transducer match can be mapped back.
     let mut id_index: std::collections::HashMap<String, Vec<i64>> =
         std::collections::HashMap::with_capacity(rows.len());
-    for (id, imp) in &rows {
-        id_index.entry(imp.to_lowercase()).or_default().push(*id);
+    for row in &rows {
+        id_index
+            .entry(row.imperative.to_lowercase())
+            .or_default()
+            .push(row.id);
     }
     let terms: Vec<&str> = id_index.keys().map(|s| s.as_str()).collect();
     let dict: DynamicDawgChar<()> = DynamicDawgChar::from_terms(terms);
     let transducer = Transducer::with_transposition(dict);
 
-    // 3. Query the transducer for terms within `max_distance` of the new
-    //    imperative; collect the row ids of all near-duplicate mandates.
-    let new_lower = imperative.to_lowercase();
+    let new_lower = keeper.imperative.to_lowercase();
     let max = max_distance.max(0) as usize;
     let mut superseded_ids: Vec<i64> = Vec::new();
     for candidate in transducer.query_with_distance(&new_lower, max) {
@@ -1214,21 +1290,170 @@ pub async fn mark_near_duplicate_superseded(
             superseded_ids.extend(ids.iter().copied());
         }
     }
-
     if superseded_ids.is_empty() {
+        tx.commit().await?;
         return Ok(0);
     }
+    superseded_ids.sort_unstable();
+    superseded_ids.dedup();
 
-    // 4. Single bulk UPDATE.
     let result = sqlx::query(
         "UPDATE session_mandates
             SET status = 'superseded'
-          WHERE id = ANY($1)",
+          WHERE id = ANY($1) AND status = 'active'",
     )
     .bind(&superseded_ids)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+
+    let reason = format!(
+        "automatically superseded by later near-duplicate mandate {} in the same project/history scope (Damerau-Levenshtein distance <= {})",
+        keeper.id, max
+    );
+    for target in rows
+        .iter()
+        .filter(|row| superseded_ids.binary_search(&row.id).is_ok())
+    {
+        audit_supersession(&mut tx, target, &keeper, &reason, "system:session-observe").await?;
+        crate::realtime::emit_in_tx(
+            &mut tx,
+            &crate::realtime::RealtimeEvent::mandate_delete(
+                target.id,
+                &target.polarity,
+                &target.imperative,
+            ),
+        )
+        .await?;
+    }
+    tx.commit().await?;
     Ok(result.rows_affected())
+}
+
+/// Explicitly record that a later mandate supersedes an earlier mandate.
+///
+/// This is the non-lexical complement to [`mark_near_duplicate_superseded`]:
+/// contradictory rulings often share no useful edit distance. The original row
+/// is retained as evidence, while `webui_audit_log` stores the direct
+/// `superseded_by_mandate_id` link and the operator's reason atomically with the
+/// status change.
+pub async fn supersede_mandate(
+    pool: &PgPool,
+    superseding_mandate_id: i64,
+    superseded_mandate_id: i64,
+    reason: &str,
+    actor: &str,
+) -> Result<bool, sqlx::Error> {
+    let reason = reason.trim();
+    if superseding_mandate_id <= 0
+        || superseded_mandate_id <= 0
+        || superseding_mandate_id == superseded_mandate_id
+    {
+        return Err(sqlx::Error::Protocol(
+            "superseding and superseded mandate ids must be distinct positive integers".to_string(),
+        ));
+    }
+    if reason.is_empty() {
+        return Err(sqlx::Error::Protocol(
+            "supersession reason must not be blank".to_string(),
+        ));
+    }
+    if reason.len() > 4096 {
+        return Err(sqlx::Error::Protocol(
+            "supersession reason must be at most 4096 bytes".to_string(),
+        ));
+    }
+
+    let mut tx = pool.begin().await?;
+    // Lock both rows in one deterministic id order. Two concurrent, opposing
+    // requests must not deadlock by each locking its keeper before the other's
+    // target; recency validation below rejects the semantically impossible
+    // direction after the lock set is acquired.
+    let mandate_ids = vec![superseding_mandate_id, superseded_mandate_id];
+    let candidates = sqlx::query_as::<_, SupersessionCandidate>(
+        "SELECT m.id, m.session_id, m.polarity, m.imperative, m.status,
+                m.last_reinforced_at, s.project_id, s.cwd AS session_cwd
+           FROM session_mandates m
+           JOIN sessions s ON s.id = m.session_id
+          WHERE m.id = ANY($1)
+          ORDER BY m.id
+          FOR UPDATE OF m",
+    )
+    .bind(&mandate_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut keeper = None;
+    let mut target = None;
+    for candidate in candidates {
+        if candidate.id == superseding_mandate_id {
+            keeper = Some(candidate);
+        } else if candidate.id == superseded_mandate_id {
+            target = Some(candidate);
+        }
+    }
+    let keeper = keeper.ok_or(sqlx::Error::RowNotFound)?;
+    let target = target.ok_or(sqlx::Error::RowNotFound)?;
+
+    if target.status == "superseded" {
+        let prior_reason: Option<String> = sqlx::query_scalar(
+            "SELECT COALESCE(reason, '')
+               FROM webui_audit_log
+              WHERE action = 'mandate_update'
+                AND target_kind = 'session_mandate'
+                AND target_id = $1
+                AND after->>'status' = 'superseded'
+                AND after->>'superseded_by_mandate_id' = $2
+              ORDER BY id DESC
+              LIMIT 1",
+        )
+        .bind(target.id.to_string())
+        .bind(keeper.id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if prior_reason.as_deref() == Some(reason) {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        return Err(sqlx::Error::Protocol(
+            "target mandate is already superseded by a different relation or reason".to_string(),
+        ));
+    }
+    if !matches!(keeper.status.as_str(), "active" | "promoted") {
+        return Err(sqlx::Error::Protocol(
+            "superseding mandate must be active or promoted".to_string(),
+        ));
+    }
+    if !shares_mandate_scope(&keeper, &target) {
+        return Err(sqlx::Error::Protocol(
+            "mandates do not belong to the same project/history scope".to_string(),
+        ));
+    }
+    if !is_later_than(&keeper, &target) {
+        return Err(sqlx::Error::Protocol(
+            "superseding mandate must be later than the mandate it supersedes".to_string(),
+        ));
+    }
+    if target.status != "active" {
+        return Err(sqlx::Error::Protocol(
+            "only an active mandate can be superseded".to_string(),
+        ));
+    }
+
+    sqlx::query("UPDATE session_mandates SET status = 'superseded' WHERE id = $1")
+        .bind(target.id)
+        .execute(&mut *tx)
+        .await?;
+    audit_supersession(&mut tx, &target, &keeper, reason, actor).await?;
+    crate::realtime::emit_in_tx(
+        &mut tx,
+        &crate::realtime::RealtimeEvent::mandate_delete(
+            target.id,
+            &target.polarity,
+            &target.imperative,
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn list_active_mandates(

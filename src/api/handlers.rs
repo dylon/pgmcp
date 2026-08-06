@@ -1058,16 +1058,7 @@ pub async fn session_observe(
                 // Phase 0: mark active near-duplicates (Levenshtein ≤ 3 on
                 // `lower(imperative)`) as Superseded so the active list stays
                 // scannable. Survives `upsert_mandate`'s exact-match dedupe.
-                match crate::sessions::mark_near_duplicate_superseded(
-                    pool,
-                    req.session_id,
-                    keeper_id,
-                    m.polarity.as_str(),
-                    &m.imperative,
-                    3,
-                )
-                .await
-                {
+                match crate::sessions::mark_near_duplicate_superseded(pool, keeper_id, 3).await {
                     Ok(count) if count > 0 => {
                         state
                             .stats

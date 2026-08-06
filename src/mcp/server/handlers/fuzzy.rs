@@ -15,7 +15,9 @@ use rmcp::{ErrorData as McpError, RoleServer};
 
 #[rmcp::tool_router(router = router_fuzzy, vis = "pub(crate)")]
 impl McpServer {
-    #[tool(description = "Read the persisted dendrogram-topic-hierarchy for a project (Phase 7).")]
+    #[tool(
+        description = "Read the persisted dendrogram topic hierarchy for a project, including parent/child links, levels, keywords, descriptions, document counts, and coherence. Centroid vectors are intentionally omitted from the response."
+    )]
     async fn dendrogram_topic_hierarchy(
         &self,
         Parameters(params): Parameters<DendrogramTopicHierarchyParams>,
