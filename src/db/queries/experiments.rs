@@ -345,6 +345,7 @@ pub struct RecordExperimentMeasurement<'a> {
     pub metric_name: &'a str,
     pub samples: &'a [f64],
     pub unit_keys: Option<&'a [String]>,
+    pub dimensions: Option<&'a [serde_json::Value]>,
     pub is_warmup: bool,
 }
 
@@ -362,6 +363,32 @@ pub async fn record_experiment_measurement(
     pool: &PgPool,
     r: RecordExperimentMeasurement<'_>,
 ) -> Result<RecordedExperimentMeasurement, sqlx::Error> {
+    if r.unit_keys
+        .is_some_and(|keys| keys.len() != r.samples.len())
+    {
+        return Err(sqlx::Error::Protocol(
+            "unit_keys length must equal samples length".to_string(),
+        ));
+    }
+    if r.dimensions
+        .is_some_and(|dimensions| dimensions.len() != r.samples.len())
+    {
+        return Err(sqlx::Error::Protocol(
+            "dimensions length must equal samples length".to_string(),
+        ));
+    }
+    if r.samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(sqlx::Error::Protocol(
+            "experiment samples must be finite".to_string(),
+        ));
+    }
+    if r.dimensions
+        .is_some_and(|dimensions| dimensions.iter().any(|value| !value.is_object()))
+    {
+        return Err(sqlx::Error::Protocol(
+            "every experiment sample dimension must be a JSON object".to_string(),
+        ));
+    }
     let mut tx = pool.begin().await?;
     let res = async {
         let (lock_a, lock_b) =
@@ -433,14 +460,21 @@ pub async fn record_experiment_measurement(
             Some(k) => k.iter().map(|s| Some(s.clone())).collect(),
             None => vec![None; r.samples.len()],
         };
+        let dimensions = match r.dimensions {
+            Some(values) => values
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>(),
+            None => vec!["{}".to_string(); r.samples.len()],
+        };
         let inserted_samples = if r.samples.is_empty() {
             0
         } else {
             sqlx::query(
                 "INSERT INTO experiment_samples
-                    (run_id, arm, metric_name, replicate_index, value, unit_key, is_warmup)
-                 SELECT $1, $2, $3, t.idx, t.val, t.uk, $7
-                 FROM UNNEST($4::int[], $5::double precision[], $6::text[]) AS t(idx, val, uk)",
+                    (run_id, arm, metric_name, replicate_index, value, unit_key, is_warmup, dimensions)
+                 SELECT $1, $2, $3, t.idx, t.val, t.uk, $7, t.dim::jsonb
+                 FROM UNNEST($4::int[], $5::double precision[], $6::text[], $8::text[]) AS t(idx, val, uk, dim)",
             )
             .bind(run_id)
             .bind(r.arm_label)
@@ -449,6 +483,7 @@ pub async fn record_experiment_measurement(
             .bind(&values)
             .bind(&keys)
             .bind(r.is_warmup)
+            .bind(&dimensions)
             .execute(&mut *tx)
             .await?
             .rows_affected()

@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 use dashmap::DashMap;
 use tracing::{debug, error, info, warn};
 
@@ -131,6 +131,91 @@ pub struct QueryEmbedResult {
     pub colbert: Vec<Option<Vec<Vec<f32>>>>,
 }
 
+/// User-visible state of the optional embedding capability.  The daemon's
+/// database-backed features can be healthy while this capability is warming,
+/// retrying, or unavailable (for example after a CUDA driver mismatch).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EmbedderHealthSnapshot {
+    pub status: &'static str,
+    pub ready_workers: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_retry_epoch_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct EmbedderFailure {
+    message: String,
+    next_retry_epoch_ms: u64,
+    circuit_open: bool,
+}
+
+#[derive(Debug, Default)]
+struct EmbedderAvailability {
+    failure: Mutex<Option<EmbedderFailure>>,
+}
+
+impl EmbedderAvailability {
+    fn record_failure(
+        &self,
+        error: &PgmcpError,
+        retry_after: std::time::Duration,
+        circuit_open: bool,
+    ) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let retry_ms = retry_after.as_millis().min(u128::from(u64::MAX)) as u64;
+        if let Ok(mut failure) = self.failure.lock() {
+            *failure = Some(EmbedderFailure {
+                message: error.to_string(),
+                next_retry_epoch_ms: now_ms.saturating_add(retry_ms),
+                circuit_open,
+            });
+        }
+    }
+
+    fn clear_failure(&self) {
+        if let Ok(mut failure) = self.failure.lock() {
+            *failure = None;
+        }
+    }
+
+    fn snapshot(&self, ready_workers: u64) -> EmbedderHealthSnapshot {
+        if ready_workers > 0 {
+            return EmbedderHealthSnapshot {
+                status: "ready",
+                ready_workers,
+                last_error: None,
+                next_retry_epoch_ms: None,
+            };
+        }
+
+        let failure = self.failure.lock().ok().and_then(|f| f.clone());
+        match failure {
+            Some(failure) => EmbedderHealthSnapshot {
+                status: if failure.circuit_open {
+                    "circuit_open"
+                } else {
+                    "retrying"
+                },
+                ready_workers,
+                last_error: Some(failure.message),
+                next_retry_epoch_ms: Some(failure.next_retry_epoch_ms),
+            },
+            None => EmbedderHealthSnapshot {
+                status: "warming",
+                ready_workers,
+                last_error: None,
+                next_retry_epoch_ms: None,
+            },
+        }
+    }
+}
+
 /// Cloneable handle for submitting query-time embedding requests.
 /// Routes through the embed pool's priority query channel.
 #[derive(Clone)]
@@ -140,13 +225,13 @@ pub struct QueryEmbedder {
     /// `embed_workers_alive` — the count of workers that have finished loading
     /// their model and are in their serve loop.
     stats: Arc<StatsTracker>,
+    availability: Arc<EmbedderAvailability>,
 }
 
 impl QueryEmbedder {
     /// True once at least one pool worker has finished loading its model and is
     /// serving — so a query is embedded promptly rather than parked in the
-    /// bounded query channel until a worker warms up. Backs the daemon's
-    /// serving-readiness gate (`/health` 200; `/api/search` 503-until-ready).
+    /// bounded query channel until a worker warms up.
     pub fn is_ready(&self) -> bool {
         self.ready_workers() >= 1
     }
@@ -156,8 +241,29 @@ impl QueryEmbedder {
         self.stats.embed_workers_alive.load(Ordering::Acquire)
     }
 
-    /// Embed a single query string. Returns the dense embedding vector.
-    /// Blocks until a pool worker processes the request.
+    /// Capability-specific health, including the most recent model-load error
+    /// and the next automatic recovery attempt. This is deliberately separate
+    /// from whole-daemon readiness.
+    pub fn health(&self) -> EmbedderHealthSnapshot {
+        self.availability.snapshot(self.ready_workers())
+    }
+
+    fn require_ready(&self) -> Result<()> {
+        if self.is_ready() {
+            return Ok(());
+        }
+        let health = self.health();
+        let detail = health
+            .last_error
+            .unwrap_or_else(|| "embedding workers are still warming up".to_string());
+        Err(PgmcpError::Embedding(format!(
+            "embedding capability unavailable ({}): {detail}",
+            health.status
+        )))
+    }
+
+    /// Embed a single query string. Returns the dense embedding vector, failing
+    /// fast when the capability is unavailable/busy and timing out a lost reply.
     pub async fn embed_query(&self, text: String) -> Result<Vec<f32>> {
         Ok(self.embed_query_inner(text, false).await?.dense)
     }
@@ -169,18 +275,20 @@ impl QueryEmbedder {
     }
 
     async fn embed_query_inner(&self, text: String, want_sparse: bool) -> Result<QueryEmbedResult> {
+        self.require_ready()?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.tx
-            .send(EmbedQueryRequest {
+            .try_send(EmbedQueryRequest {
                 text,
                 want_sparse,
                 colbert_texts: Vec::new(),
                 reply: reply_tx,
             })
-            .map_err(|_| PgmcpError::Embedding("Embed pool shut down".into()))?;
-        reply_rx
+            .map_err(map_query_send_error)?;
+        tokio::time::timeout(QUERY_EMBED_TIMEOUT, reply_rx)
             .await
-            .map_err(|_| PgmcpError::Embedding("Embed worker dropped reply".into()))?
+            .map_err(|_| PgmcpError::Embedding("embedding request timed out".into()))?
+            .map_err(|_| PgmcpError::Embedding("embed worker dropped reply".into()))?
     }
 
     /// Encode a batch of texts as ColBERT multi-vector matrices (Phase 2.5).
@@ -196,9 +304,10 @@ impl QueryEmbedder {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        self.require_ready()?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.tx
-            .send(EmbedQueryRequest {
+            .try_send(EmbedQueryRequest {
                 // A non-empty dense text keeps the worker's dense path well-defined;
                 // the result's `dense`/`sparse` fields are unused by the caller.
                 text: texts[0].clone(),
@@ -206,11 +315,23 @@ impl QueryEmbedder {
                 colbert_texts: texts,
                 reply: reply_tx,
             })
-            .map_err(|_| PgmcpError::Embedding("Embed pool shut down".into()))?;
-        let result = reply_rx
+            .map_err(map_query_send_error)?;
+        let result = tokio::time::timeout(QUERY_EMBED_TIMEOUT, reply_rx)
             .await
+            .map_err(|_| PgmcpError::Embedding("embedding request timed out".into()))?
             .map_err(|_| PgmcpError::Embedding("Embed worker dropped reply".into()))??;
         Ok(result.colbert)
+    }
+}
+
+const QUERY_EMBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn map_query_send_error(error: TrySendError<EmbedQueryRequest>) -> PgmcpError {
+    match error {
+        TrySendError::Full(_) => {
+            PgmcpError::Embedding("embedding service busy (query queue full)".into())
+        }
+        TrySendError::Disconnected(_) => PgmcpError::Embedding("embed pool shut down".into()),
     }
 }
 
@@ -240,6 +361,7 @@ pub struct EmbeddingPool {
     /// Stats handle, retained so `query_embedder()` can hand callers a
     /// readiness view via `embed_workers_alive`.
     stats: Arc<StatsTracker>,
+    availability: Arc<EmbedderAvailability>,
 }
 
 impl EmbeddingPool {
@@ -254,6 +376,7 @@ impl EmbeddingPool {
         let (index_tx, index_rx) = bounded::<EmbedIndexRequest>(batch_size * 2);
         let (tracked_index_tx, tracked_index_rx) = bounded::<EmbedIndexRequest>(batch_size * 2);
         let (query_tx, query_rx) = bounded::<EmbedQueryRequest>(8);
+        let availability = Arc::new(EmbedderAvailability::default());
 
         // Capture the tokio runtime handle so embedding workers can run async DB queries.
         let rt_handle = tokio::runtime::Handle::current();
@@ -270,6 +393,7 @@ impl EmbeddingPool {
                     query_rx.clone(),
                     config.clone(),
                     Arc::clone(&stats),
+                    Arc::clone(&availability),
                     Arc::clone(&shutdown),
                     rt_handle.clone(),
                 )?;
@@ -288,6 +412,7 @@ impl EmbeddingPool {
             query_rx,
             config.clone(),
             Arc::clone(&stats),
+            Arc::clone(&availability),
             Arc::clone(&shutdown),
             rt_handle,
             Arc::clone(&workers),
@@ -302,6 +427,7 @@ impl EmbeddingPool {
             monitor: Some(monitor),
             shutdown,
             stats,
+            availability,
         })
     }
 
@@ -327,6 +453,7 @@ impl EmbeddingPool {
         QueryEmbedder {
             tx: self.query_tx.clone(),
             stats: Arc::clone(&self.stats),
+            availability: Arc::clone(&self.availability),
         }
     }
 
@@ -379,16 +506,20 @@ impl EmbeddingPool {
     }
 }
 
-/// Maximum consecutive `Embedder::new` failures before the supervisor
-/// gives up on a worker slot. With 1s/2s/4s/.../60s backoff this caps
-/// retry duration at roughly 10 minutes — long enough for a transient
-/// CUDA reset / weights download to recover, short enough that a
-/// permanent fault surfaces in `embed_worker_permanent_failures` rather
-/// than spinning forever.
+/// Consecutive model-load failures before opening the circuit. The worker
+/// remains alive and performs sparse recovery probes, so a repaired runtime
+/// can recover without a daemon restart and the liveness monitor does not
+/// repeatedly respawn a worker into the same permanent failure.
 const MAX_CONSECUTIVE_WORKER_FAILURES: u32 = 10;
 
 /// Cap on the supervisor's exponential backoff between retries.
 const MAX_WORKER_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Recovery-probe interval while a model-load circuit is open. Known permanent
+/// runtime failures (notably a CUDA user/kernel driver mismatch) open the
+/// circuit on the first attempt rather than spending minutes in exponential
+/// retry. A probe remains useful after an in-place driver/runtime repair.
+const OPEN_CIRCUIT_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Bound on event-loop re-entries before a worker gives up and lets the
 /// monitor respawn it. Re-entry only happens on an unexpected (non-shutdown)
@@ -412,6 +543,7 @@ fn spawn_worker(
     query_rx: Receiver<EmbedQueryRequest>,
     config: EmbeddingsConfig,
     stats: Arc<StatsTracker>,
+    availability: Arc<EmbedderAvailability>,
     shutdown: Arc<AtomicBool>,
     rt: tokio::runtime::Handle,
 ) -> Result<JoinHandle<()>> {
@@ -425,6 +557,7 @@ fn spawn_worker(
                 query_rx,
                 &config,
                 &stats,
+                &availability,
                 &shutdown,
                 &rt,
             );
@@ -434,11 +567,10 @@ fn spawn_worker(
 
 /// Liveness monitor: respawns any worker slot whose thread has exited while the
 /// pool is still running. With the per-task `catch_unwind` guard and the
-/// supervisor's re-entry, a worker should only exit on shutdown or after
-/// exhausting its construction-retry budget; this recovers the latter case
-/// (once VRAM/driver pressure clears) without a daemon restart. Holding the
-/// receiver clones for the monitor's lifetime also keeps the channels alive
-/// (never `Disconnected`) regardless of worker deaths.
+/// supervisor's re-entry/circuit breaker, a worker should only exit on shutdown
+/// or an unexpected panic; this recovers the latter case without a daemon
+/// restart. Holding the receiver clones for the monitor's lifetime also keeps
+/// the channels alive (never `Disconnected`) regardless of worker deaths.
 #[allow(clippy::too_many_arguments)]
 fn spawn_monitor(
     index_rx: Receiver<EmbedIndexRequest>,
@@ -446,6 +578,7 @@ fn spawn_monitor(
     query_rx: Receiver<EmbedQueryRequest>,
     config: EmbeddingsConfig,
     stats: Arc<StatsTracker>,
+    availability: Arc<EmbedderAvailability>,
     shutdown: Arc<AtomicBool>,
     rt: tokio::runtime::Handle,
     workers: Arc<Mutex<Vec<Option<JoinHandle<()>>>>>,
@@ -494,6 +627,7 @@ fn spawn_monitor(
                         query_rx.clone(),
                         config.clone(),
                         Arc::clone(&stats),
+                        Arc::clone(&availability),
                         Arc::clone(&shutdown),
                         rt.clone(),
                     ) {
@@ -525,26 +659,13 @@ fn embedding_worker(
     query_rx: Receiver<EmbedQueryRequest>,
     config: &EmbeddingsConfig,
     stats: &StatsTracker,
+    availability: &EmbedderAvailability,
     shutdown: &AtomicBool,
     rt: &tokio::runtime::Handle,
 ) {
     if shutdown.load(Ordering::Acquire) {
         return;
     }
-
-    // GPU admission: hold one resident-copy permit for this worker's entire
-    // lifetime so the pool workers + migration cron together never exceed the
-    // VRAM budget (`embeddings.gpu_max_resident_embedders`). Released on return
-    // — including unwind — so a monitor respawn re-acquires cleanly. `None`
-    // when GPU admission is disabled (CPU mode / `use_gpu = false`).
-    let _gpu_permit = match admission::semaphore() {
-        Some(_) => match admission::acquire_owned(rt) {
-            Some(permit) => Some(permit),
-            // Semaphore closed (teardown) — nothing to do.
-            None => return,
-        },
-        None => None,
-    };
 
     let mut consecutive_failures: u32 = 0;
     let mut backoff = std::time::Duration::from_secs(1);
@@ -555,6 +676,19 @@ fn embedding_worker(
     let worker_start = std::time::Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
+        // Acquire admission only while constructing/holding a model. A worker
+        // whose model cannot load must release its VRAM slot while backing off;
+        // otherwise every failed worker can starve recovery/migration work even
+        // though none has a resident model.
+        let gpu_permit = match admission::semaphore() {
+            Some(_) => match admission::acquire_owned(rt) {
+                Some(permit) => Some(permit),
+                // Semaphore closed (teardown) — nothing to do.
+                None => return,
+            },
+            None => None,
+        };
+
         let model = match Embedder::new(config) {
             Ok(m) => {
                 if consecutive_failures > 0 {
@@ -566,6 +700,8 @@ fn embedding_worker(
                     stats.embed_worker_restarts.fetch_add(1, Ordering::Relaxed);
                 }
                 consecutive_failures = 0;
+                backoff = std::time::Duration::from_secs(1);
+                availability.clear_failure();
                 let elapsed = worker_start.elapsed().as_secs_f64();
                 info!(
                     target: "pgmcp::recovery_times",
@@ -578,26 +714,46 @@ fn embedding_worker(
             }
             Err(e) => {
                 consecutive_failures += 1;
+                let known_permanent = is_known_permanent_model_load_failure(&e);
+                let circuit_open =
+                    known_permanent || consecutive_failures >= MAX_CONSECUTIVE_WORKER_FAILURES;
+                let retry_after = if circuit_open {
+                    OPEN_CIRCUIT_RETRY.saturating_add(std::time::Duration::from_secs(
+                        (id as u64).saturating_mul(15),
+                    ))
+                } else {
+                    backoff
+                };
+                availability.record_failure(&e, retry_after, circuit_open);
                 error!(
                     worker_id = id,
                     error = %e,
                     attempt = consecutive_failures,
+                    circuit_open,
+                    retry_after_secs = retry_after.as_secs(),
                     "Embedder::new failed; supervisor will retry"
                 );
                 stats.embed_errors.fetch_add(1, Ordering::Relaxed);
-                if consecutive_failures >= MAX_CONSECUTIVE_WORKER_FAILURES {
+                if circuit_open {
                     error!(
                         worker_id = id,
                         attempts = consecutive_failures,
-                        "Embedding worker permanently disabled (exceeded retry budget)"
+                        known_permanent,
+                        retry_after_secs = retry_after.as_secs(),
+                        "Embedding worker circuit opened; core service remains available"
                     );
                     stats
                         .embed_worker_permanent_failures
                         .fetch_add(1, Ordering::Relaxed);
-                    return;
+                    consecutive_failures = 0;
+                    backoff = std::time::Duration::from_secs(1);
+                } else {
+                    backoff = std::cmp::min(backoff.saturating_mul(2), MAX_WORKER_BACKOFF);
                 }
-                sleep_with_shutdown(backoff, shutdown);
-                backoff = std::cmp::min(backoff.saturating_mul(2), MAX_WORKER_BACKOFF);
+                // Release GPU admission before waiting. There is no resident
+                // model in this branch, so retaining it would only block peers.
+                drop(gpu_permit);
+                sleep_with_shutdown(retry_after, shutdown);
                 continue;
             }
         };
@@ -615,6 +771,8 @@ fn embedding_worker(
             rt,
         );
         stats.embed_workers_alive.fetch_sub(1, Ordering::Relaxed);
+        drop(model);
+        drop(gpu_permit);
 
         if shutdown.load(Ordering::Acquire) {
             debug!(worker_id = id, "Embedding worker exiting (shutdown)");
@@ -625,8 +783,8 @@ fn embedding_worker(
         // retains the channel senders this should not happen; treat it as an
         // unexpected disconnect and rebuild the model + re-enter rather than
         // letting the slot die. Bounded — a genuinely wedged pool surfaces via
-        // the monitor's respawn path instead of spinning here. `model` drops at
-        // the end of this iteration, freeing its GPU memory before the rebuild.
+        // the monitor's respawn path instead of spinning here. The model and its
+        // GPU permit were dropped above, before the rebuild.
         reentries += 1;
         stats
             .embed_event_loop_reentries
@@ -643,6 +801,18 @@ fn embedding_worker(
             reentries, "embedding event loop exited without shutdown; rebuilding model"
         );
     }
+}
+
+/// Errors caused by an incompatible CUDA user/kernel driver combination cannot
+/// be repaired by a rapid retry. Recognizing them avoids ten noisy attempts and
+/// opens the low-frequency recovery circuit immediately. Matching is kept
+/// conservative: unrecognized initialization failures retain exponential retry.
+fn is_known_permanent_model_load_failure(error: &PgmcpError) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("cuda_error_system_driver_mismatch")
+        || message.contains("unsupported display driver / cuda driver combination")
+        || message.contains("cuda_error_insufficient_driver")
+        || message.contains("cuda driver version is insufficient")
 }
 
 /// Sleep for at most `dur`, returning early if shutdown is signalled.
@@ -2017,6 +2187,111 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_query_embedder(capacity: usize) -> (QueryEmbedder, Receiver<EmbedQueryRequest>) {
+        let (tx, rx) = bounded(capacity);
+        let stats = Arc::new(StatsTracker::new());
+        let availability = Arc::new(EmbedderAvailability::default());
+        (
+            QueryEmbedder {
+                tx,
+                stats,
+                availability,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn embedder_health_distinguishes_warming_failure_and_ready() {
+        let (embedder, _rx) = test_query_embedder(1);
+        let warming = embedder.health();
+        assert_eq!(warming.status, "warming");
+        assert_eq!(warming.ready_workers, 0);
+
+        let error = PgmcpError::Embedding(
+            "CUDA_ERROR_SYSTEM_DRIVER_MISMATCH: unsupported display driver / cuda driver combination"
+                .into(),
+        );
+        embedder
+            .availability
+            .record_failure(&error, std::time::Duration::from_secs(300), true);
+        let failed = embedder.health();
+        assert_eq!(failed.status, "circuit_open");
+        assert!(
+            failed
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("SYSTEM_DRIVER_MISMATCH"))
+        );
+        assert!(failed.next_retry_epoch_ms.is_some());
+
+        embedder
+            .stats
+            .embed_workers_alive
+            .store(1, Ordering::Release);
+        let ready = embedder.health();
+        assert_eq!(ready.status, "ready");
+        assert_eq!(ready.ready_workers, 1);
+        assert!(ready.last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn unavailable_embedder_fails_before_enqueueing() {
+        let (embedder, rx) = test_query_embedder(1);
+        let error = PgmcpError::Embedding("driver unavailable".into());
+        embedder
+            .availability
+            .record_failure(&error, std::time::Duration::from_secs(300), true);
+
+        let error = embedder
+            .embed_query("query".into())
+            .await
+            .expect_err("unavailable capability must fail fast");
+        assert!(error.to_string().contains("driver unavailable"));
+        assert!(rx.is_empty(), "failed request must not enter the queue");
+    }
+
+    #[tokio::test]
+    async fn full_query_queue_fails_instead_of_blocking_runtime() {
+        let (embedder, rx) = test_query_embedder(1);
+        embedder
+            .stats
+            .embed_workers_alive
+            .store(1, Ordering::Release);
+        let (reply, _reply_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            embedder
+                .tx
+                .try_send(EmbedQueryRequest {
+                    text: "occupy queue".into(),
+                    want_sparse: false,
+                    colbert_texts: Vec::new(),
+                    reply,
+                })
+                .is_ok(),
+            "queue has one slot"
+        );
+
+        let error = embedder
+            .embed_query("second query".into())
+            .await
+            .expect_err("full queue must return immediately");
+        assert!(error.to_string().contains("query queue full"));
+        assert_eq!(rx.len(), 1);
+    }
+
+    #[test]
+    fn only_known_driver_mismatches_skip_directly_to_open_circuit() {
+        let mismatch = PgmcpError::Embedding(
+            "CUDA_ERROR_SYSTEM_DRIVER_MISMATCH: unsupported display driver / cuda driver combination"
+                .into(),
+        );
+        assert!(is_known_permanent_model_load_failure(&mismatch));
+
+        let transient = PgmcpError::Embedding("temporary allocation failure".into());
+        assert!(!is_known_permanent_model_load_failure(&transient));
+    }
 
     // `strip_nul_bytes` is tested in `src/indexer/chunker.rs` where it now
     // lives. The embed-pool worker still depends on it (two defence-in-

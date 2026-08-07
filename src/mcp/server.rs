@@ -240,7 +240,8 @@ pub(crate) fn extract_peer_addr(ctx: &RequestContext<RoleServer>) -> Option<std:
 /// channel overflow.
 ///
 /// Also emits `info!` events at entry (`"invoked"`) and exit (`"completed"`
-/// on success, `warn!("failed", ...)` on error) under the
+/// on success, `info!("rejected", ...)` for expected client errors, and
+/// `error!("failed", ...)` for runtime failures) under the
 /// `pgmcp::mcp::tool` tracing target so every MCP tool call lands in the
 /// daemon log file. `params_summary` is a compact one-line summary of the
 /// parameters (typically `summarize_debug(&params)`); pass `""` for nullary
@@ -345,6 +346,10 @@ where
     let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
     let ok = result.is_ok();
     stats.record_tool_call(name, &caller.client_name, duration_ns, ok);
+    // `classify_result` needs a concrete timeout budget; for unbounded calls
+    // use u64::MAX so elapsed time alone cannot classify an error as timeout.
+    let timeout_for_classify = timeout_secs.unwrap_or(u64::MAX);
+    let (outcome, error_class) = classify_result(&result, timeout_for_classify, elapsed);
     match &result {
         Ok(_) => info!(
             target: "pgmcp::mcp::tool",
@@ -355,21 +360,28 @@ where
         ),
         Err(e) => {
             stats.mcp_errors.fetch_add(1, Ordering::Relaxed);
-            error!(
-                target: "pgmcp::mcp::tool",
-                tool = name,
-                client = %caller.client_name,
-                duration_ms = elapsed_ms,
-                error = %e,
-                "failed",
-            );
+            match tool_failure_log_level(outcome, error_class.as_deref()) {
+                ToolFailureLogLevel::Info => info!(
+                    target: "pgmcp::mcp::tool",
+                    tool = name,
+                    client = %caller.client_name,
+                    duration_ms = elapsed_ms,
+                    error_class = error_class.as_deref().unwrap_or("unknown"),
+                    error = %e,
+                    "rejected",
+                ),
+                ToolFailureLogLevel::Error => error!(
+                    target: "pgmcp::mcp::tool",
+                    tool = name,
+                    client = %caller.client_name,
+                    duration_ms = elapsed_ms,
+                    error_class = error_class.as_deref().unwrap_or("unknown"),
+                    error = %e,
+                    "failed",
+                ),
+            }
         }
     }
-    // `classify_result` needs a concrete timeout budget; for unbounded
-    // calls (None) we use u64::MAX so the elapsed-vs-budget check never
-    // misclassifies a long-running success/error as a timeout.
-    let timeout_for_classify = timeout_secs.unwrap_or(u64::MAX);
-    let (outcome, error_class) = classify_result(&result, timeout_for_classify, elapsed);
     // Hash the params summary so telemetry rows carry a stable join key
     // for downstream analyses (deduplicating identical-shape invocations
     // across clients, agents, and time windows). Empty params hash to
@@ -414,6 +426,23 @@ where
     };
     crate::stats::telemetry_writer::try_enqueue(stats, row);
     result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolFailureLogLevel {
+    Info,
+    Error,
+}
+
+fn tool_failure_log_level(_outcome: &str, error_class: Option<&str>) -> ToolFailureLogLevel {
+    if matches!(
+        error_class,
+        Some("invalid_params" | "not_found" | "precondition")
+    ) {
+        ToolFailureLogLevel::Info
+    } else {
+        ToolFailureLogLevel::Error
+    }
 }
 
 /// Re-encode a tool result's JSON text content into the caller's preferred
@@ -905,6 +934,11 @@ impl McpServer {
             "function_kcore"         => function_kcore(FunctionKcoreParams),
             "recursive_clusters"     => recursive_clusters(RecursiveClustersParams),
             "analyze_code"           => analyze_code(AnalyzeCodeParams) in tool_analyze_code,
+            "analysis_refresh"       => analysis_refresh(AnalysisRefreshParams) in tool_semantic_analysis,
+            "analysis_status"        => analysis_status(AnalysisStatusParams) in tool_semantic_analysis,
+            "analysis_cancel"        => analysis_cancel(AnalysisCancelParams) in tool_semantic_analysis,
+            "behavioral_equivalence_harness" => behavioral_equivalence_harness(BehavioralEquivalenceHarnessParams) in tool_semantic_analysis,
+            "campaign_audit"         => campaign_audit(CampaignAuditParams) in tool_semantic_analysis,
             "extended_centrality"    => extended_centrality(ExtendedCentralityParams),
             "articulation_points"    => articulation_points(ArticulationPointsParams),
             "hits"                   => hits(HitsParams),
@@ -1840,7 +1874,27 @@ impl ServerHandler for McpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListTasksResult, McpError> {
-        Ok(ListTasksResult::new(self.task_store().list_tasks()))
+        let mut tasks = self.task_store().list_tasks();
+        if let Some(pool) = self.ctx().db().pool() {
+            for row in crate::analysis::store::list_durable_tasks(pool)
+                .await
+                .map_err(|error| {
+                    McpError::internal_error(format!("durable task listing failed: {error}"), None)
+                })?
+            {
+                let durable = crate::mcp::tasks::task_from_durable_analysis(&row);
+                if let Some(position) = tasks
+                    .iter()
+                    .position(|task| task.task_id == durable.task_id)
+                {
+                    tasks[position] = durable;
+                } else {
+                    tasks.push(durable);
+                }
+            }
+        }
+        tasks.sort_by(|left, right| right.last_updated_at.cmp(&left.last_updated_at));
+        Ok(ListTasksResult::new(tasks))
     }
 
     async fn get_task_info(
@@ -1848,12 +1902,19 @@ impl ServerHandler for McpServer {
         request: GetTaskInfoParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, McpError> {
-        match self.task_store().get_task(&request.task_id) {
-            Some(task) => Ok(GetTaskResult { meta: None, task }),
-            None => Err(McpError::internal_error(
-                format!("Task not found: {}", request.task_id),
-                None,
-            )),
+        let row = durable_analysis_task(self.ctx(), &request.task_id).await?;
+        match row {
+            Some(row) => Ok(GetTaskResult {
+                meta: None,
+                task: crate::mcp::tasks::task_from_durable_analysis(&row),
+            }),
+            None => self
+                .task_store()
+                .get_task(&request.task_id)
+                .map(|task| GetTaskResult { meta: None, task })
+                .ok_or_else(|| {
+                    McpError::internal_error(format!("Task not found: {}", request.task_id), None)
+                }),
         }
     }
 
@@ -1862,32 +1923,26 @@ impl ServerHandler for McpServer {
         request: GetTaskResultParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<GetTaskPayloadResult, McpError> {
-        match self.task_store().get_result(&request.task_id) {
-            Some(result) => Ok(GetTaskPayloadResult::new(result)),
-            None => match self.task_store().get_task(&request.task_id) {
-                Some(task) if task.status == TaskStatus::Working => {
-                    Err(McpError::internal_error("Task is still in progress", None))
+        let row = durable_analysis_task(self.ctx(), &request.task_id).await?;
+        match row {
+            Some(row) => task_result_from_state(
+                crate::mcp::tasks::task_from_durable_analysis(&row),
+                row.result,
+            ),
+            None => {
+                if let Some(result) = self.task_store().get_result(&request.task_id) {
+                    return Ok(GetTaskPayloadResult::new(result));
                 }
-                Some(task) if task.status == TaskStatus::InputRequired => Err(
-                    McpError::internal_error("Task requires additional input", None),
-                ),
-                Some(task) if task.status == TaskStatus::Failed => Err(McpError::internal_error(
-                    task.status_message
-                        .unwrap_or_else(|| "Task failed".to_string()),
-                    None,
-                )),
-                Some(task) if task.status == TaskStatus::Cancelled => {
-                    Err(McpError::internal_error("Task was cancelled", None))
-                }
-                Some(_) => Err(McpError::internal_error(
-                    "Completed task has no result payload",
-                    None,
-                )),
-                None => Err(McpError::internal_error(
-                    format!("Task not found: {}", request.task_id),
-                    None,
-                )),
-            },
+                self.task_store()
+                    .get_task(&request.task_id)
+                    .map(|task| task_result_from_state(task, None))
+                    .unwrap_or_else(|| {
+                        Err(McpError::internal_error(
+                            format!("Task not found: {}", request.task_id),
+                            None,
+                        ))
+                    })
+            }
         }
     }
 
@@ -1896,13 +1951,72 @@ impl ServerHandler for McpServer {
         request: CancelTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CancelTaskResult, McpError> {
-        match self.task_store().cancel_task(&request.task_id) {
-            Some(task) => Ok(CancelTaskResult { meta: None, task }),
-            None => Err(McpError::internal_error(
-                format!("Task not found: {}", request.task_id),
-                None,
-            )),
+        if let Some(pool) = self.ctx().db().pool() {
+            let cancelled = crate::analysis::store::cancel_run_by_task(pool, &request.task_id)
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(format!("cancel durable analysis task: {e}"), None)
+                })?;
+            if let Some(row) = crate::analysis::store::durable_task(pool, &request.task_id)
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(format!("durable task query failed: {e}"), None)
+                })?
+            {
+                if cancelled {
+                    self.task_store().cancel_task(&request.task_id);
+                }
+                return Ok(CancelTaskResult {
+                    meta: None,
+                    task: crate::mcp::tasks::task_from_durable_analysis(&row),
+                });
+            }
         }
+        if let Some(task) = self.task_store().cancel_task(&request.task_id) {
+            return Ok(CancelTaskResult { meta: None, task });
+        }
+        Err(McpError::internal_error(
+            format!("Task not found: {}", request.task_id),
+            None,
+        ))
+    }
+}
+
+async fn durable_analysis_task(
+    ctx: &SystemContext,
+    task_id: &str,
+) -> Result<Option<crate::analysis::store::DurableAnalysisTask>, McpError> {
+    let Some(pool) = ctx.db().pool() else {
+        return Ok(None);
+    };
+    crate::analysis::store::durable_task(pool, task_id)
+        .await
+        .map_err(|e| McpError::internal_error(format!("durable task query failed: {e}"), None))
+}
+
+fn task_result_from_state(
+    task: rmcp::model::Task,
+    durable_result: Option<serde_json::Value>,
+) -> Result<GetTaskPayloadResult, McpError> {
+    if let Some(result) = durable_result {
+        return Ok(GetTaskPayloadResult::new(result));
+    }
+    match task.status {
+        TaskStatus::Working => Err(McpError::internal_error("Task is still in progress", None)),
+        TaskStatus::InputRequired => Err(McpError::internal_error(
+            "Task requires additional input",
+            None,
+        )),
+        TaskStatus::Failed => Err(McpError::internal_error(
+            task.status_message
+                .unwrap_or_else(|| "Task failed".to_string()),
+            None,
+        )),
+        TaskStatus::Cancelled => Err(McpError::internal_error("Task was cancelled", None)),
+        _ => Err(McpError::internal_error(
+            "Completed task has no result payload",
+            None,
+        )),
     }
 }
 
@@ -1969,7 +2083,8 @@ mod telemetry_tests {
     use tokio::sync::mpsc;
 
     use super::{
-        CallerInfo, instrumented_tool_run, normalize_telemetry_string, telemetry_project_from_json,
+        CallerInfo, ToolFailureLogLevel, instrumented_tool_run, normalize_telemetry_string,
+        telemetry_project_from_json, tool_failure_log_level,
     };
     use crate::stats::tracker::StatsTracker;
 
@@ -1982,6 +2097,30 @@ mod telemetry_tests {
         assert_eq!(telemetry_project_from_json(&json!({"project": ""})), None);
         assert_eq!(telemetry_project_from_json(&json!({"project": 42})), None);
         assert_eq!(normalize_telemetry_string(Some(" \t ")), None);
+    }
+
+    #[test]
+    fn expected_client_errors_do_not_emit_error_level_logs() {
+        assert_eq!(
+            tool_failure_log_level("error", Some("invalid_params")),
+            ToolFailureLogLevel::Info
+        );
+        assert_eq!(
+            tool_failure_log_level("error", Some("not_found")),
+            ToolFailureLogLevel::Info
+        );
+        assert_eq!(
+            tool_failure_log_level("timeout", Some("timeout")),
+            ToolFailureLogLevel::Error
+        );
+        assert_eq!(
+            tool_failure_log_level("error", Some("precondition")),
+            ToolFailureLogLevel::Info
+        );
+        assert_eq!(
+            tool_failure_log_level("error", Some("db_error")),
+            ToolFailureLogLevel::Error
+        );
     }
 
     #[tokio::test]

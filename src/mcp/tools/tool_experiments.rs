@@ -632,6 +632,16 @@ pub async fn tool_experiment_record_measurement(
         }
         None => None,
     };
+    if params
+        .dimensions
+        .as_ref()
+        .is_some_and(|values| values.len() != params.samples.len())
+    {
+        return Err(McpError::invalid_params(
+            "dimensions length must equal samples length",
+            None,
+        ));
+    }
     let unit = params
         .unit
         .as_deref()
@@ -693,6 +703,7 @@ pub async fn tool_experiment_record_measurement(
             metric_name: metric,
             samples: &params.samples,
             unit_keys: normalized_unit_keys.as_deref(),
+            dimensions: params.dimensions.as_deref(),
             is_warmup: params.is_warmup.unwrap_or(false),
         },
     )
@@ -1845,6 +1856,7 @@ pub async fn tool_experiment_record_measurement_from_artifact(
                 metric_name: metric,
                 samples,
                 unit_keys,
+                dimensions: None,
                 is_warmup,
             },
         )

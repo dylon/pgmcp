@@ -23,6 +23,7 @@
 
 pub mod a2a;
 pub mod adoption;
+pub mod analysis;
 pub mod api;
 /// bincode 1.x-compatible encoding over the maintained `bincode-next` fork.
 /// Preserves BOTH encodings this crate persisted to PostgreSQL (fixint and

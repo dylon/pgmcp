@@ -7,7 +7,9 @@
 //! evidence boundary for cross-file calls.  In particular, ambiguous
 //! same-named methods are never allowed to manufacture a recursion cycle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use libcpg::algorithms::detection::ComplexityAnalyzer;
 use libcpg::algorithms::signatures::{ComplexityClass, ComplexityEstimate};
@@ -36,7 +38,18 @@ type ProjectCallGraph = DiGraphMap<i64, ()>;
 struct FileRow {
     id: i64,
     relative_path: String,
+    language: String,
     truncated: bool,
+}
+
+/// Cooperative control plane for a durable project-wide analysis task.
+/// Checkpoints are deliberately placed at file boundaries so cancellation
+/// cannot leave a half-built per-file CPG in externally visible state.
+#[derive(Clone)]
+pub struct AnalysisJobControl {
+    pub run_id: uuid::Uuid,
+    pub task_id: String,
+    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +84,9 @@ struct Coverage {
     low_confidence_edges: usize,
     ambiguous_edges: usize,
     unresolved_edges: usize,
+    unsupported_by_language: BTreeMap<String, usize>,
+    failures_by_kind: BTreeMap<String, usize>,
+    skipped_examples: Vec<Value>,
 }
 
 /// Run the canonical structural analysis.  This function owns the data shape
@@ -79,6 +95,15 @@ pub async fn analyze_code(
     ctx: &SystemContext,
     params: AnalyzeCodeParams,
 ) -> Result<Value, McpError> {
+    analyze_code_controlled(ctx, params, None).await
+}
+
+/// Controlled variant used by the durable background worker.
+pub async fn analyze_code_controlled(
+    ctx: &SystemContext,
+    params: AnalyzeCodeParams,
+    control: Option<AnalysisJobControl>,
+) -> Result<Value, McpError> {
     let project_id = project_id_or_err(ctx, &params.project).await?;
     let pool = pool_or_err(ctx)?;
     let analyses = normalize_analyses(params.analyses.as_deref())?;
@@ -86,12 +111,23 @@ pub async fn analyze_code(
     let wants_recursion = analyses.contains("recursion");
     let wants_time = analyses.contains("time_complexity");
     let wants_space = analyses.contains("space_complexity");
+    let semantic_analyses = analyses
+        .iter()
+        .filter(|analysis| {
+            matches!(
+                **analysis,
+                "typed_interprocedural_scc"
+                    | "recursive_ownership_drop_glue"
+                    | "stack_risk"
+                    | "generated_code_provenance"
+                    | "traversal_complexity_memory_slope"
+                    | "representation_escape"
+                    | "consensus_impact"
+            )
+        })
+        .map(|analysis| (*analysis).to_string())
+        .collect::<Vec<_>>();
     let wants_call_graph = wants_scc || wants_recursion;
-    // Hold the same consistency boundary as explicit reindexing for the full
-    // analysis. Otherwise a queued reindex could delete/recreate file parents
-    // between symbol refresh and CPG traversal, yielding a mixed-generation
-    // graph. Reindex tasks remain asynchronous and visibly queued on this lock.
-    let _index_consistency_guard = ctx.reindex_lock().lock().await;
     let include_nonproduction = params.include_nonproduction.unwrap_or(false);
     let min_confidence = params.min_confidence.unwrap_or(0.9).clamp(0.0, 1.0);
     let result_limit = params
@@ -133,6 +169,85 @@ pub async fn analyze_code(
         None
     };
 
+    // Semantic analyses query the atomically-published fact plane. They do not
+    // need to rebuild every per-file CPG or wait behind a project reindex.
+    // This is the normal low-latency path during startup and CUDA degradation.
+    if !wants_scc && !wants_recursion && !wants_time && !wants_space {
+        let selected_files: i64 = if target_file_id.is_some() {
+            1
+        } else {
+            sqlx::query_scalar("SELECT COUNT(*) FROM indexed_files WHERE project_id=$1")
+                .bind(project_id)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(format!("indexed file count failed: {e}"), None)
+                })?
+        };
+        let mut semantic_snapshot = crate::analysis::store::latest_findings(
+            pool,
+            project_id,
+            &semantic_analyses,
+            params.profile.as_deref(),
+            result_limit,
+            target_file_id,
+        )
+        .await
+        .map_err(|e| {
+            McpError::internal_error(format!("semantic finding query failed: {e}"), None)
+        })?;
+        semantic_snapshot["staleness_policy"] = json!(
+            "only active whole-generation snapshots are queried; superseded symbols and edges are excluded"
+        );
+        let mut analysis_list = analyses.iter().copied().collect::<Vec<_>>();
+        analysis_list.sort_unstable();
+        return Ok(json!({
+            "project": params.project,
+            "scope": {
+                "file_path": params.file_path,
+                "include_nonproduction": include_nonproduction,
+                "max_files": max_files,
+                "files_truncated": false,
+            },
+            "analyses": analysis_list,
+            "coverage": {
+                "selected_files": selected_files,
+                "classic_analysis_skipped": true,
+                "fact_plane": "active_semantic_snapshots",
+            },
+            "function_total": 0,
+            "functions": [],
+            "control_flow_scc_total": 0,
+            "control_flow_sccs": [],
+            "recursion": {
+                "direct_total": 0,
+                "direct": [],
+                "mutual_cluster_total": 0,
+                "mutual_clusters": [],
+            },
+            "semantic_snapshot": semantic_snapshot,
+            "methodology": {
+                "fact_plane": "durable, atomically-published semantic snapshots",
+                "classic_cpg_scan": "not requested",
+            },
+        }));
+    }
+
+    // Hold the same consistency boundary as explicit reindexing for classic
+    // project analysis. Otherwise a queued reindex could delete/recreate file
+    // parents between symbol refresh and CPG traversal.
+    let _index_consistency_guard = if let Some(control) = &control {
+        crate::analysis::acquire_cancellable_reindex_lock(
+            Arc::clone(ctx.reindex_lock()),
+            Arc::clone(&control.cancel),
+        )
+        .await
+        .map_err(|error| McpError::internal_error(error, None))?
+    } else {
+        Arc::clone(ctx.reindex_lock()).lock_owned().await
+    };
+    analysis_checkpoint(ctx, pool, control.as_ref(), 0, 0, "preparing").await?;
+
     let mut files = sqlx::query_as::<_, (i64, String, String, bool)>(
         "SELECT id, relative_path, language, truncated FROM indexed_files \
          WHERE project_id = $1 ORDER BY relative_path",
@@ -142,9 +257,10 @@ pub async fn analyze_code(
     .await
     .map_err(|e| McpError::internal_error(format!("indexed file query failed: {e}"), None))?
     .into_iter()
-    .map(|(id, relative_path, _language, truncated)| FileRow {
+    .map(|(id, relative_path, language, truncated)| FileRow {
         id,
         relative_path,
+        language,
         truncated,
     })
     .filter(|file| target_file_id.is_none_or(|id| file.id == id))
@@ -183,6 +299,15 @@ pub async fn analyze_code(
     // here is incremental in steady state, prunes deleted definitions, and
     // gives the libcpg nodes durable project-wide identities for exact edges.
     if wants_call_graph {
+        analysis_checkpoint(
+            ctx,
+            pool,
+            control.as_ref(),
+            0,
+            files.len(),
+            "extracting_symbols",
+        )
+        .await?;
         crate::cron::symbol_extraction::run_symbol_extraction_for_project(
             ctx.db().as_ref(),
             ctx.stats(),
@@ -205,7 +330,19 @@ pub async fn analyze_code(
     let mut complexity_by_symbol = HashMap::<i64, ComplexityPair>::new();
     let mut analyzed_file_ids = HashSet::<i64>::new();
 
-    for file in &files {
+    let total_files = files.len();
+    for (index, file) in files.iter().enumerate() {
+        if index % 25 == 0 {
+            analysis_checkpoint(
+                ctx,
+                pool,
+                control.as_ref(),
+                index,
+                total_files,
+                "analyzing_files",
+            )
+            .await?;
+        }
         match CpgService::get(pool, file.id).await {
             Ok(Some(cpg)) => {
                 coverage.analyzed_files += 1;
@@ -228,17 +365,60 @@ pub async fn analyze_code(
                     &mut complexity_by_symbol,
                 );
             }
-            Ok(None) => coverage.unsupported_files += 1,
+            Ok(None) => {
+                coverage.unsupported_files += 1;
+                *coverage
+                    .unsupported_by_language
+                    .entry(file.language.clone())
+                    .or_default() += 1;
+            }
             Err(error) => {
+                if target_file_id.is_some() {
+                    return Err(error);
+                }
                 coverage.failed_files += 1;
-                tracing::warn!(
-                    project = %params.project,
-                    file = %file.relative_path,
-                    error = ?error,
-                    "on-demand libcpg analysis skipped a file"
-                );
+                let error_text = error.to_string();
+                let kind = classify_cpg_failure(&error_text);
+                *coverage
+                    .failures_by_kind
+                    .entry(kind.to_string())
+                    .or_default() += 1;
+                if coverage.skipped_examples.len() < 10 {
+                    coverage.skipped_examples.push(json!({
+                        "file": file.relative_path,
+                        "language": file.language,
+                        "kind": kind,
+                        "error": error_text,
+                    }));
+                }
             }
         }
+    }
+    analysis_checkpoint(
+        ctx,
+        pool,
+        control.as_ref(),
+        total_files,
+        total_files,
+        "assembling_result",
+    )
+    .await?;
+    if coverage.failed_files > 0 {
+        tracing::error!(
+            project = %params.project,
+            failed_files = coverage.failed_files,
+            failures_by_kind = ?coverage.failures_by_kind,
+            examples = ?coverage.skipped_examples,
+            "project CPG analysis skipped files"
+        );
+    }
+    if coverage.unsupported_files > 0 {
+        tracing::debug!(
+            project = %params.project,
+            unsupported_files = coverage.unsupported_files,
+            unsupported_by_language = ?coverage.unsupported_by_language,
+            "project CPG analysis omitted unsupported languages"
+        );
     }
 
     let raw_edges = if wants_call_graph {
@@ -287,7 +467,7 @@ pub async fn analyze_code(
     let mut analysis_list = analyses.iter().copied().collect::<Vec<_>>();
     analysis_list.sort_unstable();
 
-    Ok(json!({
+    let mut report = json!({
         "project": params.project,
         "scope": {
             "file_path": params.file_path,
@@ -314,6 +494,9 @@ pub async fn analyze_code(
             "low_confidence_edges_excluded": coverage.low_confidence_edges,
             "ambiguous_edges_excluded": coverage.ambiguous_edges,
             "unresolved_edges_excluded": coverage.unresolved_edges,
+            "unsupported_by_language": coverage.unsupported_by_language,
+            "failures_by_kind": coverage.failures_by_kind,
+            "skipped_file_examples": coverage.skipped_examples,
         },
         "function_total": function_total,
         "functions": functions,
@@ -331,7 +514,81 @@ pub async fn analyze_code(
             "edge_policy": "same-file calls require libcpg source-level scope corroboration; cross-file calls require exact_via_import or exact_via_binding at the requested confidence; ambiguous bare-name guesses are excluded",
             "locations": "line is 1-based; column is 0-based",
         },
-    }))
+    });
+    if !semantic_analyses.is_empty() {
+        report["semantic_snapshot"] = crate::analysis::store::latest_findings(
+            pool,
+            project_id,
+            &semantic_analyses,
+            params.profile.as_deref(),
+            result_limit,
+            target_file_id,
+        )
+        .await
+        .map_err(|e| {
+            McpError::internal_error(format!("semantic finding query failed: {e}"), None)
+        })?;
+        report["semantic_snapshot"]["staleness_policy"] = json!(
+            "only active whole-generation snapshots are queried; superseded symbols and edges are excluded"
+        );
+    }
+    Ok(report)
+}
+
+async fn analysis_checkpoint(
+    ctx: &SystemContext,
+    pool: &sqlx::PgPool,
+    control: Option<&AnalysisJobControl>,
+    processed_files: usize,
+    total_files: usize,
+    phase: &str,
+) -> Result<(), McpError> {
+    let Some(control) = control else {
+        return Ok(());
+    };
+    if control.cancel.load(Ordering::Acquire) {
+        return Err(McpError::internal_error("analysis cancelled", None));
+    }
+    let message = if total_files == 0 {
+        phase.replace('_', " ")
+    } else {
+        format!(
+            "{} ({processed_files}/{total_files} files)",
+            phase.replace('_', " ")
+        )
+    };
+    ctx.task_store().update_progress(&control.task_id, &message);
+    let progress = json!({
+        "phase": phase,
+        "message": message,
+        "processed_files": processed_files,
+        "total_files": total_files,
+    });
+    if let Err(error) =
+        crate::analysis::store::update_progress(pool, control.run_id, progress).await
+    {
+        tracing::error!(
+            run_id = %control.run_id,
+            error = %error,
+            "failed to persist analysis progress checkpoint"
+        );
+    }
+    Ok(())
+}
+
+fn classify_cpg_failure(error: &str) -> &'static str {
+    let error = error.to_ascii_lowercase();
+    if error.contains("changed on disk") || error.contains("stale") {
+        "stale_source"
+    } else if error.contains("not found") || error.contains("no such file") {
+        "missing_source"
+    } else if error.contains("unavailable") || error.contains("not recoverable") {
+        "source_unavailable"
+    } else if error.contains("parse") || error.contains("build") {
+        "cpg_build"
+    } else {
+        "other"
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -913,10 +1170,31 @@ fn normalize_analyses(values: Option<&[String]>) -> Result<HashSet<&'static str>
             "recursion" | "recursive" => "recursion",
             "time" | "time_complexity" => "time_complexity",
             "space" | "space_complexity" => "space_complexity",
+            "typed_scc" | "typed_interprocedural_scc" => "typed_interprocedural_scc",
+            "ownership" | "drop_glue" | "recursive_ownership" | "recursive_ownership_drop_glue" => {
+                "recursive_ownership_drop_glue"
+            }
+            "stack" | "stack_risk" => "stack_risk",
+            "generated" | "provenance" | "generated_code_provenance" => "generated_code_provenance",
+            "traversal_complexity" | "memory_slope" | "traversal_complexity_memory_slope" => {
+                "traversal_complexity_memory_slope"
+            }
+            "escape" | "representation_escape" => "representation_escape",
+            "consensus" | "consensus_impact" => "consensus_impact",
+            "equivalence"
+            | "behavioral_equivalence"
+            | "campaign"
+            | "campaign_audit"
+            | "campaign_stale_artifacts" => {
+                return Err(McpError::invalid_params(
+                    "behavioral equivalence and campaign audits use their dedicated tools",
+                    None,
+                ));
+            }
             other => {
                 return Err(McpError::invalid_params(
                     format!(
-                        "unknown analysis '{other}'; expected scc, recursion, time_complexity, or space_complexity"
+                        "unknown analysis '{other}'; expected classic SCC/complexity or a semantic snapshot analysis"
                     ),
                     None,
                 ));
@@ -925,6 +1203,17 @@ fn normalize_analyses(values: Option<&[String]>) -> Result<HashSet<&'static str>
         out.insert(canonical);
     }
     Ok(out)
+}
+
+/// Canonical, stable ordering used by durable queued requests and their status
+/// records. Validation is intentionally shared with the execution path.
+pub fn normalized_analysis_names(values: Option<&[String]>) -> Result<Vec<String>, McpError> {
+    let mut names = normalize_analyses(values)?
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    Ok(names)
 }
 
 fn source_snippet(cpg: &Cpg, start: u32, end: u32) -> String {
@@ -941,7 +1230,7 @@ fn source_snippet(cpg: &Cpg, start: u32, end: u32) -> String {
 }
 
 fn qualified_name(row: &FunctionNodeRangeRow) -> String {
-    row.name.clone()
+    row.scope_path.clone().unwrap_or_else(|| row.name.clone())
 }
 
 fn location(line: u32, column: u32) -> Value {
@@ -1057,6 +1346,23 @@ mod tests {
     }
 
     #[test]
+    fn project_scan_failures_are_grouped_into_actionable_categories() {
+        assert_eq!(
+            classify_cpg_failure("source changed on disk since indexing"),
+            "stale_source"
+        );
+        assert_eq!(
+            classify_cpg_failure("No such file or directory"),
+            "missing_source"
+        );
+        assert_eq!(
+            classify_cpg_failure("content is not recoverable"),
+            "source_unavailable"
+        );
+        assert_eq!(classify_cpg_failure("parse build failed"), "cpg_build");
+    }
+
+    #[test]
     fn libcpg_locations_anchor_functions_to_durable_symbols() {
         let source = "\n  fn located() {\n      let value = 1;\n  }\n";
         let graph = crate::cpg::build::build(source, libcpg::Language::Rust).expect("Rust CPG");
@@ -1077,6 +1383,7 @@ mod tests {
             start_line: 2,
             end_line: 4,
             parent_id: None,
+            scope_path: Some("located".into()),
         }];
         let symbol_refs = symbols.iter().collect::<Vec<_>>();
         let mapping = map_cpg_functions_to_symbols(&cpg, &symbol_refs);
@@ -1142,6 +1449,7 @@ mod tests {
             start_line: 1,
             end_line: 3,
             parent_id: Some(100),
+            scope_path: Some("A::get".into()),
         };
         let target = FunctionNodeRangeRow {
             symbol_id: 2,
@@ -1152,6 +1460,7 @@ mod tests {
             start_line: 1,
             end_line: 3,
             parent_id: Some(200),
+            scope_path: Some("B::get".into()),
         };
         let rows = [source, target];
         let symbols = rows.iter().map(|row| (row.symbol_id, row)).collect();

@@ -761,6 +761,10 @@ pub struct ExperimentRecordMeasurementParams {
         description = "Per-sample keys (e.g. file paths) for paired tests; must align 1:1 with samples"
     )]
     pub unit_keys: Option<Vec<String>>,
+    #[schemars(
+        description = "Optional per-sample dimensions aligned 1:1 with samples, e.g. {input_depth,input_nodes}; enables RSS/allocation slope comparisons."
+    )]
+    pub dimensions: Option<Vec<serde_json::Value>>,
     #[schemars(description = "Mark these as warm-up samples (excluded from the test)")]
     pub is_warmup: Option<bool>,
     #[schemars(

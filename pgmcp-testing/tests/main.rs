@@ -229,6 +229,7 @@ mod tool_prediction_integration;
 mod tool_project_deps;
 mod tool_scorecard_integration;
 mod tool_security_scan;
+mod tool_semantic_analysis;
 mod tool_sota_phase2_phase3;
 mod tool_sota_phase4;
 mod tool_sota_phase5;

@@ -26,7 +26,7 @@ pub struct AnalyzeCodeParams {
     )]
     pub file_path: Option<String>,
     #[schemars(
-        description = "Analyses to run: scc, recursion, time_complexity, space_complexity. Omit for all."
+        description = "Analyses to run. Classic: scc, recursion, time_complexity, space_complexity. Snapshot-backed: typed_interprocedural_scc, recursive_ownership_drop_glue, stack_risk, generated_code_provenance, traversal_complexity_memory_slope, representation_escape, consensus_impact. Equivalence and campaign audits have dedicated tools. Omit for the classic set."
     )]
     pub analyses: Option<Vec<String>>,
     #[schemars(
@@ -45,6 +45,78 @@ pub struct AnalyzeCodeParams {
         description = "Maximum function/cluster records returned per section (default 500, max 5000)."
     )]
     pub limit: Option<usize>,
+    #[schemars(
+        description = "Semantic snapshot profile to query (for example default or all-features)."
+    )]
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct AnalysisRefreshParams {
+    #[schemars(description = "Project name (as in list_projects).")]
+    pub project: String,
+    #[schemars(description = "Configured profile names. Omit for every configured profile.")]
+    pub profiles: Option<Vec<String>>,
+    #[schemars(
+        description = "Snapshot analyses to persist. Omit for all seven refreshable analyses; equivalence and campaign audit are on-demand tools."
+    )]
+    pub analyses: Option<Vec<String>>,
+    #[schemars(description = "safe or trusted. May only downgrade the project's configured mode.")]
+    pub execution_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct AnalysisStatusParams {
+    #[schemars(
+        description = "Optional project filter. When both project and run_id are supplied, ownership is validated; when neither is supplied, returns the 20 most recent runs across the shared daemon."
+    )]
+    pub project: Option<String>,
+    #[schemars(
+        description = "Globally unique run UUID. May be used without project; omit to list the 20 most recent runs in the selected or shared scope."
+    )]
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct AnalysisCancelParams {
+    #[schemars(description = "Optional project name used to validate run ownership.")]
+    pub project: Option<String>,
+    #[schemars(description = "Globally unique run UUID.")]
+    pub run_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct BehavioralEquivalenceHarnessParams {
+    pub project: String,
+    #[schemars(description = "Fully qualified recursive oracle symbol.")]
+    pub oracle: String,
+    #[schemars(description = "Fully qualified iterative/PDA replacement symbol.")]
+    pub replacement: String,
+    #[schemars(description = "Shallow exhaustive generation bound (default 6, max 12).")]
+    pub shallow_depth: Option<usize>,
+    #[schemars(
+        description = "Optional semantic build profile. Defaults to `default` when available."
+    )]
+    pub profile: Option<String>,
+    #[schemars(
+        description = "For signatures not composed solely of primitive scalars, explicit Rust tuple expressions covering every shallow structurally distinct case."
+    )]
+    pub shallow_cases: Option<Vec<String>>,
+    #[schemars(
+        description = "For non-primitive signatures, a complete proptest Strategy expression yielding the argument tuple."
+    )]
+    pub random_strategy: Option<String>,
+    #[schemars(
+        description = "For non-primitive signatures, a Rust tuple expression representing a deep input for the small-stack replacement gate."
+    )]
+    pub deep_case: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct CampaignAuditParams {
+    pub project: String,
+    #[schemars(description = "Epic/work-item public ID or stable campaign label, e.g. 4131.")]
+    pub campaign: String,
 }
 
 /// Parameters for `program_slice` — a Weiser slice over the Program Dependence
@@ -261,4 +333,26 @@ pub struct StructuralPatternSearchParams {
     pub max_matches: Option<usize>,
     #[schemars(description = "Whole-project scope only: maximum files to scan (default 200).")]
     pub max_files: Option<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AnalysisCancelParams, AnalysisStatusParams};
+
+    #[test]
+    fn analysis_run_id_does_not_require_project() {
+        let recent: AnalysisStatusParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(recent.project, None);
+        assert_eq!(recent.run_id, None);
+
+        let status: AnalysisStatusParams =
+            serde_json::from_value(serde_json::json!({"run_id": "run"})).unwrap();
+        assert_eq!(status.project, None);
+        assert_eq!(status.run_id.as_deref(), Some("run"));
+
+        let cancel: AnalysisCancelParams =
+            serde_json::from_value(serde_json::json!({"run_id": "run"})).unwrap();
+        assert_eq!(cancel.project, None);
+        assert_eq!(cancel.run_id, "run");
+    }
 }

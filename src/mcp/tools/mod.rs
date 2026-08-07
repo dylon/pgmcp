@@ -274,6 +274,7 @@ pub mod tool_extended_centrality;
 pub mod tool_function_communities;
 pub mod tool_function_kcore;
 pub mod tool_recursive_clusters;
+pub mod tool_semantic_analysis;
 
 // Graph-roadmap Phase 2.6 — Tier-A graph algorithms (file or call graph).
 pub mod graph_scope;

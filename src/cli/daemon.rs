@@ -250,6 +250,13 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
     // Retry on transient lock contention (e.g. an orphaned backend from a killed
     // prior instance still holding ACCESS SHARE) instead of aborting startup.
     db::migrations::run_migrations_with_lock_retry(&db_pool, &config_snapshot.vector, true).await?;
+    let requeued_analysis_runs = crate::analysis::store::requeue_interrupted_runs(&db_pool).await?;
+    if requeued_analysis_runs > 0 {
+        info!(
+            requeued_analysis_runs,
+            "returned analysis runs interrupted by the prior daemon process to the durable queue"
+        );
+    }
     info!("Database initialized");
 
     // Defer the memory_unified matview + HNSW rebuild OFF the startup critical
@@ -569,6 +576,15 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
         llm_extractor.clone(),
         cron_history_writer,
     );
+
+    // PostgreSQL is the durable analysis request queue. Dispatch and recovery
+    // run off the listener critical path and retry transient database/claim
+    // failures automatically; no external broker or dual-write is required.
+    let analysis_queue_dispatcher =
+        crate::mcp::tools::tool_semantic_analysis::spawn_analysis_queue_dispatcher(
+            system_ctx.clone(),
+            shutdown.cancellation_token(),
+        );
 
     // Restart-survival (ADR-018 §5): each recurring cron's first-tick delay is
     // computed from its last persisted successful completion instead of a fresh
@@ -1658,6 +1674,18 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
             )
             .route("/api/reindex", axum::routing::post(api::handlers::reindex))
             .route(
+                "/api/analysis/refresh",
+                axum::routing::post(api::handlers::analysis_refresh),
+            )
+            .route(
+                "/api/analysis/{project}/{run_id}",
+                axum::routing::get(api::handlers::analysis_status),
+            )
+            .route(
+                "/api/analysis/{project}/{run_id}/cancel",
+                axum::routing::post(api::handlers::analysis_cancel),
+            )
+            .route(
                 "/api/tasks/{task_id}",
                 axum::routing::get(api::handlers::task_status),
             )
@@ -1819,10 +1847,11 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
             info!("autostart_adapters: spawned claude (:3201) + codex (:3202) A2A leaf adapters");
         }
         // Time-to-bind marker for the recovery-times harness. The listener is up
-        // here; per-request serving-readiness (DB + ≥1 embedder worker) is gated
-        // separately (`/health` 200, `/api/search` 503-until-ready), and the
-        // initial scan continues in the background (see the `scan_complete`
-        // marker). Optional reranker/extractor models load in the background too.
+        // here. Core serving readiness requires the DB only (`/health` is 200),
+        // while embedding-dependent endpoints fail fast with their precise
+        // degraded reason until a worker recovers. The initial scan and optional
+        // model loading continue in the background (`scan_complete` marks the
+        // former).
         info!(
             target: "pgmcp::recovery_times",
             phase = "listening",
@@ -1996,6 +2025,12 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
         Ok(Ok(())) => info!("Cron history writer drained and exited"),
         Ok(Err(e)) => tracing::error!(error = %e, "Cron history writer task panicked"),
         Err(_) => tracing::error!("Cron history writer did not drain within 5s; aborting"),
+    }
+
+    match tokio::time::timeout(component_timeout, analysis_queue_dispatcher).await {
+        Ok(Ok(())) => info!("Analysis queue dispatcher exited"),
+        Ok(Err(e)) => tracing::error!(error = %e, "Analysis queue dispatcher task panicked"),
+        Err(_) => tracing::error!("Analysis queue dispatcher did not exit within 5s"),
     }
 
     // Close database pool (5s timeout)

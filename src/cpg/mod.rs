@@ -88,8 +88,9 @@ impl CpgService {
         };
 
         let Some(libcpg_lang) = build::map_language(&language) else {
-            // Benign, by-design condition (ADR-021 → warn!, not error!).
-            tracing::warn!(
+            // Benign, by-design condition. Project-wide callers aggregate
+            // these by language instead of emitting one warning per file.
+            tracing::debug!(
                 file_id,
                 language = %language,
                 "no libcpg Mode-A backend for this language"

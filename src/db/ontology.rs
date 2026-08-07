@@ -233,6 +233,16 @@ pub const NODE_TYPES: &[NodeTypeMeta] = &[
         source_table: "coordination_requests",
         has_embedding: true,
     },
+    // v83 semantic-analysis fact plane. Only current, actionable findings are
+    // projected into Graph RAG; the dense symbol/edge graph remains in its
+    // replaceable snapshot tables. Findings are graph-seeded through their
+    // project and canonical parser symbol rather than a duplicate embedding.
+    NodeTypeMeta {
+        key: "analysis_finding",
+        display: "Semantic Analysis Finding",
+        source_table: "analysis_findings",
+        has_embedding: false,
+    },
 ];
 
 /// CLOSED structural edge-type core: the edge_type *literals* emitted by
@@ -398,12 +408,17 @@ pub const EDGE_TYPES_CORE: &[EdgeTypeMeta] = &[
     },
     EdgeTypeMeta {
         key: "concerns",
-        display: "Concerns (coordination_request→work_item / agent_message)",
+        display: "Concerns (coordination_request→work_item/agent_message; analysis_finding→symbol)",
         directed: true,
     },
     EdgeTypeMeta {
         key: "requested",
         display: "Requested (agent→coordination_request)",
+        directed: true,
+    },
+    EdgeTypeMeta {
+        key: "found_in",
+        display: "Found In (analysis_finding→project)",
         directed: true,
     },
 ];

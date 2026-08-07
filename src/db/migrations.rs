@@ -101,6 +101,8 @@ mod v7_cge_orphan_cleanup;
 mod v80_polyglot_links;
 mod v81_attribution_and_telemetry;
 mod v82_cpg_cache_builder_signature;
+mod v83_semantic_analysis;
+mod v84_durable_analysis_tasks;
 mod v8_csm_protocols;
 mod v9_quality_report_history;
 mod versioning;
@@ -3219,6 +3221,25 @@ pub async fn run_migrations(
     )
     .await?;
 
+    // v83 — language-neutral, provenance-rich semantic analysis snapshots.
+    apply_step(
+        pool,
+        v83_semantic_analysis::SEMANTIC_ANALYSIS,
+        v83_semantic_analysis::SEMANTIC_ANALYSIS_NAME,
+        || v83_semantic_analysis::apply(pool),
+    )
+    .await?;
+
+    // v84 — durable task metadata/results for semantic refreshes and queued
+    // project-wide classic code analysis.
+    apply_step(
+        pool,
+        v84_durable_analysis_tasks::DURABLE_ANALYSIS_TASKS,
+        v84_durable_analysis_tasks::DURABLE_ANALYSIS_TASKS_NAME,
+        || v84_durable_analysis_tasks::apply(pool),
+    )
+    .await?;
+
     // Every-boot vocabulary-catalog reconcile (RC1 durable fix). Unconditional
     // and idempotent; closes the post-v2 catalog-drift gap that silently
     // FK-skipped symbol extraction for files carrying a newly-added effect.
@@ -3582,7 +3603,27 @@ pub(crate) const MEMORY_UNIFIED_NODES_SQL: &str = "
     SELECT 'coordination_request:' || id::TEXT, 'coordination_request',
            LEFT(COALESCE(reason, error_excerpt, status), 200), embedding, 0.55
       FROM coordination_requests
-      WHERE embedding IS NOT NULL";
+      WHERE embedding IS NOT NULL
+    UNION ALL
+    -- v83 — project only actionable, high-confidence semantic findings into
+    -- graph RAG. The dense compiler fact graph remains in replaceable snapshot
+    -- tables; projecting every call/ownership edge here would bloat the shared
+    -- retrieval graph and reintroduce stale-generation ambiguity.
+    SELECT 'analysis_finding:' || f.id::TEXT, 'analysis_finding',
+           LEFT(f.title || ' — ' || f.rationale, 200), NULL::VECTOR(1024),
+           CASE f.severity WHEN 'critical' THEN 1.0 WHEN 'high' THEN 0.9
+                           WHEN 'medium' THEN 0.7 ELSE 0.5 END
+      FROM analysis_findings f
+      JOIN semantic_snapshots ss ON ss.id = f.snapshot_id
+      JOIN analysis_runs ar ON ar.id = ss.run_id
+     WHERE ss.status = 'active' AND ar.status = 'completed'
+       AND f.confidence >= 0.8 AND f.severity <> 'info'
+       AND NOT EXISTS (SELECT 1 FROM indexed_files indexed
+                        WHERE indexed.project_id = ss.project_id
+                          AND indexed.indexed_at > ss.activated_at)
+       AND NOT EXISTS (SELECT 1 FROM projects project
+                        WHERE project.id = ss.project_id
+                          AND project.last_scanned_at > ss.activated_at)";
 
 /// Edges-view definition. Same single-source-of-truth posture as
 /// `MEMORY_UNIFIED_NODES_SQL` — F9's hash-gate covers both.
@@ -4042,6 +4083,35 @@ pub(crate) const MEMORY_UNIFIED_EDGES_SQL: &str = "CREATE MATERIALIZED VIEW memo
            'in_project', 0.4::DOUBLE PRECISION,
            created_at, resolved_at
       FROM coordination_requests
+    UNION ALL
+    -- v83 — selected semantic finding → owning project.
+    SELECT 'analysis_finding:' || f.id::TEXT, 'analysis_finding',
+           'project:' || ss.project_id::TEXT, 'project',
+           'found_in', f.confidence,
+           f.created_at, NULL::TIMESTAMPTZ
+      FROM analysis_findings f
+     JOIN semantic_snapshots ss ON ss.id = f.snapshot_id
+     JOIN analysis_runs ar ON ar.id = ss.run_id
+     WHERE ss.status = 'active' AND ar.status = 'completed'
+       AND f.confidence >= 0.8 AND f.severity <> 'info'
+       AND NOT EXISTS (SELECT 1 FROM indexed_files indexed WHERE indexed.project_id = ss.project_id AND indexed.indexed_at > ss.activated_at)
+       AND NOT EXISTS (SELECT 1 FROM projects project WHERE project.id = ss.project_id AND project.last_scanned_at > ss.activated_at)
+    UNION ALL
+    -- v83 — selected semantic finding → its canonical parser symbol when a
+    -- cross-plane range/identity join exists.
+    SELECT 'analysis_finding:' || f.id::TEXT, 'analysis_finding',
+           'symbol:' || s.parser_symbol_id::TEXT, 'symbol',
+           'concerns', f.confidence,
+           f.created_at, NULL::TIMESTAMPTZ
+      FROM analysis_findings f
+      JOIN semantic_snapshots ss ON ss.id = f.snapshot_id
+      JOIN analysis_runs ar ON ar.id = ss.run_id
+      JOIN semantic_symbols s ON s.snapshot_id = f.snapshot_id AND s.symbol_id = f.symbol_id
+     WHERE ss.status = 'active' AND ar.status = 'completed'
+       AND f.confidence >= 0.8 AND f.severity <> 'info'
+       AND s.parser_symbol_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM indexed_files indexed WHERE indexed.project_id = ss.project_id AND indexed.indexed_at > ss.activated_at)
+       AND NOT EXISTS (SELECT 1 FROM projects project WHERE project.id = ss.project_id AND project.last_scanned_at > ss.activated_at)
       ) e
      GROUP BY from_id, from_type, to_id, to_type, edge_type";
 

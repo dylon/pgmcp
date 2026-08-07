@@ -256,6 +256,7 @@ pub struct FunctionNodeRangeRow {
     pub start_line: i32,
     pub end_line: i32,
     pub parent_id: Option<i64>,
+    pub scope_path: Option<String>,
 }
 
 /// Fetch every function symbol in a project *with its line span* (P7c). Identical
@@ -273,7 +274,8 @@ pub async fn list_function_nodes_with_ranges_for_project(
                 f.language,
                 fs.start_line,
                 fs.end_line,
-                fs.parent_id
+                fs.parent_id,
+                fs.scope_path
          FROM file_symbols fs
          JOIN indexed_files f ON fs.file_id = f.id
          WHERE f.project_id = $1 AND fs.kind = 'function'",

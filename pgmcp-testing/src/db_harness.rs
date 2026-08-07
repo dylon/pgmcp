@@ -3,7 +3,7 @@
 //! Two complementary patterns:
 //!
 //! * [`TestTransaction`] (Pattern A) — opens a transaction against a shared
-//!   per-process template database. Drops ROLLBACK. Zero cleanup cost;
+//!   per-process database cloned from the migrated template. Drops ROLLBACK. Zero cleanup cost;
 //!   crash-safe by construction (nothing is ever committed). Best for
 //!   single-connection tests.
 //!
@@ -78,6 +78,10 @@ struct TestDbConfig {
     /// Shared template database for this process. Created once, dropped at
     /// process exit (best-effort via the orphan sweep).
     template_db: String,
+    /// Shared database used by rollback-only transaction tests. This must be
+    /// separate from `template_db`: PostgreSQL refuses to clone a template
+    /// while another session (including an idle pool connection) is attached.
+    transaction_db: String,
 }
 
 impl TestDbConfig {
@@ -122,6 +126,7 @@ impl TestDbConfig {
         Ok(Self {
             base_url,
             template_db: template_db_name(),
+            transaction_db: transaction_db_name(),
         })
     }
 
@@ -149,6 +154,10 @@ fn test_config_path() -> Option<PathBuf> {
 
 fn template_db_name() -> String {
     format!("pgmcp_test_shared_{}", std::process::id())
+}
+
+fn transaction_db_name() -> String {
+    format!("pgmcp_test_tx_{}", std::process::id())
 }
 
 fn per_test_db_name() -> String {
@@ -187,7 +196,12 @@ async fn run_orphan_sweep() -> Result<(), TestDbUnavailable> {
                 }
             };
             let rows: Vec<(String,)> = match sqlx::query_as(
-                "SELECT datname FROM pg_database WHERE datname LIKE 'pgmcp_test_%'",
+                "SELECT d.datname FROM pg_database d
+                 WHERE d.datname LIKE 'pgmcp_test_%'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pg_stat_activity active
+                       WHERE active.datname=d.datname
+                   )",
             )
             .fetch_all(&mut conn)
             .await
@@ -199,11 +213,10 @@ async fn run_orphan_sweep() -> Result<(), TestDbUnavailable> {
                 }
             };
             for (name,) in rows {
-                // Don't drop our own template — it hasn't been created yet
-                // when the sweep runs (we create it after the sweep
-                // completes), but be defensive in case of stale state
-                // from an earlier process reusing our pid after wrap.
-                if name == cfg.template_db {
+                // Keep templates owned by this or another live test process.
+                // The explicit own-name check is defensive against PID reuse;
+                // shared_pool will force-recreate its own database afterward.
+                if name == cfg.template_db || database_owner_process_is_alive(&name) {
                     continue;
                 }
                 drop_database_force(&mut conn, &name).await;
@@ -211,6 +224,18 @@ async fn run_orphan_sweep() -> Result<(), TestDbUnavailable> {
         })
         .await;
     Ok(())
+}
+
+/// Per-process template/transaction databases intentionally outlive all of
+/// their client connections. Preserve another concurrently running test
+/// process's connection-free template; ordinary per-test UUID databases are
+/// protected by the active-session predicate in `run_orphan_sweep`.
+fn database_owner_process_is_alive(name: &str) -> bool {
+    ["pgmcp_test_shared_", "pgmcp_test_tx_"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .and_then(|suffix| suffix.parse::<u32>().ok())
+        .is_some_and(|pid| Path::new("/proc").join(pid.to_string()).exists())
 }
 
 /// Terminate all connections to `db_name` then `DROP DATABASE IF EXISTS`.
@@ -234,8 +259,8 @@ async fn drop_database_force(conn: &mut PgConnection, db_name: &str) {
 }
 
 /// Get-or-create the per-process shared pool. First caller bootstraps:
-/// orphan-sweep → CREATE DATABASE for the template → run migrations →
-/// stash the pool. Subsequent callers reuse the same pool.
+/// orphan-sweep → create and migrate a connection-free template → clone the
+/// transaction database → stash its pool. Subsequent callers reuse the pool.
 async fn shared_pool() -> Result<&'static PgPool, TestDbUnavailable> {
     run_orphan_sweep().await?;
     SHARED_POOL
@@ -249,6 +274,7 @@ async fn shared_pool() -> Result<&'static PgPool, TestDbUnavailable> {
                 .await
                 .map_err(|e| TestDbUnavailable::ConnectFailed(e.to_string()))?;
             drop_database_force(&mut maint, &cfg.template_db).await;
+            drop_database_force(&mut maint, &cfg.transaction_db).await;
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE DATABASE \"{}\"",
                 cfg.template_db
@@ -272,7 +298,30 @@ async fn shared_pool() -> Result<&'static PgPool, TestDbUnavailable> {
             pgmcp::db::migrations::run_migrations(&pool, &vector_config, false)
                 .await
                 .map_err(|e| TestDbUnavailable::MigrationsFailed(e.to_string()))?;
-            Ok(pool)
+            // Keep the migrated template free of sessions so Pattern B can
+            // clone it even while Pattern A tests are running in parallel.
+            pool.close().await;
+
+            let mut maint = PgConnection::connect(&cfg.maintenance_url())
+                .await
+                .map_err(|e| TestDbUnavailable::ConnectFailed(e.to_string()))?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE \"{}\" WITH TEMPLATE \"{}\"",
+                cfg.transaction_db, cfg.template_db,
+            )))
+            .execute(&mut maint)
+            .await
+            .map_err(|e| {
+                TestDbUnavailable::SetupFailed(format!(
+                    "CREATE DATABASE {}: {}",
+                    cfg.transaction_db, e
+                ))
+            })?;
+            drop(maint);
+
+            PgPool::connect(&cfg.url_for(&cfg.transaction_db))
+                .await
+                .map_err(|e| TestDbUnavailable::ConnectFailed(e.to_string()))
         })
         .await
 }
@@ -481,6 +530,27 @@ password = "pw"
         let pid = std::process::id();
         assert!(name.contains(&pid.to_string()));
         assert!(name.starts_with("pgmcp_test_shared_"));
+    }
+
+    #[test]
+    fn transaction_db_name_is_distinct_and_contains_pid() {
+        let template = template_db_name();
+        let transaction = transaction_db_name();
+        assert_ne!(template, transaction);
+        assert!(transaction.contains(&std::process::id().to_string()));
+        assert!(transaction.starts_with("pgmcp_test_tx_"));
+    }
+
+    #[test]
+    fn owner_pid_detection_ignores_uuid_databases_and_dead_processes() {
+        assert!(database_owner_process_is_alive(&template_db_name()));
+        assert!(database_owner_process_is_alive(&transaction_db_name()));
+        assert!(!database_owner_process_is_alive(
+            "pgmcp_test_019fd8b609a978419e8f4addf060d697"
+        ));
+        assert!(!database_owner_process_is_alive(
+            "pgmcp_test_shared_4294967295"
+        ));
     }
 
     #[test]

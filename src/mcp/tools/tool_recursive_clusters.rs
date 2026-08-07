@@ -29,6 +29,7 @@ pub async fn tool_recursive_clusters(
             min_confidence: params.min_confidence,
             max_files: None,
             limit: params.limit.map(|value| value.max(1) as usize),
+            profile: None,
         },
     )
     .await

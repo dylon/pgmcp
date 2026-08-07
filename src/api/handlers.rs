@@ -21,10 +21,19 @@ use crate::db::queries::{
 pub async fn analyze_code(
     State(state): State<ApiState>,
     Json(params): Json<crate::mcp::server::AnalyzeCodeParams>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    crate::cpg::analysis::analyze_code(&state.system_ctx, params)
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    crate::mcp::tools::tool_analyze_code::execute_or_enqueue(&state.system_ctx, params)
         .await
-        .map(Json)
+        .map(|(value, queued)| {
+            (
+                if queued {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::OK
+                },
+                Json(value),
+            )
+        })
         .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:?}")))
 }
 
@@ -49,16 +58,99 @@ pub async fn reindex(
     ))
 }
 
+/// Queue a semantic refresh. Like reindex, this returns 202 immediately; the
+/// durable run UUID survives task-store eviction and daemon restarts.
+pub async fn analysis_refresh(
+    State(state): State<ApiState>,
+    Json(params): Json<crate::mcp::server::AnalysisRefreshParams>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let value = crate::mcp::tools::tool_semantic_analysis::enqueue_analysis_refresh(
+        &state.system_ctx,
+        params,
+    )
+    .await
+    .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:?}")))?;
+    Ok((StatusCode::ACCEPTED, Json(value)))
+}
+
+pub async fn analysis_status(
+    State(state): State<ApiState>,
+    Path((project, run_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let pool = state.system_ctx.db().pool().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL unavailable".to_string(),
+        )
+    })?;
+    let project_id = crate::db::queries::resolve_project_id(pool, Some(&project))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "project not found".to_string()))?;
+    let run_id = uuid::Uuid::parse_str(&run_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid run id: {e}")))?;
+    crate::analysis::store::run_status(pool, project_id, Some(run_id))
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+pub async fn analysis_cancel(
+    State(state): State<ApiState>,
+    Path((project, run_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let pool = state.system_ctx.db().pool().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL unavailable".to_string(),
+        )
+    })?;
+    let project_id = crate::db::queries::resolve_project_id(pool, Some(&project))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "project not found".to_string()))?;
+    let run_id = uuid::Uuid::parse_str(&run_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid run id: {e}")))?;
+    let task_id = crate::analysis::store::task_for_run(pool, project_id, run_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "analysis run not found".to_string()))?;
+    let cancellation_requested = crate::analysis::store::cancel_run(pool, run_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let task = if cancellation_requested {
+        state.system_ctx.task_store().cancel_task(&task_id)
+    } else {
+        state.system_ctx.task_store().get_task(&task_id)
+    };
+    Ok(Json(serde_json::json!({
+        "run_id":run_id,"taskId":task_id,
+        "status":if cancellation_requested { "cancelled" } else { "unchanged_terminal" },
+        "task_resident":task.is_some(),
+        "cancellation_requested":cancellation_requested
+    })))
+}
+
 /// Read the current state of one daemon task.
 pub async fn task_status(
     State(state): State<ApiState>,
     Path(task_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let task = state
-        .system_ctx
-        .task_store()
-        .get_task(&task_id)
-        .ok_or((StatusCode::NOT_FOUND, format!("task not found: {task_id}")))?;
+    let task = if let Some(pool) = state.system_ctx.db().pool()
+        && let Some(row) = crate::analysis::store::durable_task(pool, &task_id)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("durable task lookup failed: {e}"),
+                )
+            })? {
+        crate::mcp::tasks::task_from_durable_analysis(&row)
+    } else if let Some(task) = state.system_ctx.task_store().get_task(&task_id) {
+        task
+    } else {
+        return Err((StatusCode::NOT_FOUND, format!("task not found: {task_id}")));
+    };
     serde_json::to_value(task).map(Json).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -73,14 +165,34 @@ pub async fn task_result(
     State(state): State<ApiState>,
     Path(task_id): Path<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
-    if let Some(result) = state.system_ctx.task_store().get_result(&task_id) {
+    let durable = if let Some(pool) = state.system_ctx.db().pool() {
+        crate::analysis::store::durable_task(pool, &task_id)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("durable task lookup failed: {e}"),
+                )
+            })?
+    } else {
+        None
+    };
+    let (task, durable_result) = if let Some(row) = durable {
+        let result = row.result.clone();
+        (crate::mcp::tasks::task_from_durable_analysis(&row), result)
+    } else if let Some(result) = state.system_ctx.task_store().get_result(&task_id) {
+        return Ok((StatusCode::OK, Json(result)));
+    } else {
+        let task = state
+            .system_ctx
+            .task_store()
+            .get_task(&task_id)
+            .ok_or((StatusCode::NOT_FOUND, format!("task not found: {task_id}")))?;
+        (task, None)
+    };
+    if let Some(result) = durable_result {
         return Ok((StatusCode::OK, Json(result)));
     }
-    let task = state
-        .system_ctx
-        .task_store()
-        .get_task(&task_id)
-        .ok_or((StatusCode::NOT_FOUND, format!("task not found: {task_id}")))?;
     let value = serde_json::to_value(task).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -101,10 +213,36 @@ pub async fn task_cancel(
     State(state): State<ApiState>,
     Path(task_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let task = state
-        .system_ctx
-        .task_store()
-        .cancel_task(&task_id)
+    let durable_task = if let Some(pool) = state.system_ctx.db().pool() {
+        let cancelled = crate::analysis::store::cancel_run_by_task(pool, &task_id)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("durable task cancellation failed: {e}"),
+                )
+            })?;
+        let row = crate::analysis::store::durable_task(pool, &task_id)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("durable task lookup failed: {e}"),
+                )
+            })?;
+        if row.is_some() {
+            if cancelled {
+                state.system_ctx.task_store().cancel_task(&task_id);
+            }
+            row.map(|row| crate::mcp::tasks::task_from_durable_analysis(&row))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let task = durable_task
+        .or_else(|| state.system_ctx.task_store().cancel_task(&task_id))
         .ok_or((StatusCode::NOT_FOUND, format!("task not found: {task_id}")))?;
     serde_json::to_value(task).map(Json).map_err(|e| {
         (
@@ -121,16 +259,15 @@ pub async fn task_cancel(
 /// Lightweight liveness probe for k8s probes, systemd watchdogs, uptime
 /// monitors, and the `~/.claude/hooks/pgmcp-*.sh` PreToolUse hooks
 /// (which check this with a 300 ms timeout before deciding whether to
-/// inject pgmcp context). Reads only an atomic phase from the
-/// `DaemonLifecycle` — does not touch the DB or any worker pool.
+/// inject pgmcp context). Reads only atomic health counters plus the
+/// embedder's tiny in-memory failure snapshot — it performs no DB query and
+/// never touches the model.
 ///
-/// 200 OK when the daemon is **serving-ready** — the DB pool is up (migrations
-/// ran before the listener bound) AND ≥1 embedder worker has loaded its model —
-/// else 503 SERVICE_UNAVAILABLE. Serving-readiness is deliberately decoupled
-/// from the `Ready` *phase* (which means the initial file scan has finished):
-/// search and RAG can be answered as soon as the service is able to, during the
-/// initial scan, rather than waiting the whole scan out. The body reports
-/// `phase` for index-progress visibility plus the readiness breakdown.
+/// 200 OK when the daemon's **core service** is ready — the DB pool is live —
+/// even if optional GPU-backed capabilities are warming or unavailable. This
+/// lets tracker, metadata, lexical, and other database-backed requests proceed
+/// during the initial scan and during a CUDA outage. The body separately
+/// reports full/capability readiness so semantic clients can degrade cleanly.
 ///
 /// Intended to be polled at high frequency. Distinct from `/api/status`,
 /// which returns a rich snapshot but issues ~10 SQL `COUNT(*)` queries.
@@ -142,24 +279,51 @@ pub async fn health(State(state): State<ApiState>) -> impl IntoResponse {
     // exist (false in CLI mode) AND the breaker must report up.
     let db_snap = state.stats.db_health().snapshot();
     let db_ready = db_snap.up && state.db.pool().is_some();
-    let embedder_ready = state.query_embedder.is_ready();
-    let serving_ready = db_ready && embedder_ready;
+    let embedder = state.query_embedder.health();
+    let (status, payload) = health_payload(
+        state.lifecycle.current().label(),
+        db_ready,
+        (!db_snap.up).then_some(db_snap.down_since_epoch),
+        embedder,
+    );
+    (status, Json(payload))
+}
+
+fn health_payload(
+    phase: &str,
+    db_ready: bool,
+    db_down_since: Option<u64>,
+    embedder: crate::embed::pool::EmbedderHealthSnapshot,
+) -> (StatusCode, serde_json::Value) {
+    let embedder_ready = embedder.ready_workers > 0;
+    let serving_ready = db_ready;
+    let fully_ready = db_ready && embedder_ready;
     let mut payload = serde_json::json!({
-        "phase": state.lifecycle.current().label(),
+        "phase": phase,
         "serving_ready": serving_ready,
+        "fully_ready": fully_ready,
+        "degraded": serving_ready && !fully_ready,
         "db_ready": db_ready,
         "embedder_ready": embedder_ready,
-        "ready_workers": state.query_embedder.ready_workers(),
+        "ready_workers": embedder.ready_workers,
+        "embedder": embedder,
+        "capabilities": {
+            "tracker": db_ready,
+            "metadata": db_ready,
+            "lexical_search": db_ready,
+            "semantic_search": embedder_ready,
+            "indexing": embedder_ready,
+        },
     });
-    if !db_snap.up {
-        payload["db_down_since"] = serde_json::json!(db_snap.down_since_epoch);
+    if let Some(db_down_since) = db_down_since {
+        payload["db_down_since"] = serde_json::json!(db_down_since);
     }
-    let body = Json(payload);
-    if serving_ready {
-        (StatusCode::OK, body)
+    let status = if serving_ready {
+        StatusCode::OK
     } else {
-        (StatusCode::SERVICE_UNAVAILABLE, body)
-    }
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, payload)
 }
 
 // ============================================================================
@@ -425,9 +589,16 @@ pub async fn search(
     // ~300ms–3s budget. The hook treats 503 as "skip pgmcp this turn" and falls
     // back cleanly.
     if !state.query_embedder.is_ready() {
+        let health = state.query_embedder.health();
+        let detail = health
+            .last_error
+            .unwrap_or_else(|| "embedding workers are still warming up".to_string());
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "embedder warming up".to_string(),
+            format!(
+                "semantic search unavailable (embedder {}): {detail}",
+                health.status
+            ),
         ));
     }
 
@@ -443,7 +614,7 @@ pub async fn search(
                 .rag_search_failures_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::SERVICE_UNAVAILABLE,
                 format!("Embedding failed: {}", e),
             )
         })?;
@@ -1121,25 +1292,28 @@ pub async fn session_observe(
 
     let sha256 = crate::sessions::prompt_sha256(&req.prompt);
 
-    // Embed the prompt for cross-session retrieval (and to populate the
-    // vector column on the row we're about to insert).
-    let embedding = state
-        .query_embedder
-        .embed_query(req.prompt.clone())
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Embedding failed: {}", e),
-            )
-        })?;
+    // Embed the prompt for cross-session retrieval when that capability is
+    // available. Mandate extraction, prompt persistence, digests, and mailbox
+    // delivery are database-backed and must continue during a CUDA outage. A
+    // NULL vector is intentionally picked up by the migration cron after GPU
+    // recovery.
+    let embedding = match state.query_embedder.embed_query(req.prompt.clone()).await {
+        Ok(embedding) => Some(embedding),
+        Err(error) => {
+            tracing::debug!(
+                error = %error,
+                "session prompt embedding unavailable; continuing without semantic RAG"
+            );
+            None
+        }
+    };
 
     let prompt_id = crate::sessions::insert_prompt(
         pool,
         req.session_id,
         &req.prompt,
         &sha256,
-        Some(&embedding),
+        embedding.as_deref(),
     )
     .await
     .map_err(|e| {
@@ -1236,12 +1410,14 @@ pub async fn session_observe(
 
     // Optional RAG hits using the existing semantic_search path.
     let mut rag_hits: Vec<SearchResultItem> = Vec::new();
-    if req.include_rag {
+    if req.include_rag
+        && let Some(embedding) = embedding.as_deref()
+    {
         let limit = req.rag_limit.unwrap_or(5).clamp(1, 20);
         let ef_search = state.config.load().vector.ef_search;
         if let Ok(hits) = state
             .db
-            .semantic_search(&embedding, limit, None, None, ef_search, false)
+            .semantic_search(embedding, limit, None, None, ef_search, false)
             .await
         {
             rag_hits = hits
@@ -3779,4 +3955,44 @@ fn json_error(e: serde_json::Error) -> (StatusCode, String) {
         StatusCode::INTERNAL_SERVER_ERROR,
         format!("json serialization failed: {e}"),
     )
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn core_is_ready_while_embedding_capability_is_degraded() {
+        let embedder = crate::embed::pool::EmbedderHealthSnapshot {
+            status: "circuit_open",
+            ready_workers: 0,
+            last_error: Some("CUDA driver mismatch".into()),
+            next_retry_epoch_ms: Some(42),
+        };
+        let (status, payload) = health_payload("scanning", true, None, embedder);
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["serving_ready"], true);
+        assert_eq!(payload["fully_ready"], false);
+        assert_eq!(payload["degraded"], true);
+        assert_eq!(payload["capabilities"]["tracker"], true);
+        assert_eq!(payload["capabilities"]["semantic_search"], false);
+        assert_eq!(payload["embedder"]["status"], "circuit_open");
+    }
+
+    #[test]
+    fn database_outage_keeps_core_health_unavailable() {
+        let embedder = crate::embed::pool::EmbedderHealthSnapshot {
+            status: "ready",
+            ready_workers: 1,
+            last_error: None,
+            next_retry_epoch_ms: None,
+        };
+        let (status, payload) = health_payload("ready", false, Some(123), embedder);
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(payload["serving_ready"], false);
+        assert_eq!(payload["fully_ready"], false);
+        assert_eq!(payload["db_down_since"], 123);
+    }
 }

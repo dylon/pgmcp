@@ -624,6 +624,7 @@ impl<'a> ContextTapeRunner<'a> {
                 metric_name: cell.metric.as_str(),
                 samples: &cell.samples,
                 unit_keys: None,
+                dimensions: None,
                 is_warmup: false,
             },
         )

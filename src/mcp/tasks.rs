@@ -59,6 +59,40 @@ impl TaskStore {
         (task_id, cancel_flag)
     }
 
+    /// Rehydrate a durable queued task after daemon restart. The returned
+    /// cancellation flag is installed in the normal live task store, so both
+    /// MCP task cancellation and analysis cancellation stop the resumed worker
+    /// promptly instead of merely preventing its final database commit.
+    pub fn restore_working_task(
+        &self,
+        task_id: &str,
+        tool_name: &str,
+        created_at: chrono::DateTime<Utc>,
+    ) -> Arc<AtomicBool> {
+        if let Some(existing) = self.tasks.get(task_id) {
+            return Arc::clone(&existing.cancel_flag);
+        }
+        let now = Utc::now().to_rfc3339();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let task = Task::new(
+            task_id.to_string(),
+            TaskStatus::Working,
+            created_at.to_rfc3339(),
+            now,
+        )
+        .with_status_message(format!("{tool_name} resumed after daemon restart"))
+        .with_poll_interval(1000);
+        self.tasks.insert(
+            task_id.to_string(),
+            TaskState {
+                task,
+                result: None,
+                cancel_flag: Arc::clone(&cancel_flag),
+            },
+        );
+        cancel_flag
+    }
+
     /// Update the progress message for a task.
     pub fn update_progress(&self, task_id: &str, message: &str) {
         if let Some(mut entry) = self.tasks.get_mut(task_id) {
@@ -143,6 +177,47 @@ impl TaskStore {
     }
 }
 
+/// Reconstruct standard MCP task metadata from the durable analysis-run row.
+/// This is used only when the in-memory task has been evicted or the daemon
+/// restarted; live tasks continue to use their cancellation flag in TaskStore.
+pub fn task_from_durable_analysis(row: &crate::analysis::store::DurableAnalysisTask) -> Task {
+    let status = match row.status.as_str() {
+        "completed" => TaskStatus::Completed,
+        "failed" => TaskStatus::Failed,
+        "cancelled" => TaskStatus::Cancelled,
+        _ => TaskStatus::Working,
+    };
+    let updated = row
+        .completed_at
+        .or(row.started_at)
+        .unwrap_or(row.created_at)
+        .to_rfc3339();
+    let message = row
+        .error
+        .clone()
+        .or_else(|| {
+            row.progress
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            row.progress
+                .get("phase")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| row.status.clone());
+    Task::new(
+        row.task_id.clone(),
+        status,
+        row.created_at.to_rfc3339(),
+        updated,
+    )
+    .with_status_message(message)
+    .with_poll_interval(1000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +248,19 @@ mod tests {
         assert_eq!(
             store.get_result(&task_id),
             Some(serde_json::json!({"ok": true}))
+        );
+    }
+
+    #[test]
+    fn restored_task_uses_the_normal_cancellation_flag() {
+        let store = TaskStore::new();
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let cancel = store.restore_working_task(&task_id, "analysis_refresh", Utc::now());
+        store.cancel_task(&task_id).expect("restored task exists");
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(
+            store.get_task(&task_id).expect("restored task").status,
+            TaskStatus::Cancelled
         );
     }
 }

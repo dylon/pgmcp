@@ -13,6 +13,11 @@ use crate::error::{PgmcpError, Result};
 /// Top-level configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Config {
+    /// `[analysis]` — durable semantic-analysis snapshot defaults. External
+    /// compiler sidecars are never executed unless the project opts into a
+    /// trusted execution mode in `.pgmcp.toml`.
+    #[serde(default)]
+    pub analysis: AnalysisConfig,
     #[serde(default)]
     pub workspace: WorkspaceConfig,
     #[serde(default)]
@@ -139,6 +144,65 @@ pub struct Config {
     /// stays inert and the serving path simply falls back to the body.
     #[serde(default)]
     pub summary: SummaryConfig,
+}
+
+/// Global limits for the semantic fact plane. These are operational limits;
+/// language/build choices live in the per-project override because running a
+/// build system is a trust decision about that repository.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_cargo_binary")]
+    pub cargo_binary: String,
+    #[serde(default = "default_cargo_expand_binary")]
+    pub cargo_expand_binary: String,
+    #[serde(default = "default_rust_analyzer_binary")]
+    pub rust_analyzer_binary: String,
+    #[serde(default = "default_analysis_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_analysis_output_bytes")]
+    pub max_output_bytes: usize,
+    #[serde(default = "default_analysis_retained_snapshots")]
+    pub retained_snapshots_per_profile: usize,
+}
+
+impl Default for AnalysisConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cargo_binary: default_cargo_binary(),
+            cargo_expand_binary: default_cargo_expand_binary(),
+            rust_analyzer_binary: default_rust_analyzer_binary(),
+            timeout_secs: default_analysis_timeout_secs(),
+            max_output_bytes: default_analysis_output_bytes(),
+            retained_snapshots_per_profile: default_analysis_retained_snapshots(),
+        }
+    }
+}
+
+fn default_cargo_binary() -> String {
+    "cargo".to_string()
+}
+
+fn default_cargo_expand_binary() -> String {
+    "cargo-expand".to_string()
+}
+
+fn default_rust_analyzer_binary() -> String {
+    "rust-analyzer".to_string()
+}
+
+fn default_analysis_timeout_secs() -> u64 {
+    600
+}
+
+fn default_analysis_output_bytes() -> usize {
+    256 * 1024 * 1024
+}
+
+fn default_analysis_retained_snapshots() -> usize {
+    2
 }
 
 /// `[summary]` — P6c per-chunk extractive-summary generation. See the field docs
@@ -4920,6 +4984,75 @@ pub struct ProjectOverride {
     /// `findings-promotion` cron for this project.
     #[serde(default)]
     pub tracker: Option<ProjectTrackerOverride>,
+    /// Semantic compiler-fact extraction. `safe` is the default and parses
+    /// indexed source only. `trusted` may execute rust-analyzer/Cargo metadata
+    /// and resolve compiler identities for the configured build profiles.
+    #[serde(default)]
+    pub analysis: Option<ProjectAnalysisOverride>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectAnalysisOverride {
+    #[serde(default = "default_analysis_mode")]
+    pub execution_mode: String,
+    #[serde(default = "default_rust_analysis_profiles")]
+    pub rust_profiles: Vec<RustAnalysisProfile>,
+    /// Named entry points that can reach consensus-sensitive behavior.
+    #[serde(default)]
+    pub consensus_sinks: Vec<String>,
+    /// Wrapper/container names whose generic argument is an owning edge.
+    #[serde(default)]
+    pub owning_wrappers: Vec<String>,
+}
+
+impl Default for ProjectAnalysisOverride {
+    fn default() -> Self {
+        Self {
+            execution_mode: default_analysis_mode(),
+            rust_profiles: default_rust_analysis_profiles(),
+            consensus_sinks: Vec::new(),
+            owning_wrappers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RustAnalysisProfile {
+    pub name: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub all_features: bool,
+    #[serde(default)]
+    pub no_default_features: bool,
+    pub target: Option<String>,
+    #[serde(default)]
+    pub cfgs: Vec<String>,
+}
+
+fn default_analysis_mode() -> String {
+    "safe".to_string()
+}
+
+fn default_rust_analysis_profiles() -> Vec<RustAnalysisProfile> {
+    vec![
+        RustAnalysisProfile {
+            name: "default".to_string(),
+            features: Vec::new(),
+            all_features: false,
+            no_default_features: false,
+            target: None,
+            cfgs: Vec::new(),
+        },
+        RustAnalysisProfile {
+            name: "all-features".to_string(),
+            features: Vec::new(),
+            all_features: true,
+            no_default_features: false,
+            target: None,
+            cfgs: Vec::new(),
+        },
+    ]
 }
 
 /// Per-project tracker override (`[tracker]` in `.pgmcp.toml`). All knobs are
@@ -5089,6 +5222,7 @@ impl ProjectOverride {
             // fresh project does not auto-promote findings until it sets
             // `[tracker] auto_promote_findings = true`.
             tracker: None,
+            analysis: None,
         };
         toml::to_string_pretty(&default).expect("Failed to serialize default project override")
     }
@@ -5638,6 +5772,42 @@ mod tests {
         let toml_str = ProjectOverride::default_toml();
         let _parsed: ProjectOverride =
             toml::from_str(&toml_str).expect("Default project override TOML should parse");
+    }
+
+    #[test]
+    fn semantic_analysis_is_safe_by_default_with_two_profiles() {
+        let config = AnalysisConfig::default();
+        assert!(config.enabled);
+        let project = ProjectAnalysisOverride::default();
+        assert_eq!(project.execution_mode, "safe");
+        assert_eq!(
+            project
+                .rust_profiles
+                .iter()
+                .map(|profile| profile.name.as_str())
+                .collect::<Vec<_>>(),
+            ["default", "all-features"]
+        );
+        assert!(project.rust_profiles[1].all_features);
+    }
+
+    #[test]
+    fn project_can_opt_into_trusted_semantic_analysis() {
+        let parsed: ProjectOverride = toml::from_str(
+            r#"
+            [analysis]
+            execution_mode = "trusted"
+            consensus_sinks = ["consensus::select_comm"]
+
+            [[analysis.rust_profiles]]
+            name = "consensus"
+            features = ["consensus"]
+            "#,
+        )
+        .expect("parse semantic analysis override");
+        let analysis = parsed.analysis.expect("analysis section");
+        assert_eq!(analysis.execution_mode, "trusted");
+        assert_eq!(analysis.rust_profiles[0].features, ["consensus"]);
     }
 
     #[test]

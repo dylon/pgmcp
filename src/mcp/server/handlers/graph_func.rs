@@ -97,7 +97,7 @@ complicate testing, and risk unbounded recursion."
         .await
     }
     #[tool(
-        description = "Canonical libcpg-backed SCC, direct/mutual-recursion, and time/space-complexity analysis for one indexed file or project. Returns source locations, coverage/noise statistics, and conservative cross-file call evidence. USE WHEN: identifying stack-safety refactors or asymptotic optimization candidates without trusting ambiguous same-named method resolution."
+        description = "Canonical code analysis for one indexed file or project. The classic libcpg SCC/complexity set runs on demand; semantic selectors read the active replaceable snapshot for typed SCCs, ownership/drop glue, stack risk, provenance, memory slope, representation escape, and consensus reachability. Returns source locations and explicit coverage/noise limits."
     )]
     async fn analyze_code(
         &self,
@@ -111,6 +111,99 @@ complicate testing, and risk unbounded recursion."
             &_ctx,
             &summarize_debug(&params),
             crate::mcp::tools::tool_analyze_code::tool_analyze_code(self.ctx(), params),
+        )
+        .await
+    }
+    #[tool(
+        description = "Queue a replaceable semantic fact snapshot for all requested build profiles. Rust trusted mode combines rust-analyzer SCIP stable symbols with compiler-expanded field facts; safe mode and other languages use conservative parser/resolver facts. Persists typed SCC, recursive ownership/drop glue, stack risk, generator provenance, traversal/memory, representation escape, and consensus findings without changing source or tracker state."
+    )]
+    async fn analysis_refresh(
+        &self,
+        Parameters(params): Parameters<AnalysisRefreshParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "analysis_refresh",
+            5,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_semantic_analysis::tool_analysis_refresh(self.ctx(), params),
+        )
+        .await
+    }
+    #[tool(
+        description = "Read durable semantic/classic analysis progress and failure/completion state. Accepts a run UUID alone, a project filter, both for ownership validation, or neither for the daemon's 20 most recent runs."
+    )]
+    async fn analysis_status(
+        &self,
+        Parameters(params): Parameters<AnalysisStatusParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "analysis_status",
+            30,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_semantic_analysis::tool_analysis_status(self.ctx(), params),
+        )
+        .await
+    }
+    #[tool(
+        description = "Cancel a queued or running semantic-analysis refresh by durable run UUID."
+    )]
+    async fn analysis_cancel(
+        &self,
+        Parameters(params): Parameters<AnalysisCancelParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "analysis_cancel",
+            30,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_semantic_analysis::tool_analysis_cancel(self.ctx(), params),
+        )
+        .await
+    }
+    #[tool(
+        description = "Generate (without writing source) a behavioral-equivalence scaffold pairing a recursive oracle with an iterative/PDA replacement: shallow exhaustive, randomized differential, deep small-stack gates, and verifier obligations."
+    )]
+    async fn behavioral_equivalence_harness(
+        &self,
+        Parameters(params): Parameters<BehavioralEquivalenceHarnessParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "behavioral_equivalence_harness",
+            60,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_semantic_analysis::tool_behavioral_equivalence_harness(
+                self.ctx(),
+                params,
+            ),
+        )
+        .await
+    }
+    #[tool(
+        description = "Audit an epic/campaign across tracker items, indexed living documents, tests, and active semantic symbols; flags status contradictions, obsolete tests, and deleted API references without mutating tracker state."
+    )]
+    async fn campaign_audit(
+        &self,
+        Parameters(params): Parameters<CampaignAuditParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "campaign_audit",
+            60,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::tool_semantic_analysis::tool_campaign_audit(self.ctx(), params),
         )
         .await
     }

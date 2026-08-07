@@ -31,7 +31,16 @@ fn spawn_embed_drain(
     backend: Arc<dyn EmbeddingBackend>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        while let Ok(req) = rx.recv() {
+        loop {
+            // crossbeam's `recv` blocks the OS thread. Running it directly in
+            // this async task deadlocks tests on a one-worker Tokio runtime:
+            // the receiver parks the only executor thread before `process_file`
+            // can enqueue work or drop the final sender. Isolate only the
+            // blocking wait; embedding and database writes remain async.
+            let receiver = rx.clone();
+            let Ok(Ok(req)) = tokio::task::spawn_blocking(move || receiver.recv()).await else {
+                break;
+            };
             match req {
                 EmbedIndexRequest::File(er) => {
                     for chunk in &er.chunks {
