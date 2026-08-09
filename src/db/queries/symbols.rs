@@ -255,6 +255,7 @@ pub async fn bulk_insert_file_symbols(
         .iter()
         .map(|s| s.scope_depth.map(|d| d as i32))
         .collect();
+    let test_only_flags: Vec<bool> = symbols.iter().map(|s| s.is_test_only).collect();
 
     // Generate a per-batch ordinal so RETURNING comes back in input order
     // even when ON CONFLICT DO UPDATE fires.
@@ -271,22 +272,22 @@ pub async fn bulk_insert_file_symbols(
                  $1::int4[], $2::int8[], $3::text[], $4::text[],
                  $5::int4[], $6::int4[], $7::text[], $8::text[],
                  $9::text[], $10::jsonb[], $11::jsonb[], $12::jsonb[],
-                 $13::text[], $14::int4[]
+                 $13::text[], $14::int4[], $15::bool[]
              ) AS u(
                  ord, file_id, name, kind, start_line, end_line, visibility, signature,
                  return_type_raw, return_type_tags_json, return_type_shape, generic_params,
-                 scope_path, scope_depth
+                 scope_path, scope_depth, is_test_only
              )
          ),
          inserted AS (
              INSERT INTO file_symbols (
                  file_id, name, kind, start_line, end_line, visibility, signature,
                  return_type_raw, return_type_tags, return_type_shape, generic_params,
-                 scope_path, scope_depth
+                 scope_path, scope_depth, is_test_only
              )
              SELECT file_id, name, kind, start_line, end_line, visibility, signature,
                     return_type_raw, return_type_tags, return_type_shape, generic_params,
-                    scope_path, scope_depth
+                    scope_path, scope_depth, is_test_only
              FROM input
              ON CONFLICT (file_id, kind, name, start_line) DO UPDATE SET
                  end_line = EXCLUDED.end_line,
@@ -297,7 +298,8 @@ pub async fn bulk_insert_file_symbols(
                  return_type_shape = EXCLUDED.return_type_shape,
                  generic_params = EXCLUDED.generic_params,
                  scope_path = EXCLUDED.scope_path,
-                 scope_depth = EXCLUDED.scope_depth
+                 scope_depth = EXCLUDED.scope_depth,
+                 is_test_only = EXCLUDED.is_test_only
              RETURNING id, file_id, kind, name, start_line
          )
          SELECT input.ord, inserted.id
@@ -319,6 +321,7 @@ pub async fn bulk_insert_file_symbols(
     .bind(&generic_params)
     .bind(&scope_paths)
     .bind(&scope_depths)
+    .bind(&test_only_flags)
     .fetch_all(pool)
     .await?;
 

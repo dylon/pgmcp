@@ -252,7 +252,15 @@ pub struct StatsTracker {
     // Scan counters
     pub files_scanned: AtomicU64,
     pub files_skipped: AtomicU64,
+    /// Stale paths observed by reconciliation, whether or not deletion won.
+    pub files_stale_detected: AtomicU64,
+    /// Rows actually deleted. Kept under the historical name for API
+    /// compatibility; unlike the old implementation it is never speculative.
     pub files_stale_removed: AtomicU64,
+    /// Bounded deletion batches that exhausted their retries.
+    pub files_stale_delete_failures: AtomicU64,
+    /// True while the latest reconciliation left stale rows behind.
+    pub index_reconcile_degraded: AtomicBool,
     /// Rows updated by `update_projects_scanned_by_workspace` calls — one
     /// per successful workspace walk completion (initial scan + every
     /// rescan command). A reliable "did the scanner actually run" signal
@@ -934,7 +942,10 @@ impl StatsTracker {
             last_index_timestamp: AtomicU64::new(0),
             files_scanned: AtomicU64::new(0),
             files_skipped: AtomicU64::new(0),
+            files_stale_detected: AtomicU64::new(0),
             files_stale_removed: AtomicU64::new(0),
+            files_stale_delete_failures: AtomicU64::new(0),
+            index_reconcile_degraded: AtomicBool::new(false),
             last_scanned_writes: AtomicU64::new(0),
             last_verified_writes: AtomicU64::new(0),
             files_bounded_skipped: AtomicU64::new(0),
@@ -1514,7 +1525,10 @@ impl StatsTracker {
             "embedding_duration_ms": self.embedding_duration_ms.load(Ordering::Acquire),
             "files_scanned": self.files_scanned.load(Ordering::Acquire),
             "files_skipped": self.files_skipped.load(Ordering::Acquire),
+            "files_stale_detected": self.files_stale_detected.load(Ordering::Acquire),
             "files_stale_removed": self.files_stale_removed.load(Ordering::Acquire),
+            "files_stale_delete_failures": self.files_stale_delete_failures.load(Ordering::Acquire),
+            "index_reconcile_state": if self.index_reconcile_degraded.load(Ordering::Acquire) { "degraded" } else { "clean" },
             "last_scanned_writes": self.last_scanned_writes.load(Ordering::Acquire),
             "last_verified_writes": self.last_verified_writes.load(Ordering::Acquire),
             "files_bounded_skipped": self.files_bounded_skipped.load(Ordering::Acquire),

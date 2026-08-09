@@ -71,7 +71,7 @@ pub(crate) async fn call_daemon_tool_url(
         Reqwest12StreamableClient::default(),
         StreamableHttpClientTransportConfig::with_uri(mcp_url.to_string()),
     );
-    let client = rmcp::serve_client((), transport)
+    let mut client = rmcp::serve_client((), transport)
         .await
         .map_err(|e| anyhow::anyhow!("failed to connect to daemon MCP endpoint: {e}"))?;
     let arguments = args
@@ -79,11 +79,20 @@ pub(crate) async fn call_daemon_tool_url(
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("tool arguments must be a JSON object"))?;
     let request = CallToolRequestParams::new(tool_name.to_string()).with_arguments(arguments);
-    client
-        .peer()
-        .call_tool(request)
-        .await
-        .map_err(|e| anyhow::anyhow!("daemon tool {tool_name} failed: {e}"))
+    let call_result = client.peer().call_tool(request).await;
+    let close_result = client.close().await;
+    match (call_result, close_result) {
+        (Ok(result), Ok(_)) => Ok(result),
+        (Err(call_error), Ok(_)) => Err(anyhow::anyhow!(
+            "daemon tool {tool_name} failed: {call_error}"
+        )),
+        (Ok(_), Err(close_error)) => Err(anyhow::anyhow!(
+            "daemon MCP client shutdown failed after calling {tool_name}: {close_error}"
+        )),
+        (Err(call_error), Err(close_error)) => Err(anyhow::anyhow!(
+            "daemon tool {tool_name} failed: {call_error}; MCP client shutdown also failed: {close_error}"
+        )),
+    }
 }
 
 #[derive(Clone, Default)]

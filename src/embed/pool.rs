@@ -1772,8 +1772,8 @@ fn process_index_file_task_inner(
                 )
                 .await
             });
-            let success = match res {
-                Ok(_) => {
+            match res {
+                Ok(Some(_)) => {
                     stats.documents_deduplicated.fetch_add(1, Ordering::Relaxed);
                     info!(
                         canonical = %canonical_path,
@@ -1781,15 +1781,21 @@ fn process_index_file_task_inner(
                         canonical_id,
                         "Duplicate detected — pointer stored, extraction skipped"
                     );
-                    true
+                    return true;
+                }
+                Ok(None) => {
+                    debug!(
+                        path = %path_str,
+                        canonical_id,
+                        "Dedup canonical disappeared before pointer insert — indexing normally"
+                    );
                 }
                 Err(e) => {
                     error!(path = %path_str, error = %e, "duplicate-pointer insert failed");
                     stats.files_failed.fetch_add(1, Ordering::Relaxed);
-                    false
+                    return false;
                 }
-            };
-            return success;
+            }
         }
         Ok(DedupAction::ProceedNormal) => {}
         Err(e) => {

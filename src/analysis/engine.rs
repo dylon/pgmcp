@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -43,6 +43,23 @@ struct IndexedSource {
     content: Option<String>,
     content_hash: Option<i64>,
     recoverable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct IndexedSourceVersion {
+    file_id: i64,
+    path: String,
+    relative_path: String,
+    language: String,
+    content_hash: Option<i64>,
+    recoverable: bool,
+    stored_content_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct UnavailableSource {
+    relative_path: String,
+    reason: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +135,7 @@ pub(crate) async fn refresh(
     request: &AnalysisRequest,
     global: &crate::config::AnalysisConfig,
     project_config: &ProjectAnalysisOverride,
+    source_exclude_patterns: &[String],
     cancel: Arc<AtomicBool>,
 ) -> Result<Vec<uuid::Uuid>, String> {
     validate_analysis_configuration(global, project_config)?;
@@ -126,9 +144,16 @@ pub(crate) async fn refresh(
             "semantic analysis is disabled by the global [analysis].enabled setting".to_string(),
         );
     }
-    let sources = load_sources(pool, project_id)
-        .await
-        .map_err(|e| format!("load indexed sources: {e}"))?;
+    let sources = load_stable_sources(
+        pool,
+        run_id,
+        project_id,
+        project_root,
+        source_exclude_patterns,
+        Duration::from_secs(global.timeout_secs),
+        &cancel,
+    )
+    .await?;
     let has_rust = sources.iter().any(|source| source.language == "rust");
     // Validate profile selection even when the latest index contains no Rust.
     // The requested names also define which vanished Rust generations are
@@ -210,7 +235,11 @@ pub(crate) async fn refresh(
     Ok(snapshots)
 }
 
-async fn load_sources(pool: &PgPool, project_id: i32) -> Result<Vec<IndexedSource>, sqlx::Error> {
+async fn fetch_sources(
+    pool: &PgPool,
+    project_id: i32,
+    exclude_patterns: &[String],
+) -> Result<Vec<IndexedSource>, sqlx::Error> {
     sqlx::query_as::<_, (i64, String, String, String, Option<String>, Option<i64>, Option<bool>)>(
         "SELECT id,path,relative_path,language,content,content_hash,content_recoverable_from_disk FROM indexed_files \
          WHERE project_id=$1 AND NOT truncated ORDER BY relative_path",
@@ -231,8 +260,160 @@ async fn load_sources(pool: &PgPool, project_id: i32) -> Result<Vec<IndexedSourc
                     recoverable: recoverable.unwrap_or(false),
                 },
             )
+            .filter(|source| {
+                let path = Path::new(&source.path);
+                path.is_file()
+                    && !exclude_patterns.iter().any(|pattern| {
+                        crate::indexer::event_processor::check_pattern(pattern, &source.path)
+                    })
+            })
             .collect()
     })
+}
+
+fn source_version(source: &IndexedSource) -> IndexedSourceVersion {
+    IndexedSourceVersion {
+        file_id: source.file_id,
+        path: source.path.clone(),
+        relative_path: source.relative_path.clone(),
+        language: source.language.clone(),
+        content_hash: source.content_hash,
+        recoverable: source.recoverable,
+        stored_content_fingerprint: source
+            .content
+            .as_ref()
+            .map(|content| stable_id("stored-source", content)),
+    }
+}
+
+fn source_generation(sources: &[IndexedSource]) -> Vec<IndexedSourceVersion> {
+    sources.iter().map(source_version).collect()
+}
+
+fn materialize_rust_sources(
+    sources: &mut [IndexedSource],
+    project_root: &Path,
+    verified_content: &mut HashMap<IndexedSourceVersion, String>,
+) -> Vec<UnavailableSource> {
+    let mut unavailable = Vec::new();
+    for source in sources
+        .iter_mut()
+        .filter(|source| source.language == "rust" && source.content.is_none())
+    {
+        let version = source_version(source);
+        if let Some(content) = verified_content.get(&version) {
+            source.content = Some(content.clone());
+            continue;
+        }
+        if !Path::new(&source.path).starts_with(project_root) {
+            unavailable.push(UnavailableSource {
+                relative_path: source.relative_path.clone(),
+                reason: "outside_project_root",
+            });
+            continue;
+        }
+        let outcome = crate::db::disk_read::read_disk_verified(
+            &source.path,
+            source.recoverable,
+            source.content_hash,
+        );
+        match outcome {
+            crate::db::disk_read::DiskReadOutcome::Hit(content) => {
+                verified_content.insert(version, content.clone());
+                source.content = Some(content);
+            }
+            crate::db::disk_read::DiskReadOutcome::HashMismatch => {
+                unavailable.push(UnavailableSource {
+                    relative_path: source.relative_path.clone(),
+                    reason: "hash_mismatch",
+                });
+            }
+            crate::db::disk_read::DiskReadOutcome::Missing => {
+                unavailable.push(UnavailableSource {
+                    relative_path: source.relative_path.clone(),
+                    reason: "missing",
+                });
+            }
+            crate::db::disk_read::DiskReadOutcome::IoError => {
+                unavailable.push(UnavailableSource {
+                    relative_path: source.relative_path.clone(),
+                    reason: "io_error",
+                });
+            }
+            crate::db::disk_read::DiskReadOutcome::NotRecoverable => {
+                unavailable.push(UnavailableSource {
+                    relative_path: source.relative_path.clone(),
+                    reason: "not_recoverable",
+                });
+            }
+        }
+    }
+    unavailable
+}
+
+async fn load_stable_sources(
+    pool: &PgPool,
+    run_id: uuid::Uuid,
+    project_id: i32,
+    project_root: &Path,
+    exclude_patterns: &[String],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<IndexedSource>, String> {
+    let started = Instant::now();
+    let mut attempt = 0_u64;
+    let mut poll_interval = Duration::from_millis(100);
+    let mut verified_content = HashMap::<IndexedSourceVersion, String>::new();
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("analysis cancelled while waiting for stable indexed sources".to_string());
+        }
+        attempt += 1;
+        let mut sources = fetch_sources(pool, project_id, exclude_patterns)
+            .await
+            .map_err(|error| format!("load indexed sources: {error}"))?;
+        let selected_generation = source_generation(&sources);
+        let unavailable =
+            materialize_rust_sources(&mut sources, project_root, &mut verified_content);
+        let current_sources = fetch_sources(pool, project_id, exclude_patterns)
+            .await
+            .map_err(|error| format!("recheck indexed source generation: {error}"))?;
+        let generation_changed = selected_generation != source_generation(&current_sources);
+        if unavailable.is_empty() && !generation_changed {
+            return Ok(sources);
+        }
+
+        let unavailable_summary = unavailable
+            .iter()
+            .take(20)
+            .map(|source| format!("{} ({})", source.relative_path, source.reason))
+            .collect::<Vec<_>>();
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            return Err(format!(
+                "indexed sources did not reach a stable, hash-verified generation within {}s; generation_changed={generation_changed}; unavailable={unavailable_summary:?}",
+                timeout.as_secs()
+            ));
+        }
+        let _ = store::update_progress(
+            pool,
+            run_id,
+            json!({
+                "phase": "waiting_for_stable_sources",
+                "attempt": attempt,
+                "elapsed_ms": elapsed.as_millis() as u64,
+                "generation_changed": generation_changed,
+                "unavailable_files": unavailable_summary,
+                "unavailable_total": unavailable.len(),
+            }),
+        )
+        .await;
+
+        let remaining = timeout.saturating_sub(elapsed);
+        tokio::time::sleep(poll_interval.min(remaining)).await;
+        poll_interval = (poll_interval * 2).min(Duration::from_secs(2));
+    }
 }
 
 fn select_profiles<'a>(
@@ -379,11 +560,20 @@ async fn rust_bundle(
                 extracted.async_functions.extend(output.async_functions);
             }
             Err(error) => {
-                coverage.failed_files += 1;
-                source_errors.push(format!(
-                    "{} could not be parsed by syn: {error}",
-                    source.relative_path
-                ));
+                if contains_non_inert_attribute_tokens(&content) {
+                    coverage.fallback_parsed_files += 1;
+                    coverage.partial_files.push(source.relative_path.clone());
+                    coverage.limitations.push(format!(
+                        "{} contains proc-macro input that syn cannot parse as ordinary Rust; the file is present in the snapshot but lexical symbols and edges from it are unavailable ({error})",
+                        source.relative_path
+                    ));
+                } else {
+                    coverage.failed_files += 1;
+                    source_errors.push(format!(
+                        "{} could not be parsed by syn: {error}",
+                        source.relative_path
+                    ));
+                }
             }
         }
     }
@@ -491,15 +681,19 @@ async fn rust_bundle(
         merge_expanded_ownership(&mut extracted, &expanded_units, &mut coverage)?;
     }
     materialize_rust_generated_facts(&mut extracted, &mut edges);
+    reconcile_symbol_id_collisions(&mut extracted, &mut coverage)?;
     edges.extend(resolve_ownership_edges(
         &extracted,
         project_config,
         &mut coverage,
     ));
     attach_edge_context(&extracted.symbols, &mut edges);
+    reconcile_edge_fingerprint_collisions(&mut edges, &mut coverage)?;
     let mut findings = analyze_rust(&extracted, &edges, project_config);
     findings.extend(generated_provenance_findings(&extracted));
     coverage.symbols = extracted.symbols.len();
+    coverage.partial_files.sort();
+    coverage.partial_files.dedup();
     coverage.limitations.sort();
     coverage.limitations.dedup();
     let semantic_fact_signature = serde_json::to_string(&(
@@ -1220,14 +1414,59 @@ fn resolve_rust_edges(
             // a workspace-unique method definition is still unambiguous. SCIP
             // supersedes this edge whenever compiler resolution is available.
             candidates.first().copied()
-        } else if call.target.contains("::") {
+        } else if matches!(call.dispatch.as_str(), "absolute_direct" | "qualified_type") {
+            // An absolute path names an external-crate root in modern Rust, and
+            // a qualified-self call such as `<T>::decode` requires type
+            // resolution. Treat both as unresolved when SCIP is unavailable;
+            // matching only the leaf name can otherwise turn a wrapper with the
+            // same name into a fabricated self-cycle.
+            None
+        } else if call.dispatch == "direct" && call.target.contains("::") {
+            let qualified_target = call
+                .target
+                .strip_prefix("Self::")
+                .and_then(|method| owner.map(|owner| format!("{owner}::{method}")))
+                .unwrap_or_else(|| call.target.clone());
             candidates
                 .iter()
-                .find(|candidate| candidate.qualified_name.ends_with(&call.target))
+                .find(|candidate| candidate.qualified_name.ends_with(&qualified_target))
                 .copied()
+        } else if call.dispatch == "direct" {
+            // Bare function syntax does not search inherent or trait methods.
+            // In an impl, `walk(value)` can call a same-named free helper, while
+            // recursive method syntax must be `self.walk(...)`, `Self::walk(...)`,
+            // or an explicit type-qualified path.
+            let free_candidates = candidates
+                .iter()
+                .filter(|candidate| !matches!(candidate.kind.as_str(), "method" | "trait_method"))
+                .copied()
+                .collect::<Vec<_>>();
+            let lexical_owner = source_symbol.and_then(|symbol| {
+                let owner = symbol.qualified_name.rsplit_once("::").map(|pair| pair.0);
+                if matches!(symbol.kind.as_str(), "method" | "trait_method") {
+                    owner.and_then(|owner| owner.rsplit_once("::").map(|pair| pair.0))
+                } else {
+                    owner
+                }
+            });
+            let scoped_name = lexical_owner
+                .map(|owner| format!("{owner}::{}", call.target))
+                .unwrap_or_else(|| call.target.clone());
+            let scoped = free_candidates
+                .iter()
+                .filter(|candidate| candidate.qualified_name == scoped_name)
+                .copied()
+                .collect::<Vec<_>>();
+            if scoped.len() == 1 {
+                Some(scoped[0])
+            } else if free_candidates.len() == 1 {
+                free_candidates.first().copied()
+            } else {
+                None
+            }
         } else if matches!(
             call.dispatch.as_str(),
-            "direct" | "function_pointer" | "macro_argument"
+            "function_pointer" | "macro_argument"
         ) {
             let scoped_name = owner
                 .map(|owner| format!("{owner}::{}", call.target))
@@ -1247,6 +1486,21 @@ fn resolve_rust_edges(
         } else {
             None
         };
+        // A workspace-unique method name is useful lexical evidence only when
+        // it does not point back to the caller through a different receiver.
+        // Without compiler receiver typing, `other.run()` must not become an
+        // exact self-cycle merely because the caller is the only indexed
+        // `run` definition. Explicit `self.run()` uses the self_method branch
+        // above and remains exactly resolvable.
+        let target = target.filter(|candidate| {
+            call.dispatch != "method"
+                || candidate.symbol_id != call.source
+                || source_symbol.is_some_and(|source| {
+                    call.receiver.as_deref().is_some_and(|receiver| {
+                        receiver_is_proven_same_type(extracted, source, receiver)
+                    })
+                })
+        });
         let (target_id, status, confidence) = match target {
             Some(target) if target.symbol_id == call.source => {
                 (Some(target.symbol_id.clone()), "exact_self", 1.0)
@@ -1358,6 +1612,92 @@ fn remap_extracted(extracted: &mut ExtractedRust, remap: &HashMap<String, String
             symbol.evidence["parent_symbol_id"] = json!(id);
         }
     }
+}
+
+/// Collapse two lexical views of the same compiler definition, but reject any
+/// genuinely conflicting identity before it can surface as a database primary
+/// key violation. The SCIP remap is intentionally many-to-one: macro-expanded
+/// or cfg-sensitive lexical symbols can resolve to one compiler definition.
+fn reconcile_symbol_id_collisions(
+    extracted: &mut ExtractedRust,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    let mut positions = HashMap::<String, usize>::new();
+    let mut unique = Vec::<SemanticSymbol>::with_capacity(extracted.symbols.len());
+    let mut merged = 0usize;
+    for symbol in std::mem::take(&mut extracted.symbols) {
+        let Some(position) = positions.get(&symbol.symbol_id).copied() else {
+            positions.insert(symbol.symbol_id.clone(), unique.len());
+            unique.push(symbol);
+            continue;
+        };
+        let first = &unique[position];
+        let same_compiler_identity = first.evidence["scip_identity"] == json!(true)
+            && symbol.evidence["scip_identity"] == json!(true)
+            && first.evidence["compiler_qualified_name"]
+                == symbol.evidence["compiler_qualified_name"];
+        let same_definition = first.language == symbol.language
+            && first.name == symbol.name
+            && first.qualified_name == symbol.qualified_name
+            && first.kind == symbol.kind
+            && first.relative_path == symbol.relative_path
+            && first.definition_span == symbol.definition_span
+            && first.generated_origin == symbol.generated_origin
+            && first.signature == symbol.signature;
+        if same_compiler_identity || same_definition {
+            merged += 1;
+            continue;
+        }
+        return Err(format!(
+            "semantic symbol identity collision for {} between {} ({:?}) and {} ({:?}); refusing persistence",
+            symbol.symbol_id,
+            first.qualified_name,
+            first.definition_span,
+            symbol.qualified_name,
+            symbol.definition_span
+        ));
+    }
+    extracted.symbols = unique;
+    if merged > 0 {
+        coverage.limitations.push(format!(
+            "merged {merged} duplicate lexical symbol view(s) that resolved to the same semantic definition"
+        ));
+    }
+    Ok(())
+}
+
+fn reconcile_edge_fingerprint_collisions(
+    edges: &mut Vec<SemanticEdge>,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    let mut positions = HashMap::<String, usize>::new();
+    let mut unique = Vec::<SemanticEdge>::with_capacity(edges.len());
+    let mut merged = 0usize;
+    for mut edge in std::mem::take(edges) {
+        // Resolution and source context can add provenance after construction.
+        // Recompute the content address only once every persisted field is final.
+        edge.fingerprint = semantic_edge_fingerprint(&edge);
+        let Some(position) = positions.get(&edge.fingerprint).copied() else {
+            positions.insert(edge.fingerprint.clone(), unique.len());
+            unique.push(edge);
+            continue;
+        };
+        if serde_json::to_value(&unique[position]).ok() == serde_json::to_value(&edge).ok() {
+            merged += 1;
+            continue;
+        }
+        return Err(format!(
+            "semantic edge fingerprint collision for {} ({} -> {:?}); refusing persistence",
+            edge.fingerprint, edge.source_symbol_id, edge.target_symbol_id
+        ));
+    }
+    *edges = unique;
+    if merged > 0 {
+        coverage.limitations.push(format!(
+            "merged {merged} duplicate semantic edge(s) produced by equivalent compiler definitions"
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_ownership_edges(
@@ -1513,6 +1853,16 @@ fn analyze_rust(
         .iter()
         .map(|symbol| (symbol.symbol_id.as_str(), symbol))
         .collect::<HashMap<_, _>>();
+    let events_by_symbol = extracted.events.iter().fold(
+        HashMap::<&str, Vec<&StaticEvent>>::new(),
+        |mut indexed, event| {
+            indexed
+                .entry(event.symbol_id.as_str())
+                .or_default()
+                .push(event);
+            indexed
+        },
+    );
     let call_edges = edges
         .iter()
         .filter(|edge| edge.edge_kind == "call" && edge.target_symbol_id.is_some())
@@ -1803,11 +2153,10 @@ fn analyze_rust(
             .get(&symbol.symbol_id)
             .map(String::as_str)
             .unwrap_or("");
-        let events = extracted
-            .events
-            .iter()
-            .filter(|event| event.symbol_id == symbol.symbol_id)
-            .collect::<Vec<_>>();
+        let events = events_by_symbol
+            .get(symbol.symbol_id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let recursive = recursive_members.contains(symbol.symbol_id.as_str());
         let split_events = events
             .iter()
@@ -1833,6 +2182,13 @@ fn analyze_rust(
             .filter(|event| event.kind == "method:clone")
             .copied()
             .collect::<Vec<_>>();
+        let mut clone_receiver_counts = HashMap::<&str, usize>::new();
+        for event in &clone_events {
+            if let Some(receiver) = event.detail["receiver"].as_str() {
+                *clone_receiver_counts.entry(receiver).or_default() += 1;
+            }
+        }
+        let repeated_clone_receiver = clone_receiver_counts.values().any(|count| *count >= 2);
         let frontier_events = events
             .iter()
             .filter(|event| {
@@ -1855,7 +2211,7 @@ fn analyze_rust(
         let clone_amplification = clone_events
             .iter()
             .any(|event| event.loop_depth > 0 || recursive)
-            || clone_events.len() >= 2;
+            || repeated_clone_receiver;
         let frontier_growth = frontier_events
             .iter()
             .any(|event| event.loop_depth > 0 || recursive);
@@ -1913,6 +2269,7 @@ fn analyze_rust(
                     "split_or_partition_calls": split_events.len(),
                     "rebuild_or_materialization_calls": rebuild_events.len(),
                     "clone_calls": clone_events.len(),
+                    "repeated_clone_receiver": repeated_clone_receiver,
                     "maximum_loop_depth":maximum_loop_depth,
                     "recursive_scc_member":recursive,
                     "repeated_linear_work":repeated_linear_work,
@@ -1984,11 +2341,10 @@ fn analyze_rust(
         .symbols
         .iter()
         .filter(|symbol| {
-            let symbol_events = extracted
-                .events
-                .iter()
-                .filter(|event| event.symbol_id == symbol.symbol_id)
-                .collect::<Vec<_>>();
+            let symbol_events = events_by_symbol
+                .get(symbol.symbol_id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let iterates = symbol_events.iter().any(|event| {
                 matches!(
                     event.kind.as_str(),
@@ -2012,13 +2368,15 @@ fn analyze_rust(
         })
         .map(|symbol| symbol.symbol_id.as_str())
         .collect::<HashSet<_>>();
+    let escape_next_hops = shortest_next_hops_to_targets(&call_edges, &escape_sinks);
     for origin in extracted.symbols.iter().filter(|symbol| {
         extracted
             .snippets
             .get(&symbol.symbol_id)
             .is_some_and(|snippet| snippet.contains("PathMap") || snippet.contains("EPathMap"))
     }) {
-        if let Some(path) = shortest_symbol_path(&origin.symbol_id, &escape_sinks, &call_edges) {
+        if let Some(path) = path_from_next_hops(&origin.symbol_id, &escape_sinks, &escape_next_hops)
+        {
             if path.len() <= 1 {
                 continue;
             }
@@ -2142,21 +2500,18 @@ fn recursion_measure(extracted: &ExtractedRust, edge: &SemanticEdge) -> Value {
             "call_site":edge.call_site_span
         });
     };
-    if let Some(receiver) = &call.receiver {
-        let compact = receiver.replace(' ', "");
-        if compact != "self"
-            && (compact.contains('.')
-                || compact.contains('[')
-                || compact.contains("next")
-                || compact.contains("child")
-                || compact.contains("tail"))
-        {
-            return json!({
-                "kind":"structural_subvalue_receiver",
-                "expression":receiver,
-                "call_site":call.span
-            });
-        }
+    if let Some(receiver) = &call.receiver
+        && extracted
+            .symbols
+            .iter()
+            .find(|symbol| symbol.symbol_id == call.source)
+            .is_some_and(|source| receiver_is_proven_same_type(extracted, source, receiver))
+    {
+        return json!({
+            "kind":"structural_subvalue_receiver",
+            "expression":receiver,
+            "call_site":call.span
+        });
     }
     let parameters = extracted
         .symbols
@@ -2221,11 +2576,213 @@ fn recursion_measure(extracted: &ExtractedRust, edge: &SemanticEdge) -> Value {
     })
 }
 
+fn receiver_is_proven_same_type(
+    extracted: &ExtractedRust,
+    source: &SemanticSymbol,
+    receiver: &str,
+) -> bool {
+    let Some(owner) = source
+        .qualified_name
+        .rsplit_once("::")
+        .map(|(owner, _)| owner)
+    else {
+        return false;
+    };
+    let normalized_owner = rust_type_without_generics(owner);
+    if normalized_owner.starts_with('<') {
+        // Trait-impl owner recovery requires compiler type resolution. Exact
+        // `self.method()` calls are handled separately as `self_method`.
+        return false;
+    }
+    let owner_leaf = normalized_owner
+        .rsplit("::")
+        .next()
+        .unwrap_or(normalized_owner.as_str());
+    let owner_types = extracted
+        .symbols
+        .iter()
+        .filter(|symbol| {
+            is_rust_type_symbol(symbol)
+                && rust_type_without_generics(&symbol.qualified_name) == normalized_owner
+        })
+        .collect::<Vec<_>>();
+    let owner_type = if owner_types.len() == 1 {
+        owner_types[0]
+    } else {
+        let leaf_matches = extracted
+            .symbols
+            .iter()
+            .filter(|symbol| is_rust_type_symbol(symbol) && symbol.name == owner_leaf)
+            .collect::<Vec<_>>();
+        let [owner_type] = leaf_matches.as_slice() else {
+            return false;
+        };
+        *owner_type
+    };
+    let Ok(expression) = syn::parse_str::<syn::Expr>(receiver) else {
+        return false;
+    };
+    if let Some(field_name) = receiver_self_field(&expression) {
+        return extracted.ownership.iter().any(|field| {
+            field.source == owner_type.symbol_id
+                && field.field_name.as_deref() == Some(field_name.as_str())
+                && rust_type_without_generics(&field.target)
+                    .rsplit("::")
+                    .next()
+                    .is_some_and(|target| target == owner_leaf)
+        });
+    }
+    let syn::Expr::Path(path) = expression else {
+        return false;
+    };
+    if path.qself.is_some() || path.path.leading_colon.is_some() || path.path.segments.len() != 1 {
+        return false;
+    }
+    let binding = path.path.segments[0].ident.to_string();
+    source.evidence["parameters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|parameter| {
+            !parameter["receiver"].as_bool().unwrap_or(false)
+                && simple_pattern_binding(parameter["pattern"].as_str().unwrap_or(""))
+                    .is_some_and(|pattern| pattern == binding)
+                && parameter["type"]
+                    .as_str()
+                    .is_some_and(|ty| rust_type_mentions_owner(ty, owner_leaf))
+        })
+}
+
+fn rust_type_without_generics(value: &str) -> String {
+    let mut depth = 0usize;
+    value
+        .chars()
+        .filter(|character| match character {
+            '<' => {
+                depth += 1;
+                false
+            }
+            '>' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            character if character.is_whitespace() => false,
+            _ => depth == 0,
+        })
+        .collect()
+}
+
+fn receiver_self_field(expression: &syn::Expr) -> Option<String> {
+    match expression {
+        syn::Expr::Field(field) if matches!(field.base.as_ref(), syn::Expr::Path(path) if path.path.is_ident("self")) => {
+            Some(match &field.member {
+                syn::Member::Named(name) => name.to_string(),
+                syn::Member::Unnamed(index) => index.index.to_string(),
+            })
+        }
+        syn::Expr::MethodCall(call)
+            if matches!(
+                call.method.to_string().as_str(),
+                "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "unwrap" | "expect"
+            ) =>
+        {
+            receiver_self_field(&call.receiver)
+        }
+        syn::Expr::Reference(reference) => receiver_self_field(&reference.expr),
+        syn::Expr::Paren(paren) => receiver_self_field(&paren.expr),
+        syn::Expr::Group(group) => receiver_self_field(&group.expr),
+        syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
+            receiver_self_field(&unary.expr)
+        }
+        syn::Expr::Index(index) => receiver_self_field(&index.expr),
+        syn::Expr::Try(try_expression) => receiver_self_field(&try_expression.expr),
+        _ => None,
+    }
+}
+
+fn simple_pattern_binding(pattern: &str) -> Option<String> {
+    let compact = pattern.replace(' ', "");
+    let binding = compact
+        .strip_prefix("&mut")
+        .or_else(|| compact.strip_prefix('&'))
+        .unwrap_or(&compact)
+        .strip_prefix("mut")
+        .unwrap_or_else(|| {
+            compact
+                .strip_prefix("&mut")
+                .or_else(|| compact.strip_prefix('&'))
+                .unwrap_or(&compact)
+        });
+    (!binding.is_empty()
+        && binding
+            .chars()
+            .all(|character| character == '_' || character.is_alphanumeric()))
+    .then(|| binding.to_string())
+}
+
+fn rust_type_mentions_owner(type_source: &str, owner_leaf: &str) -> bool {
+    let Ok(ty) = syn::parse_str::<syn::Type>(type_source) else {
+        return false;
+    };
+    fn contains(ty: &syn::Type, owner_leaf: &str) -> bool {
+        match ty {
+            syn::Type::Path(path) => path.path.segments.iter().any(|segment| {
+                (segment.ident == owner_leaf || segment.ident == "Self")
+                    || match &segment.arguments {
+                        syn::PathArguments::AngleBracketed(arguments) => arguments
+                            .args
+                            .iter()
+                            .filter_map(|argument| match argument {
+                                syn::GenericArgument::Type(ty) => Some(ty),
+                                _ => None,
+                            })
+                            .any(|ty| contains(ty, owner_leaf)),
+                        syn::PathArguments::Parenthesized(arguments) => {
+                            arguments.inputs.iter().any(|ty| contains(ty, owner_leaf))
+                                || match &arguments.output {
+                                    syn::ReturnType::Default => false,
+                                    syn::ReturnType::Type(_, ty) => contains(ty, owner_leaf),
+                                }
+                        }
+                        syn::PathArguments::None => false,
+                    }
+            }),
+            syn::Type::Reference(reference) => contains(&reference.elem, owner_leaf),
+            syn::Type::Ptr(pointer) => contains(&pointer.elem, owner_leaf),
+            syn::Type::Slice(slice) => contains(&slice.elem, owner_leaf),
+            syn::Type::Array(array) => contains(&array.elem, owner_leaf),
+            syn::Type::Tuple(tuple) => tuple.elems.iter().any(|ty| contains(ty, owner_leaf)),
+            syn::Type::Paren(paren) => contains(&paren.elem, owner_leaf),
+            syn::Type::Group(group) => contains(&group.elem, owner_leaf),
+            _ => false,
+        }
+    }
+    contains(&ty, owner_leaf)
+}
+
 fn maximum_test_depth_for_component(
     extracted: &ExtractedRust,
     call_edges: &[&SemanticEdge],
     component: &HashSet<&str>,
 ) -> Value {
+    let next_hops = shortest_next_hops_to_targets(call_edges, component);
+    let calls_by_source = extracted.calls.iter().fold(
+        HashMap::<&str, Vec<&PendingCall>>::new(),
+        |mut indexed, call| {
+            indexed.entry(call.source.as_str()).or_default().push(call);
+            indexed
+        },
+    );
+    let edges_by_source = call_edges.iter().fold(
+        HashMap::<&str, Vec<&SemanticEdge>>::new(),
+        |mut indexed, edge| {
+            indexed
+                .entry(edge.source_symbol_id.as_str())
+                .or_default()
+                .push(*edge);
+            indexed
+        },
+    );
     let test_symbols = extracted.symbols.iter().filter(|symbol| {
         symbol.evidence["is_test"].as_bool().unwrap_or(false)
             && matches!(symbol.kind.as_str(), "function" | "method")
@@ -2233,16 +2790,20 @@ fn maximum_test_depth_for_component(
     let mut maximum = None::<u64>;
     let mut evidence = Vec::new();
     for test in test_symbols {
-        let Some(path) = shortest_symbol_path(&test.symbol_id, component, call_edges) else {
+        let Some(path) = path_from_next_hops(&test.symbol_id, component, &next_hops) else {
             continue;
         };
         for pair in path.windows(2) {
-            for call in extracted.calls.iter().filter(|call| call.source == pair[0]) {
-                let resolved_to_next = call_edges.iter().any(|edge| {
-                    edge.source_symbol_id == call.source
-                        && edge.call_site_span.as_ref() == Some(&call.span)
-                        && edge.target_symbol_id.as_deref() == Some(pair[1].as_str())
-                });
+            for call in calls_by_source.get(pair[0].as_str()).into_iter().flatten() {
+                let resolved_to_next = edges_by_source
+                    .get(call.source.as_str())
+                    .into_iter()
+                    .flatten()
+                    .any(|edge| {
+                        edge.source_symbol_id == call.source
+                            && edge.call_site_span.as_ref() == Some(&call.span)
+                            && edge.target_symbol_id.as_deref() == Some(pair[1].as_str())
+                    });
                 if !resolved_to_next {
                     continue;
                 }
@@ -2456,6 +3017,68 @@ fn shortest_symbol_path(
     None
 }
 
+/// Compute one deterministic next hop from every node that can reach any
+/// target. A reverse multi-source breadth-first traversal does this once in
+/// `O(V + E)` instead of rebuilding and searching the graph for every source.
+fn shortest_next_hops_to_targets(
+    edges: &[&SemanticEdge],
+    targets: &HashSet<&str>,
+) -> HashMap<String, String> {
+    let mut reverse = HashMap::<&str, Vec<&str>>::new();
+    for edge in edges {
+        if let Some(target) = edge.target_symbol_id.as_deref() {
+            reverse
+                .entry(target)
+                .or_default()
+                .push(edge.source_symbol_id.as_str());
+        }
+    }
+    for sources in reverse.values_mut() {
+        sources.sort_unstable();
+        sources.dedup();
+    }
+
+    let mut ordered_targets = targets.iter().copied().collect::<Vec<_>>();
+    ordered_targets.sort_unstable();
+    let mut queue = ordered_targets
+        .iter()
+        .map(|target| (*target).to_string())
+        .collect::<VecDeque<_>>();
+    let mut seen = ordered_targets
+        .iter()
+        .map(|target| (*target).to_string())
+        .collect::<HashSet<_>>();
+    let mut next_hops = HashMap::<String, String>::new();
+    while let Some(node) = queue.pop_front() {
+        for source in reverse.get(node.as_str()).into_iter().flatten() {
+            if seen.insert((*source).to_string()) {
+                next_hops.insert((*source).to_string(), node.clone());
+                queue.push_back((*source).to_string());
+            }
+        }
+    }
+    next_hops
+}
+
+fn path_from_next_hops(
+    start: &str,
+    targets: &HashSet<&str>,
+    next_hops: &HashMap<String, String>,
+) -> Option<Vec<String>> {
+    let mut path = vec![start.to_string()];
+    let mut cursor = start;
+    let mut seen = HashSet::from([start]);
+    while !targets.contains(cursor) {
+        let next = next_hops.get(cursor)?;
+        if !seen.insert(next.as_str()) {
+            return None;
+        }
+        path.push(next.clone());
+        cursor = next;
+    }
+    Some(path)
+}
+
 fn consensus_findings(
     findings: &mut Vec<AnalysisFinding>,
     symbols: &HashMap<&str, &SemanticSymbol>,
@@ -2501,6 +3124,22 @@ fn consensus_findings(
         .keys()
         .map(String::as_str)
         .collect::<HashSet<_>>();
+    let next_hops = shortest_next_hops_to_targets(call_edges, &sinks);
+    let mut edge_by_pair = HashMap::<(&str, &str), &SemanticEdge>::new();
+    for edge in call_edges {
+        let edge = *edge;
+        let Some(target) = edge.target_symbol_id.as_deref() else {
+            continue;
+        };
+        edge_by_pair
+            .entry((edge.source_symbol_id.as_str(), target))
+            .and_modify(|current| {
+                if edge.fingerprint < current.fingerprint {
+                    *current = edge;
+                }
+            })
+            .or_insert(edge);
+    }
     let existing = findings.iter().fold(
         BTreeMap::<String, BTreeSet<String>>::new(),
         |mut out, finding| {
@@ -2522,7 +3161,7 @@ fn consensus_findings(
         let path = if sinks.contains(source.as_str()) {
             Some(vec![source.clone()])
         } else {
-            shortest_symbol_path(&source, &sinks, call_edges)
+            path_from_next_hops(&source, &sinks, &next_hops)
         };
         let Some(path) = path else { continue };
         let Some(sink) = path.last() else { continue };
@@ -2550,10 +3189,9 @@ fn consensus_findings(
         } else {
             path.windows(2)
                 .filter_map(|pair| {
-                    call_edges.iter().copied().find(|edge| {
-                        edge.source_symbol_id == pair[0]
-                            && edge.target_symbol_id.as_deref() == Some(pair[1].as_str())
-                    })
+                    edge_by_pair
+                        .get(&(pair[0].as_str(), pair[1].as_str()))
+                        .copied()
                 })
                 .map(|edge| json!({
                     "source_symbol_id":edge.source_symbol_id,
@@ -2864,12 +3502,8 @@ fn edge(
     confidence: f64,
     evidence: Value,
 ) -> SemanticEdge {
-    let location = span
-        .as_ref()
-        .map(|s| format!("{}:{}:{}", s.file, s.start_line, s.start_column))
-        .unwrap_or_default();
-    SemanticEdge {
-        fingerprint: fingerprint(&[source, target.as_deref().unwrap_or(""), kind, &location]),
+    let mut edge = SemanticEdge {
+        fingerprint: String::new(),
         source_symbol_id: source.to_string(),
         target_symbol_id: target,
         target_display,
@@ -2881,7 +3515,38 @@ fn edge(
         cfg_context: json!({}),
         generated_origin: None,
         evidence,
-    }
+    };
+    edge.fingerprint = semantic_edge_fingerprint(&edge);
+    edge
+}
+
+/// Content-address every persisted semantic dimension of an edge. Two
+/// ownership traversals can intentionally share an owner, target, kind, and
+/// source span while following different wrapper paths; their evidence is
+/// therefore part of the fact identity rather than incidental metadata.
+fn semantic_edge_fingerprint(edge: &SemanticEdge) -> String {
+    let span = serde_json::to_string(&edge.call_site_span)
+        .expect("SourceSpan serialization is infallible");
+    let cfg_context =
+        serde_json::to_string(&edge.cfg_context).expect("JSON value serialization is infallible");
+    let generated_origin = serde_json::to_string(&edge.generated_origin)
+        .expect("JSON value serialization is infallible");
+    let evidence =
+        serde_json::to_string(&edge.evidence).expect("JSON value serialization is infallible");
+    let confidence_bits = format!("{:016x}", edge.confidence.to_bits());
+    fingerprint(&[
+        &edge.source_symbol_id,
+        edge.target_symbol_id.as_deref().unwrap_or(""),
+        edge.target_display.as_deref().unwrap_or(""),
+        &edge.edge_kind,
+        &span,
+        edge.dispatch_kind.as_deref().unwrap_or(""),
+        &edge.resolution_status,
+        &confidence_bits,
+        &cfg_context,
+        &generated_origin,
+        &evidence,
+    ])
 }
 
 fn finding(
@@ -2925,6 +3590,7 @@ struct RustVisitor<'a> {
     current_functions: Vec<String>,
     closure_counter: usize,
     closure_occurrences: HashMap<String, usize>,
+    symbol_occurrences: HashMap<String, usize>,
     pending_closure_binding: Option<String>,
     function_aliases: Vec<HashMap<String, CallableAlias>>,
     borrowed_bindings: Vec<HashSet<String>>,
@@ -2972,6 +3638,7 @@ impl<'a> RustVisitor<'a> {
             current_functions: Vec::new(),
             closure_counter: 0,
             closure_occurrences: HashMap::new(),
+            symbol_occurrences: HashMap::new(),
             pending_closure_binding: None,
             function_aliases: Vec::new(),
             borrowed_bindings: Vec::new(),
@@ -3006,6 +3673,13 @@ impl<'a> RustVisitor<'a> {
         cfg.extend(cfg_attributes(attrs));
         cfg.sort();
         cfg.dedup();
+        let mut identity_attributes = attrs
+            .iter()
+            .filter(|attribute| !is_inert_rust_attribute(attribute))
+            .map(|attribute| attribute.to_token_stream().to_string())
+            .collect::<Vec<_>>();
+        identity_attributes.sort();
+        identity_attributes.dedup();
         let lexical = if kind == "closure" {
             let parent = self
                 .current_functions
@@ -3023,14 +3697,25 @@ impl<'a> RustVisitor<'a> {
                 self.relative_path, parent, body, occurrence
             )
         } else {
-            format!(
-                "{}\0{}\0{}\0{}\0{}",
+            let identity = format!(
+                "{}\0{}\0{}\0{}\0{}\0{}",
                 self.relative_path,
                 qualified,
                 kind,
                 signature.as_deref().unwrap_or(""),
-                cfg.join("\0")
-            )
+                cfg.join("\0"),
+                identity_attributes.join("\0")
+            );
+            let occurrence = self
+                .symbol_occurrences
+                .entry(identity.clone())
+                .and_modify(|value| *value += 1)
+                .or_insert(0);
+            if *occurrence == 0 {
+                identity
+            } else {
+                format!("{identity}\0occurrence:{occurrence}")
+            }
         };
         let id = stable_id("rust", &lexical);
         let derives = derive_names(attrs);
@@ -3050,6 +3735,20 @@ impl<'a> RustVisitor<'a> {
             .collect::<Vec<_>>();
         if !attribute_generators.is_empty() {
             evidence["attribute_generators"] = json!(attribute_generators);
+        }
+        if kind != "closure"
+            && let Some(occurrence) = self.symbol_occurrences.get(&format!(
+                "{}\0{}\0{}\0{}\0{}\0{}",
+                self.relative_path,
+                qualified,
+                kind,
+                signature.as_deref().unwrap_or(""),
+                cfg.join("\0"),
+                identity_attributes.join("\0")
+            ))
+            && *occurrence > 0
+        {
+            evidence["lexical_collision_ordinal"] = json!(occurrence);
         }
         if !derives.is_empty() {
             evidence["declared_generators"] = json!(derives.clone());
@@ -3379,12 +4078,19 @@ impl<'ast> Visit<'ast> for RustVisitor<'_> {
                 .last()
                 .and_then(|aliases| aliases.get(&lexical_target))
                 .cloned();
+            let lexical_dispatch = if path.qself.is_some() {
+                "qualified_type"
+            } else if path.path.leading_colon.is_some() {
+                "absolute_direct"
+            } else {
+                "direct"
+            };
             let (target, target_symbol_hint, dispatch) = match alias_target {
                 Some(CallableAlias::Path(target)) => (target, None, "function_pointer".to_string()),
                 Some(CallableAlias::Symbol(symbol_id)) => {
                     (lexical_target, Some(symbol_id), "closure".to_string())
                 }
-                None => (lexical_target, None, "direct".to_string()),
+                None => (lexical_target, None, lexical_dispatch.to_string()),
             };
             let event_target = target.clone();
             self.output.calls.push(PendingCall {
@@ -3917,8 +4623,12 @@ fn is_inert_rust_attribute(attribute: &syn::Attribute) -> bool {
         .last()
         .map(|segment| segment.ident.to_string())
         .unwrap_or_default();
+    is_inert_rust_attribute_name(&leaf)
+}
+
+fn is_inert_rust_attribute_name(leaf: &str) -> bool {
     matches!(
-        leaf.as_str(),
+        leaf,
         "derive"
             | "cfg"
             | "cfg_attr"
@@ -3962,6 +4672,36 @@ fn is_inert_rust_attribute(attribute: &syn::Attribute) -> bool {
             | "prost"
             | "protobuf"
     )
+}
+
+/// A proc macro may deliberately accept a token grammar that is not valid Rust
+/// syntax (for example `duplicate_item` placeholders). Only permit a partial
+/// snapshot when the whole file is a balanced token stream and it contains a
+/// non-inert attribute; ordinary syntax errors continue to fail closed.
+fn contains_non_inert_attribute_tokens(source: &str) -> bool {
+    let Ok(tokens) = source.parse::<proc_macro2::TokenStream>() else {
+        return false;
+    };
+    fn visit(stream: proc_macro2::TokenStream) -> bool {
+        let tokens = stream.into_iter().collect::<Vec<_>>();
+        for (index, token) in tokens.iter().enumerate() {
+            if matches!(token, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '#')
+                && let Some(proc_macro2::TokenTree::Group(group)) = tokens.get(index + 1)
+                && group.delimiter() == proc_macro2::Delimiter::Bracket
+                && let Some(proc_macro2::TokenTree::Ident(name)) = group.stream().into_iter().next()
+                && !is_inert_rust_attribute_name(&name.to_string())
+            {
+                return true;
+            }
+            if let proc_macro2::TokenTree::Group(group) = token
+                && visit(group.stream())
+            {
+                return true;
+            }
+        }
+        false
+    }
+    visit(tokens)
 }
 
 fn collect_owned_types(
@@ -4447,7 +5187,7 @@ async fn generic_bundle(
         source_fingerprint:stable_id("generic-snapshot",&fingerprint_source),
         analyzer_signature:"pgmcp-semantic-v1+generic-resolver".to_string(),execution_mode:request.execution_mode.clone(),
         capabilities:vec!["typed_interprocedural_scc".to_string(),"stack_risk".to_string(),"consensus_impact".to_string(),"campaign_audit".to_string()],
-        coverage:Coverage{indexed_files:symbols.iter().filter_map(|symbol|symbol.file_id).collect::<HashSet<_>>().len(),parsed_files:symbols.iter().filter_map(|symbol|symbol.file_id).collect::<HashSet<_>>().len(),failed_files:0,skipped_unavailable_source:0,symbols:symbols.len(),resolved_edges:trusted.len(),unresolved_edges:edges.len().saturating_sub(trusted.len()),compiler_sidecar:"not_applicable".to_string(),limitations:vec!["generic backend uses parser/resolver identities and does not claim compiler dispatch, ownership/drop glue, generated-language lowering, or language-specific representation events".to_string()]},
+        coverage:Coverage{indexed_files:symbols.iter().filter_map(|symbol|symbol.file_id).collect::<HashSet<_>>().len(),parsed_files:symbols.iter().filter_map(|symbol|symbol.file_id).collect::<HashSet<_>>().len(),failed_files:0,skipped_unavailable_source:0,symbols:symbols.len(),resolved_edges:trusted.len(),unresolved_edges:edges.len().saturating_sub(trusted.len()),compiler_sidecar:"not_applicable".to_string(),limitations:vec!["generic backend uses parser/resolver identities and does not claim compiler dispatch, ownership/drop glue, generated-language lowering, or language-specific representation events".to_string()],..Coverage::default()},
         symbols,edges,findings
     }))
 }
@@ -5571,6 +6311,208 @@ mod tests {
     }
 
     #[test]
+    fn foreign_receiver_with_unique_method_name_does_not_become_self_recursion() {
+        let (_, edges, findings) = analyze_fixture(
+            r#"
+            struct Local;
+            impl Local {
+                fn run(&self, foreign: External) { foreign.run(); }
+            }
+            "#,
+        );
+        let call = edges
+            .iter()
+            .find(|edge| edge.target_display.as_deref() == Some("run"))
+            .expect("foreign receiver call edge");
+
+        assert_eq!(call.dispatch_kind.as_deref(), Some("method"));
+        assert_eq!(call.resolution_status, "unresolved");
+        assert!(call.target_symbol_id.is_none());
+        assert!(findings.iter().all(|finding| {
+            !matches!(
+                finding.analysis_kind.as_str(),
+                "typed_interprocedural_scc" | "stack_risk"
+            )
+        }));
+    }
+
+    #[test]
+    fn foreign_field_and_chained_receivers_do_not_become_self_recursion() {
+        let (_, edges, findings) = analyze_fixture(
+            r#"
+            struct External;
+            struct FirstSet { tokens: External }
+            impl FirstSet {
+                fn is_disjoint(&self) { self.tokens.is_disjoint(); }
+            }
+            struct TupleWrapper(External);
+            impl TupleWrapper {
+                fn iter_mut(&mut self) { self.0.iter_mut(); }
+            }
+            struct Runtime { reducer: External }
+            struct Sandbox { runtime: Runtime }
+            impl Sandbox {
+                fn dispatch(&self) { self.runtime.reducer.dispatch(); }
+            }
+            "#,
+        );
+        let calls = edges
+            .iter()
+            .filter(|edge| {
+                matches!(
+                    edge.target_display.as_deref(),
+                    Some("is_disjoint" | "iter_mut" | "dispatch")
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|call| {
+            call.dispatch_kind.as_deref() == Some("method")
+                && call.resolution_status == "unresolved"
+                && call.target_symbol_id.is_none()
+        }));
+        assert!(findings.iter().all(|finding| {
+            !matches!(
+                finding.analysis_kind.as_str(),
+                "typed_interprocedural_scc" | "stack_risk"
+            )
+        }));
+    }
+
+    #[test]
+    fn same_type_parameter_receiver_is_proven_recursion() {
+        let (_, edges, findings) = analyze_fixture(
+            r#"
+            struct Node;
+            impl Node {
+                fn walk(&self, next: &Node) { next.walk(self); }
+            }
+            "#,
+        );
+        let call = edges
+            .iter()
+            .find(|edge| edge.target_display.as_deref() == Some("walk"))
+            .expect("same-type receiver call edge");
+
+        assert_eq!(call.resolution_status, "exact_self");
+        assert_eq!(
+            call.target_symbol_id.as_deref(),
+            Some(call.source_symbol_id.as_str())
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.analysis_kind == "typed_interprocedural_scc")
+        );
+    }
+
+    #[test]
+    fn absolute_and_qualified_type_calls_do_not_become_self_recursion() {
+        let (_, edges, findings) = analyze_fixture(
+            r#"
+            mod serde_bytes {
+                fn deserialize<D>(input: D) {
+                    let _ = ::serde_bytes::deserialize(input);
+                }
+            }
+            mod unit_value {
+                fn deserialize<D>(input: D) {
+                    let _ = <()>::deserialize(input);
+                }
+            }
+            "#,
+        );
+        let dispatches = edges
+            .iter()
+            .filter_map(|edge| edge.dispatch_kind.as_deref())
+            .collect::<HashSet<_>>();
+
+        assert!(dispatches.contains("absolute_direct"));
+        assert!(dispatches.contains("qualified_type"));
+        assert!(edges.iter().all(|edge| {
+            !matches!(
+                edge.dispatch_kind.as_deref(),
+                Some("absolute_direct" | "qualified_type")
+            ) || (edge.resolution_status == "unresolved" && edge.target_symbol_id.is_none())
+        }));
+        assert!(findings.iter().all(|finding| {
+            !matches!(
+                finding.analysis_kind.as_str(),
+                "typed_interprocedural_scc" | "stack_risk"
+            )
+        }));
+    }
+
+    #[test]
+    fn bare_same_named_call_in_method_resolves_to_free_function() {
+        let (extracted, edges, findings) = analyze_fixture(
+            r#"
+            fn walk(_: usize) {}
+            struct Local;
+            impl Local {
+                fn walk(&self, value: usize) { walk(value); }
+            }
+            "#,
+        );
+        let method = extracted
+            .symbols
+            .iter()
+            .find(|symbol| symbol.qualified_name == "Local::walk")
+            .expect("method symbol");
+        let free = extracted
+            .symbols
+            .iter()
+            .find(|symbol| symbol.qualified_name == "walk")
+            .expect("free function symbol");
+        let call = edges
+            .iter()
+            .find(|edge| edge.source_symbol_id == method.symbol_id && edge.edge_kind == "call")
+            .expect("delegate call edge");
+
+        assert_eq!(call.dispatch_kind.as_deref(), Some("direct"));
+        assert_eq!(
+            call.target_symbol_id.as_deref(),
+            Some(free.symbol_id.as_str())
+        );
+        assert_eq!(call.resolution_status, "lexically_unique");
+        assert!(findings.iter().all(|finding| {
+            !matches!(
+                finding.analysis_kind.as_str(),
+                "typed_interprocedural_scc" | "stack_risk"
+            )
+        }));
+    }
+
+    #[test]
+    fn explicit_self_type_call_remains_exact_recursion() {
+        let (_, edges, findings) = analyze_fixture(
+            r#"
+            struct Node;
+            impl Node {
+                fn walk(&self) { Self::walk(self); }
+            }
+            "#,
+        );
+        let call = edges
+            .iter()
+            .find(|edge| edge.target_display.as_deref() == Some("Self::walk"))
+            .expect("explicit Self call edge");
+
+        assert_eq!(call.dispatch_kind.as_deref(), Some("direct"));
+        assert_eq!(call.resolution_status, "exact_self");
+        assert_eq!(
+            call.target_symbol_id.as_deref(),
+            Some(call.source_symbol_id.as_str())
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.analysis_kind == "typed_interprocedural_scc")
+        );
+    }
+
+    #[test]
     fn local_function_pointer_alias_resolves_to_its_definition() {
         let mut extracted = extract(
             r#"
@@ -5700,7 +6642,7 @@ mod tests {
             struct Node { next: Option<Box<Node>> }
             impl Node {
                 fn walk(&self) {
-                    if let Some(next) = &self.next { next.walk(); }
+                    self.next.as_deref().expect("next node").walk();
                 }
             }
             "#,
@@ -5934,6 +6876,40 @@ mod tests {
             finding.analysis_kind == "representation_escape"
                 && finding.details["escape_operation"] == "method:push"
         }));
+    }
+
+    #[test]
+    fn distinct_nonrecursive_clones_do_not_imply_clone_amplification() {
+        let (extracted, _, findings) = analyze_fixture(
+            r#"
+            fn clone_distinct(left: Vec<u8>, right: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+                (left.clone(), right.clone())
+            }
+            fn clone_repeated(input: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+                (input.clone(), input.clone())
+            }
+            "#,
+        );
+        let symbol_id = |name: &str| {
+            extracted
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == name)
+                .map(|symbol| symbol.symbol_id.as_str())
+                .expect("fixture function")
+        };
+        assert!(!findings.iter().any(|finding| {
+            finding.analysis_kind == "traversal_complexity_memory_slope"
+                && finding.symbol_id.as_deref() == Some(symbol_id("clone_distinct"))
+        }));
+        let repeated = findings
+            .iter()
+            .find(|finding| {
+                finding.analysis_kind == "traversal_complexity_memory_slope"
+                    && finding.symbol_id.as_deref() == Some(symbol_id("clone_repeated"))
+            })
+            .expect("repeated receiver clone amplification");
+        assert_eq!(repeated.details["repeated_clone_receiver"], true);
     }
 
     #[test]
@@ -6216,6 +7192,46 @@ mod tests {
     }
 
     #[test]
+    fn reverse_multi_source_paths_are_deterministic() {
+        let make = |source: &str, target: &str| {
+            edge(
+                source,
+                Some(target.to_string()),
+                Some(target.to_string()),
+                "call",
+                None,
+                Some("direct"),
+                "lexically_unique",
+                0.9,
+                json!({"engine":"fixture"}),
+            )
+        };
+        let mut edges = [
+            make("start", "right"),
+            make("right", "sink"),
+            make("start", "left"),
+            make("left", "sink"),
+        ];
+        let targets = HashSet::from(["sink"]);
+        let forward_refs = edges.iter().collect::<Vec<_>>();
+        let forward = shortest_next_hops_to_targets(&forward_refs, &targets);
+        edges.reverse();
+        let reverse_refs = edges.iter().collect::<Vec<_>>();
+        let reverse = shortest_next_hops_to_targets(&reverse_refs, &targets);
+
+        assert_eq!(forward, reverse);
+        assert_eq!(
+            path_from_next_hops("start", &targets, &forward),
+            Some(vec![
+                "start".to_string(),
+                "left".to_string(),
+                "sink".to_string()
+            ])
+        );
+        assert_eq!(path_from_next_hops("missing", &targets, &forward), None);
+    }
+
+    #[test]
     fn generated_operation_model_does_not_invent_eq_marker_traversal() {
         assert!(generated_operations_for_derive("Eq").is_empty());
         assert_eq!(
@@ -6233,6 +7249,175 @@ mod tests {
         }
         assert!(!operation_traverses(&["ManuallyDrop"], "Drop"));
         assert!(operation_traverses(&["ManuallyDrop"], "Debug"));
+    }
+
+    #[test]
+    fn unresolved_edge_identity_includes_the_display_target() {
+        let span = SourceSpan {
+            file: "src/lib.rs".to_string(),
+            start_line: 4,
+            start_column: 8,
+            end_line: 4,
+            end_column: 31,
+        };
+        let left = edge(
+            "rust:owner",
+            None,
+            Some("Key".to_string()),
+            "owns",
+            Some(span.clone()),
+            Some("field_type"),
+            "unresolved",
+            0.0,
+            json!({"field_name":"entries"}),
+        );
+        let right = edge(
+            "rust:owner",
+            None,
+            Some("Value".to_string()),
+            "owns",
+            Some(span),
+            Some("field_type"),
+            "unresolved",
+            0.0,
+            json!({"field_name":"entries"}),
+        );
+
+        assert_ne!(left.fingerprint, right.fingerprint);
+        let mut edges = vec![left, right];
+        reconcile_edge_fingerprint_collisions(&mut edges, &mut Coverage::default())
+            .expect("distinct unresolved targets must persist independently");
+        assert_eq!(edges.len(), 2);
+    }
+
+    #[test]
+    fn exact_duplicate_edges_still_coalesce() {
+        let duplicate = edge(
+            "rust:owner",
+            None,
+            Some("Node".to_string()),
+            "owns",
+            None,
+            Some("field_type"),
+            "unresolved",
+            0.0,
+            json!({"field_name":"children"}),
+        );
+        let mut edges = vec![duplicate.clone(), duplicate];
+        let mut coverage = Coverage::default();
+
+        reconcile_edge_fingerprint_collisions(&mut edges, &mut coverage)
+            .expect("equivalent edges should coalesce");
+        assert_eq!(edges.len(), 1);
+        assert!(coverage.limitations[0].contains("merged 1 duplicate semantic edge"));
+    }
+
+    #[test]
+    fn edge_identity_preserves_distinct_ownership_paths() {
+        let span = SourceSpan {
+            file: "src/lib.rs".to_string(),
+            start_line: 9,
+            start_column: 4,
+            end_line: 9,
+            end_column: 44,
+        };
+        let mut direct = edge(
+            "rust:owner",
+            None,
+            Some("Node".to_string()),
+            "owns",
+            Some(span.clone()),
+            Some("field_type"),
+            "unresolved",
+            0.0,
+            json!({"field_name":"nodes","wrappers":["Result"]}),
+        );
+        let mut nested = edge(
+            "rust:owner",
+            None,
+            Some("Node".to_string()),
+            "owns",
+            Some(span),
+            Some("field_type"),
+            "unresolved",
+            0.0,
+            json!({"field_name":"nodes","wrappers":["Result","Vec"]}),
+        );
+        direct.cfg_context = json!({"profile":{"name":"default"}});
+        nested.cfg_context = direct.cfg_context.clone();
+        // The final persisted context is attached after edge construction, so
+        // collision reconciliation must re-address both records.
+        direct.fingerprint.clear();
+        nested.fingerprint.clear();
+        let mut edges = vec![direct, nested];
+
+        reconcile_edge_fingerprint_collisions(&mut edges, &mut Coverage::default())
+            .expect("different ownership paths are separate semantic facts");
+        assert_eq!(edges.len(), 2);
+        assert_ne!(edges[0].fingerprint, edges[1].fingerprint);
+    }
+
+    #[test]
+    fn repeated_and_attribute_generated_symbols_get_unique_ids() {
+        let extracted = extract(
+            r#"
+                #[cfg(feature = "same")]
+                fn repeated() {}
+                #[cfg(feature = "same")]
+                fn repeated() {}
+                #[route(alpha)]
+                fn generated() {}
+                #[route(beta)]
+                fn generated() {}
+            "#,
+        );
+        let ids = extracted
+            .symbols
+            .iter()
+            .map(|symbol| symbol.symbol_id.as_str())
+            .collect::<HashSet<_>>();
+        assert_eq!(ids.len(), extracted.symbols.len());
+        assert!(extracted.symbols.iter().any(|symbol| {
+            symbol.name == "repeated" && symbol.evidence["lexical_collision_ordinal"] == json!(1)
+        }));
+    }
+
+    #[tokio::test]
+    async fn proc_macro_token_grammar_publishes_explicit_partial_coverage() {
+        let root = tempfile::tempdir().expect("temporary project root");
+        let source = IndexedSource {
+            file_id: 1,
+            path: root.path().join("src/lib.rs").display().to_string(),
+            relative_path: "src/lib.rs".to_string(),
+            language: "rust".to_string(),
+            content: Some(
+                "#[duplicate_item(T; [u8]; [u16])] fn generated(value: reft([T])) {}".to_string(),
+            ),
+            content_hash: None,
+            recoverable: false,
+        };
+        let project = ProjectAnalysisOverride::default();
+        let request = AnalysisRequest {
+            project: "fixture".to_string(),
+            profiles: vec!["default".to_string()],
+            analyses: Vec::new(),
+            execution_mode: "safe".to_string(),
+        };
+        let cancel = AtomicBool::new(false);
+        let bundle = rust_bundle(
+            &[source],
+            root.path(),
+            &project.rust_profiles[0],
+            &request,
+            &crate::config::AnalysisConfig::default(),
+            &project,
+            &cancel,
+        )
+        .await
+        .expect("balanced proc-macro token grammar should publish partial coverage");
+        assert_eq!(bundle.coverage.fallback_parsed_files, 1);
+        assert_eq!(bundle.coverage.partial_files, ["src/lib.rs"]);
+        assert_eq!(bundle.coverage.failed_files, 0);
     }
 
     #[tokio::test]
@@ -6268,5 +7453,76 @@ mod tests {
         .expect_err("partial Rust facts must never replace an active generation");
         assert!(error.contains("refusing to publish an incomplete Rust semantic generation"));
         assert!(error.contains("src/lib.rs"));
+    }
+
+    #[test]
+    fn rust_source_materialization_requires_a_verified_disk_hash() {
+        let root = tempfile::tempdir().expect("temporary project root");
+        let path = root.path().join("src/lib.rs");
+        std::fs::create_dir_all(path.parent().expect("source parent"))
+            .expect("create source directory");
+        let content = "fn verified() {}\n";
+        std::fs::write(&path, content).expect("write source");
+        let mut sources = [IndexedSource {
+            file_id: 1,
+            path: path.display().to_string(),
+            relative_path: "src/lib.rs".to_string(),
+            language: "rust".to_string(),
+            content: None,
+            content_hash: Some(crate::db::disk_read::content_hash_i64(content.as_bytes())),
+            recoverable: true,
+        }];
+        let mut verified = HashMap::new();
+
+        let unavailable = materialize_rust_sources(&mut sources, root.path(), &mut verified);
+
+        assert!(unavailable.is_empty());
+        assert_eq!(sources[0].content.as_deref(), Some(content));
+        assert_eq!(verified.len(), 1);
+    }
+
+    #[test]
+    fn rust_source_materialization_reports_a_concurrent_edit() {
+        let root = tempfile::tempdir().expect("temporary project root");
+        let path = root.path().join("src/lib.rs");
+        std::fs::create_dir_all(path.parent().expect("source parent"))
+            .expect("create source directory");
+        std::fs::write(&path, "fn current() {}\n").expect("write source");
+        let mut sources = [IndexedSource {
+            file_id: 1,
+            path: path.display().to_string(),
+            relative_path: "src/lib.rs".to_string(),
+            language: "rust".to_string(),
+            content: None,
+            content_hash: Some(crate::db::disk_read::content_hash_i64(
+                b"fn previously_indexed() {}\n",
+            )),
+            recoverable: true,
+        }];
+
+        let unavailable = materialize_rust_sources(&mut sources, root.path(), &mut HashMap::new());
+
+        assert_eq!(unavailable.len(), 1);
+        assert_eq!(unavailable[0].relative_path, "src/lib.rs");
+        assert_eq!(unavailable[0].reason, "hash_mismatch");
+        assert!(sources[0].content.is_none());
+    }
+
+    #[test]
+    fn source_generation_changes_when_indexed_content_changes() {
+        let source = IndexedSource {
+            file_id: 1,
+            path: "/workspace/src/lib.rs".to_string(),
+            relative_path: "src/lib.rs".to_string(),
+            language: "rust".to_string(),
+            content: None,
+            content_hash: Some(1),
+            recoverable: true,
+        };
+        let before = source_generation(std::slice::from_ref(&source));
+        let mut changed = source;
+        changed.content_hash = Some(2);
+
+        assert_ne!(before, source_generation(&[changed]));
     }
 }

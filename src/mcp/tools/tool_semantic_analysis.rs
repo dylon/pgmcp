@@ -41,10 +41,21 @@ pub async fn enqueue_analysis_refresh(
         .fetch_one(pool)
         .await
         .map_err(|e| McpError::internal_error(format!("project path query failed: {e}"), None))?;
-    let project_config = ProjectOverride::load(std::path::Path::new(&project_root))
-        .and_then(|config| config.analysis)
+    let loaded_project = ProjectOverride::load(std::path::Path::new(&project_root));
+    let project_config = loaded_project
+        .as_ref()
+        .and_then(|config| config.analysis.clone())
         .unwrap_or_default();
-    let global = ctx.config().load().analysis.clone();
+    let loaded_global = ctx.config().load();
+    let global = loaded_global.analysis.clone();
+    let mut source_exclude_patterns = loaded_global.indexer.exclude_patterns.clone();
+    if let Some(patterns) = loaded_project
+        .as_ref()
+        .and_then(|config| config.indexer.as_ref())
+        .and_then(|indexer| indexer.exclude_patterns.as_ref())
+    {
+        source_exclude_patterns.extend(patterns.iter().cloned());
+    }
     if !global.enabled {
         return Err(McpError::invalid_params(
             "semantic analysis is disabled by [analysis].enabled",
@@ -93,32 +104,50 @@ pub async fn enqueue_analysis_refresh(
             None,
         ));
     }
-    let request = AnalysisRequest {
+    let mut request = AnalysisRequest {
         project: params.project.clone(),
         profiles: params.profiles.unwrap_or_default(),
         analyses: params.analyses.unwrap_or_default(),
         execution_mode: requested_mode.to_string(),
     };
-    let (task_id, cancel) = ctx.task_store().create_task("analysis_refresh");
-    let run_id = crate::analysis::store::create_run(pool, project_id, &task_id, &request)
-        .await
-        .map_err(|e| McpError::internal_error(format!("create analysis run: {e}"), None))?;
+    request.profiles.sort();
+    request.profiles.dedup();
+    request.analyses = request
+        .analyses
+        .iter()
+        .map(|analysis| crate::analysis::engine::canonical_analysis(analysis).to_string())
+        .collect();
+    request.analyses.sort();
+    request.analyses.dedup();
+    let (candidate_task_id, cancel) = ctx.task_store().create_task("analysis_refresh");
+    let enqueued =
+        crate::analysis::store::create_or_reuse_run(pool, project_id, &candidate_task_id, &request)
+            .await
+            .map_err(|e| McpError::internal_error(format!("create analysis run: {e}"), None))?;
+    let run_id = enqueued.id;
+    let task_id = enqueued.task_id.clone();
     let response_mode = request.execution_mode.clone();
-    spawn_analysis_refresh_worker(
-        ctx.clone(),
-        run_id,
-        project_id,
-        std::path::PathBuf::from(project_root),
-        request,
-        global,
-        project_config,
-        task_id.clone(),
-        cancel,
-    );
+    if enqueued.created {
+        spawn_analysis_refresh_worker(
+            ctx.clone(),
+            run_id,
+            project_id,
+            std::path::PathBuf::from(project_root),
+            request,
+            global,
+            project_config,
+            source_exclude_patterns,
+            task_id.clone(),
+            cancel,
+        );
+    } else {
+        ctx.task_store().cancel_task(&candidate_task_id);
+    }
     Ok(serde_json::json!({
         "run_id": run_id,
         "taskId": task_id,
-        "status": "queued",
+        "status": enqueued.status,
+        "coalesced": !enqueued.created,
         "pollIntervalMs": 1000,
         "execution_mode": response_mode,
         "source_mutations": false
@@ -133,6 +162,7 @@ fn spawn_analysis_refresh_worker(
     request: AnalysisRequest,
     global: crate::config::AnalysisConfig,
     project_config: ProjectAnalysisOverride,
+    source_exclude_patterns: Vec<String>,
     worker_task_id: String,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -170,6 +200,12 @@ fn spawn_analysis_refresh_worker(
             worker_ctx
                 .task_store()
                 .update_progress(&worker_task_id, "Queued for a consistent index generation");
+            let _ = crate::analysis::store::update_progress(
+                worker_pool,
+                run_id,
+                serde_json::json!({"phase":"waiting_for_index_lock"}),
+            )
+            .await;
             let outcome = match crate::analysis::acquire_cancellable_reindex_lock(
                 Arc::clone(worker_ctx.reindex_lock()),
                 Arc::clone(&cancel),
@@ -180,6 +216,12 @@ fn spawn_analysis_refresh_worker(
                     worker_ctx
                         .task_store()
                         .update_progress(&worker_task_id, "Extracting semantic facts");
+                    let _ = crate::analysis::store::update_progress(
+                        worker_pool,
+                        run_id,
+                        serde_json::json!({"phase":"extracting"}),
+                    )
+                    .await;
                     crate::analysis::refresh(
                         worker_pool,
                         run_id,
@@ -188,6 +230,7 @@ fn spawn_analysis_refresh_worker(
                         &request,
                         &global,
                         &project_config,
+                        &source_exclude_patterns,
                         Arc::clone(&cancel),
                     )
                     .await
@@ -220,6 +263,16 @@ fn spawn_analysis_refresh_worker(
                     )
                     .await;
                     worker_ctx.task_store().fail_task(&worker_task_id, &error);
+                    tracing::error!(
+                        run_id = %run_id,
+                        task_id = %worker_task_id,
+                        project = %request.project,
+                        profiles = ?request.profiles,
+                        analyses = ?request.analyses,
+                        execution_mode = %request.execution_mode,
+                        error = %error,
+                        "semantic analysis refresh failed"
+                    );
                 }
             }
         })
@@ -320,10 +373,21 @@ pub async fn resume_pending_analysis_runs(ctx: &SystemContext) -> Result<usize, 
                         }
                     };
                 request.project = run.project.clone();
-                let project_config = ProjectOverride::load(std::path::Path::new(&run.project_root))
-                    .and_then(|config| config.analysis)
+                let loaded_project = ProjectOverride::load(std::path::Path::new(&run.project_root));
+                let project_config = loaded_project
+                    .as_ref()
+                    .and_then(|config| config.analysis.clone())
                     .unwrap_or_default();
-                let global = ctx.config().load().analysis.clone();
+                let loaded_global = ctx.config().load();
+                let global = loaded_global.analysis.clone();
+                let mut source_exclude_patterns = loaded_global.indexer.exclude_patterns.clone();
+                if let Some(patterns) = loaded_project
+                    .as_ref()
+                    .and_then(|config| config.indexer.as_ref())
+                    .and_then(|indexer| indexer.exclude_patterns.as_ref())
+                {
+                    source_exclude_patterns.extend(patterns.iter().cloned());
+                }
                 let mode_is_allowed = matches!(request.execution_mode.as_str(), "safe" | "trusted")
                     && mode_rank(&request.execution_mode)
                         <= mode_rank(project_config.execution_mode.as_str());
@@ -347,6 +411,7 @@ pub async fn resume_pending_analysis_runs(ctx: &SystemContext) -> Result<usize, 
                     request,
                     global,
                     project_config,
+                    source_exclude_patterns,
                     run.task_id.clone(),
                     cancel,
                 );

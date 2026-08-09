@@ -236,6 +236,7 @@ pub async fn analyze_code_controlled(
     // Hold the same consistency boundary as explicit reindexing for classic
     // project analysis. Otherwise a queued reindex could delete/recreate file
     // parents between symbol refresh and CPG traversal.
+    analysis_checkpoint(ctx, pool, control.as_ref(), 0, 0, "waiting_for_index_lock").await?;
     let _index_consistency_guard = if let Some(control) = &control {
         crate::analysis::acquire_cancellable_reindex_lock(
             Arc::clone(ctx.reindex_lock()),
@@ -434,6 +435,7 @@ pub async fn analyze_code_controlled(
         .iter()
         .filter(|row| analyzed_file_ids.contains(&row.file_id))
         .filter(|row| include_nonproduction || !is_nonproduction_path(&row.relative_path))
+        .filter(|row| include_nonproduction || !row.is_test_only)
         .map(|row| row.symbol_id)
         .collect();
     let (call_graph, project_sites) = build_conservative_project_graph(
@@ -726,9 +728,23 @@ fn validated_calls(cpg: &Cpg, name_counts: &HashMap<String, usize>) -> Vec<Valid
             continue;
         };
         let snippet = source_snippet(cpg, call.range.start, call.range.end);
+        // libcpg can expose a Rust field/member expression as a Call-shaped
+        // node. A call edge requires invocation syntax, not merely a same-named
+        // field such as `self.trie_snapshot` inside `trie_snapshot`.
+        if cpg.language == libcpg::Language::Rust && !snippet.contains('(') {
+            continue;
+        }
+        let compact: String = snippet.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let call_head = compact.split('(').next().unwrap_or(&compact);
+        let rust_bare_call = cpg.language == libcpg::Language::Rust
+            && !call_head.contains('.')
+            && !call_head.contains("::");
         let resolved = target.filter(|target| {
             cpg.graph.node(*target).is_some_and(|target_node| {
                 target_node.name().is_some_and(|target_name| {
+                    if rust_bare_call && function_owner(&cpg.graph, *target).is_some() {
+                        return false;
+                    }
                     call_is_scope_compatible(
                         &cpg.graph,
                         caller,
@@ -812,8 +828,20 @@ fn resolve_call_target(
         );
     }
 
-    // Prefer the caller's lexical owner (implicit-this languages); otherwise a
-    // bare call is structural evidence only when it has one file-local target.
+    // Rust never has an implicit `self` receiver: `read_uv()` inside
+    // `impl Parser::read_uv` addresses a free/local function, while the method
+    // must be written `self.read_uv()` or `Self::read_uv()`. Exclude methods
+    // from the bare-name fallback so the shared name cannot invent recursion.
+    if cpg.language == libcpg::Language::Rust {
+        return unique_candidate(
+            candidates
+                .into_iter()
+                .filter(|target| function_owner(&cpg.graph, *target).is_none()),
+        );
+    }
+
+    // Prefer the caller's lexical owner in languages with implicit receivers;
+    // otherwise a bare call is evidence only when it has one file-local target.
     if caller_owner.is_some() {
         let owned = candidates
             .iter()
@@ -1384,6 +1412,7 @@ mod tests {
             end_line: 4,
             parent_id: None,
             scope_path: Some("located".into()),
+            is_test_only: false,
         }];
         let symbol_refs = symbols.iter().collect::<Vec<_>>();
         let mapping = map_cpg_functions_to_symbols(&cpg, &symbol_refs);
@@ -1439,6 +1468,73 @@ mod tests {
     }
 
     #[test]
+    fn rust_field_access_is_not_a_recursive_call() {
+        let source = r#"
+            struct Trie { trie_snapshot: usize }
+            impl Trie {
+                fn trie_snapshot(&self) -> usize { self.trie_snapshot }
+            }
+        "#;
+        let graph = crate::cpg::build::build(source, libcpg::Language::Rust).expect("Rust CPG");
+        let cpg = Cpg {
+            graph,
+            source: source.to_string(),
+            line_index: LineIndex::new(source),
+            file_id: 1,
+            relative_path: "src/lib.rs".into(),
+            language: libcpg::Language::Rust,
+        };
+        let counts = cpg
+            .graph
+            .functions()
+            .fold(HashMap::new(), |mut out, function| {
+                if let Some(name) = function.name() {
+                    *out.entry(name.to_string()).or_insert(0) += 1;
+                }
+                out
+            });
+        assert!(validated_calls(&cpg, &counts).iter().all(|call| {
+            !(call.source == call.target && call.snippet.contains("trie_snapshot"))
+        }));
+    }
+
+    #[test]
+    fn rust_bare_call_does_not_imply_self_method_dispatch() {
+        let source = r#"
+            fn read_uv() {}
+            struct Parser;
+            impl Parser {
+                fn read_uv(&self) { read_uv(); }
+            }
+        "#;
+        let graph = crate::cpg::build::build(source, libcpg::Language::Rust).expect("Rust CPG");
+        let cpg = Cpg {
+            graph,
+            source: source.to_string(),
+            line_index: LineIndex::new(source),
+            file_id: 1,
+            relative_path: "src/lib.rs".into(),
+            language: libcpg::Language::Rust,
+        };
+        let counts = cpg
+            .graph
+            .functions()
+            .fold(HashMap::new(), |mut out, function| {
+                if let Some(name) = function.name() {
+                    *out.entry(name.to_string()).or_insert(0) += 1;
+                }
+                out
+            });
+        let calls = validated_calls(&cpg, &counts);
+        let bare = calls
+            .iter()
+            .find(|call| call.snippet.contains("read_uv()"))
+            .expect("bare read_uv call");
+        assert_ne!(bare.source, bare.target);
+        assert!(function_owner(&cpg.graph, bare.target).is_none());
+    }
+
+    #[test]
     fn project_scc_graph_excludes_name_only_edges() {
         let source = FunctionNodeRangeRow {
             symbol_id: 1,
@@ -1450,6 +1546,7 @@ mod tests {
             end_line: 3,
             parent_id: Some(100),
             scope_path: Some("A::get".into()),
+            is_test_only: false,
         };
         let target = FunctionNodeRangeRow {
             symbol_id: 2,
@@ -1461,6 +1558,7 @@ mod tests {
             end_line: 3,
             parent_id: Some(200),
             scope_path: Some("B::get".into()),
+            is_test_only: false,
         };
         let rows = [source, target];
         let symbols = rows.iter().map(|row| (row.symbol_id, row)).collect();

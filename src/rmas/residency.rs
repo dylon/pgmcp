@@ -107,7 +107,7 @@ pub fn homogeneous_footprint_bytes(
 /// Probe live device VRAM. GPU-gated: errors (no CUDA / driver mismatch) bubble
 /// up so the caller degrades the engine to `None`.
 pub fn probe_cuda_vram() -> Result<VramBudget> {
-    let ctx = cudarc::driver::CudaContext::new(0)
+    let ctx = crate::cuda::shared_primary_context()
         .map_err(|e| anyhow!("CUDA context init failed: {e}"))?;
     let (free, total) = ctx
         .mem_get_info()

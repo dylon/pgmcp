@@ -144,6 +144,13 @@ pub async fn index_git_history(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_unborn_repository_error(&stderr) {
+            debug!(
+                project = %project_root.display(),
+                "Git repository has no commits yet; history indexing is a no-op"
+            );
+            return Ok(());
+        }
         // Classify the git stderr — if it's a permanent fault for this
         // project (e.g. the on-disk `.git/` corrupted in a way that
         // makes git refuse to operate on it), mark the cron job as
@@ -306,6 +313,10 @@ pub async fn index_git_history(
     }
 
     Ok(())
+}
+
+fn is_unborn_repository_error(stderr: &str) -> bool {
+    stderr.contains("does not have any commits yet")
 }
 
 /// Update blame metadata for a file's chunks.
@@ -736,6 +747,14 @@ mod tests {
     fn test_parse_git_log_empty() {
         assert!(parse_git_log("").is_empty());
         assert!(parse_git_log("  \n  ").is_empty());
+    }
+
+    #[test]
+    fn unborn_repository_is_an_expected_noop() {
+        assert!(is_unborn_repository_error(
+            "fatal: your current branch 'master' does not have any commits yet"
+        ));
+        assert!(!is_unborn_repository_error("fatal: bad object HEAD"));
     }
 
     #[test]

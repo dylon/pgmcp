@@ -241,12 +241,32 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
             .cron
             .matview_refresh_maintenance_work_mem_mib,
     );
+    crate::db::queries::set_matview_refresh_statement_timeout_secs(
+        config_snapshot.vector.hnsw_build_statement_timeout_secs,
+    );
     crate::db::queries::set_cwd_project_cache_ttl_secs(
         config_snapshot.clients.cwd_project_cache_ttl_secs,
     );
 
     // 1. Initialize database
     let db_pool = db::pool::create_pool(&config_snapshot.database).await?;
+    // A one-connection control pool remains available even when every serving
+    // connection is occupied by a long query. Graceful shutdown uses it to
+    // terminate tagged heavy backends instead of timing out while merely
+    // waiting to acquire a connection from the saturated main pool.
+    let shutdown_admin_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(2))
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET application_name = 'pgmcp:shutdown-admin'")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&config_snapshot.database.connection_url())
+        .await?;
     // Retry on transient lock contention (e.g. an orphaned backend from a killed
     // prior instance still holding ACCESS SHARE) instead of aborting startup.
     db::migrations::run_migrations_with_lock_retry(&db_pool, &config_snapshot.vector, true).await?;
@@ -600,7 +620,7 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
     // Schedule cron jobs (heavy jobs gate on lifecycle.is_at_least(Ready)).
     // Invoked after the SystemContext build so the quality-history cron can
     // snapshot project GPAs through the shared context.
-    cron::scheduler::schedule_maintenance_jobs(
+    let startup_maintenance_tasks = cron::scheduler::schedule_maintenance_jobs(
         &cron_handle,
         Arc::clone(&cron_db),
         Arc::clone(&stats_tracker),
@@ -1897,6 +1917,10 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
     info!("Beginning orderly shutdown...");
     lifecycle.transition(daemon_state::DaemonPhase::Terminating);
     shutdown.signal_shutdown();
+    // Tokio detaches dropped JoinHandles. Mark the two startup maintenance
+    // drains for abort immediately, then join them below before `db_pool.close()`
+    // so neither can issue a query against a closed pool.
+    startup_maintenance_tasks.abort_all();
 
     let component_timeout = Duration::from_secs(5);
 
@@ -1911,7 +1935,7 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
     // by `client_connection_check_interval` instead; see src/db/admin.rs.
     match tokio::time::timeout(
         component_timeout,
-        db::admin::terminate_heavy_backends(&db_pool),
+        db::admin::terminate_heavy_backends(&shutdown_admin_pool),
     )
     .await
     {
@@ -1924,8 +1948,29 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
     // Stop config watcher (must drop before indexer to close watcher_cmd channel)
     drop(_config_watcher_handle);
 
-    // Stop file watcher
-    drop(indexer_handle);
+    // Stop file watcher and join every index-production thread before closing
+    // the embedding lanes. This prevents a shutdown-time event backlog from
+    // turning into thousands of disconnected-channel errors and ensures scan
+    // tasks release their database-pool clones before `PgPool::close`.
+    let indexer_threads = indexer_handle.shutdown_and_take_handles();
+    let indexer_thread_count = indexer_threads.len();
+    let mut indexer_timed_out = 0usize;
+    for handle in indexer_threads {
+        match shutdown::join_with_timeout(handle, component_timeout) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(?error, "Indexer thread panicked"),
+            Err(_) => indexer_timed_out += 1,
+        }
+    }
+    if indexer_timed_out == 0 {
+        info!("Indexer threads stopped");
+    } else {
+        tracing::warn!(
+            timed_out = indexer_timed_out,
+            total = indexer_thread_count,
+            "Indexer threads did not all stop within 5s"
+        );
+    }
 
     // Drain general pool + cron pool (5s timeout per worker)
     let mut wp_handles = general_pool.shutdown_and_take_handles();
@@ -2003,6 +2048,8 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
         Err(_) => tracing::warn!("Cron thread did not stop within 5s"),
     }
 
+    startup_maintenance_tasks.join_all(component_timeout).await;
+
     // Stop metrics server
     if let Some(handle) = metrics_handle {
         handle.abort();
@@ -2038,6 +2085,7 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
         Ok(()) => info!("Database pool closed"),
         Err(_) => tracing::warn!("Database pool did not close within 5s"),
     }
+    shutdown_admin_pool.close().await;
 
     info!("pgmcp shutdown complete");
     Ok(())

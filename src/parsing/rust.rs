@@ -144,6 +144,8 @@ struct SymbolVisitor {
     /// When inside a `trait Foo { ... }` block, the trait's name. Trait methods
     /// inherit the trait name as their scope parent.
     current_trait: Option<String>,
+    /// Nesting depth inside `#[cfg(test)]` modules/impls/traits.
+    test_only_depth: usize,
 }
 
 impl SymbolVisitor {
@@ -167,6 +169,7 @@ impl SymbolVisitor {
             signature,
             scope_path: Some(self.compute_scope_path(&name)),
             scope_depth: Some(self.scope_depth()),
+            is_test_only: self.test_only_depth > 0,
             ..Default::default()
         });
     }
@@ -221,6 +224,7 @@ impl SymbolVisitor {
             effects,
             scope_path: Some(self.compute_scope_path(&name)),
             scope_depth: Some(self.scope_depth()),
+            is_test_only: self.test_only_depth > 0 || rust_attrs_are_test_only(attrs),
         });
     }
 
@@ -283,6 +287,37 @@ fn count_body_unsafe_blocks(stream: &proc_macro2::TokenStream) -> u32 {
     count
 }
 
+fn rust_attrs_are_test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attribute| {
+        if attribute.path().is_ident("test") || attribute.path().is_ident("bench") {
+            return true;
+        }
+        attribute.path().is_ident("cfg")
+            && attribute
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|meta| cfg_meta_requires_test(&meta))
+    })
+}
+
+/// Whether satisfying a cfg expression necessarily requires the `test` cfg.
+/// `all(test, unix)` is test-only; `any(test, feature = "tools")` is not.
+fn cfg_meta_requires_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|terms| terms.iter().any(cfg_meta_requires_test)),
+        syn::Meta::List(list) if list.path.is_ident("any") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|terms| !terms.is_empty() && terms.iter().all(cfg_meta_requires_test)),
+        _ => false,
+    }
+}
+
 impl<'ast> Visit<'ast> for SymbolVisitor {
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
         self.push_function_symbol(
@@ -324,6 +359,8 @@ impl<'ast> Visit<'ast> for SymbolVisitor {
     }
 
     fn visit_item_trait(&mut self, node: &'ast ItemTrait) {
+        let test_only = rust_attrs_are_test_only(&node.attrs);
+        self.test_only_depth += usize::from(test_only);
         let header = type_to_string(&node.ident);
         let name = node.ident.to_string();
         self.push_symbol(
@@ -362,9 +399,12 @@ impl<'ast> Visit<'ast> for SymbolVisitor {
         }
         visit::visit_item_trait(self, node);
         self.current_trait = saved_trait;
+        self.test_only_depth -= usize::from(test_only);
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        let test_only = rust_attrs_are_test_only(&node.attrs);
+        self.test_only_depth += usize::from(test_only);
         // Stash the receiver type so methods inside the impl block carry
         // it as their parent context. We don't emit a Symbol for the impl
         // block itself.
@@ -389,6 +429,7 @@ impl<'ast> Visit<'ast> for SymbolVisitor {
         // Restore the previous impl context (handles nested-via-mod cases).
         visit_item_impl(self, node);
         self.current_impl_self = saved;
+        self.test_only_depth -= usize::from(test_only);
     }
 
     fn visit_item_const(&mut self, node: &'ast ItemConst) {
@@ -416,6 +457,8 @@ impl<'ast> Visit<'ast> for SymbolVisitor {
     }
 
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        let test_only = rust_attrs_are_test_only(&node.attrs);
+        self.test_only_depth += usize::from(test_only);
         let name = node.ident.to_string();
         self.push_symbol(
             name.clone(),
@@ -428,6 +471,7 @@ impl<'ast> Visit<'ast> for SymbolVisitor {
         self.mod_stack.push(name);
         visit_item_mod(self, node);
         self.mod_stack.pop();
+        self.test_only_depth -= usize::from(test_only);
     }
 
     fn visit_item_type(&mut self, node: &'ast ItemType) {
@@ -1204,6 +1248,31 @@ extern crate proc_macro2 as pm2;
         // impl Processor for MyStruct → Inherit + Impl
         assert!(kinds_targets.contains(&("Processor", SymbolRefKind::Inherit)));
         assert!(kinds_targets.contains(&("MyStruct", SymbolRefKind::Impl)));
+    }
+
+    #[test]
+    fn symbols_record_test_only_cfg_context() {
+        let symbols = RUST_BACKEND.extract_symbols(
+            r#"
+                fn production() {}
+                #[cfg(test)]
+                mod tests {
+                    fn helper() {}
+                    #[test]
+                    fn case() {}
+                }
+                #[cfg(any(test, feature = "tools"))]
+                fn tools_or_test() {}
+            "#,
+        );
+        let by_name = symbols
+            .iter()
+            .map(|symbol| (symbol.name.as_str(), symbol.is_test_only))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(by_name.get("production"), Some(&false));
+        assert_eq!(by_name.get("helper"), Some(&true));
+        assert_eq!(by_name.get("case"), Some(&true));
+        assert_eq!(by_name.get("tools_or_test"), Some(&false));
     }
 
     #[test]

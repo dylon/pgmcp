@@ -33,6 +33,7 @@ mod context;
 mod cpg;
 mod cron;
 mod csm;
+mod cuda;
 mod daemon;
 mod daemon_state;
 mod datatable;

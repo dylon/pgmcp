@@ -515,6 +515,17 @@ async fn semantic_snapshots_publish_atomically_and_retire_stale_artifacts() {
             .map(Vec::len),
         Some(2)
     );
+    let status = pgmcp::analysis::store::run_status_by_id(&pool, first_run)
+        .await
+        .expect("load completed run status");
+    assert_eq!(status["runs"][0]["result"]["run_id"], first_run.to_string());
+    assert!(
+        status["runs"][0]["snapshots"]
+            .as_array()
+            .is_some_and(|snapshots| snapshots
+                .iter()
+                .all(|snapshot| snapshot["availability"] == "complete"))
+    );
     assert!(
         pgmcp::analysis::store::list_durable_tasks(&pool)
             .await
@@ -812,6 +823,45 @@ async fn semantic_snapshots_publish_atomically_and_retire_stale_artifacts() {
             .await
             .expect("duplicate claim is rejected")
     );
+}
+
+#[tokio::test]
+async fn equivalent_active_semantic_runs_are_coalesced_atomically() {
+    let db = require_test_db!();
+    let pool = db.pool().clone();
+    let handles = SyntheticCorpus::seed_chunks_only(&pool).await;
+    let nonce = Uuid::now_v7().to_string();
+    let request = AnalysisRequest {
+        project: "proj-auth".to_string(),
+        profiles: vec![format!("coalesce-{nonce}")],
+        analyses: vec!["typed_interprocedural_scc".to_string()],
+        execution_mode: "safe".to_string(),
+    };
+    let first = pgmcp::analysis::store::create_or_reuse_run(
+        &pool,
+        handles.auth_project_id,
+        &format!("first-{nonce}"),
+        &request,
+    )
+    .await
+    .expect("enqueue first run");
+    let second = pgmcp::analysis::store::create_or_reuse_run(
+        &pool,
+        handles.auth_project_id,
+        &format!("second-{nonce}"),
+        &request,
+    )
+    .await
+    .expect("coalesce second run");
+    assert!(first.created);
+    assert!(!second.created);
+    assert_eq!(first.id, second.id);
+    assert_eq!(first.task_id, second.task_id);
+    sqlx::query("DELETE FROM analysis_runs WHERE id=$1")
+        .bind(first.id)
+        .execute(&pool)
+        .await
+        .expect("clean coalescing fixture");
 }
 
 fn snapshot_bundle(profile: &str, name: &str, include_edge: bool) -> SnapshotBundle {

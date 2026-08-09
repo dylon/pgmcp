@@ -5,6 +5,60 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+/// Async background tasks owned by the daemon lifecycle.
+///
+/// Tokio detaches a task when its [`tokio::task::JoinHandle`] is dropped. That is
+/// useful for request-scoped work, but wrong for startup maintenance that holds
+/// database-pool clones: a detached task can otherwise continue after orderly
+/// shutdown closes the pool. This set keeps those handles owned, requests
+/// cancellation as soon as shutdown begins, and joins every task before shared
+/// resources are closed.
+#[derive(Default)]
+pub struct OwnedAsyncTaskSet {
+    tasks: Vec<OwnedAsyncTask>,
+}
+
+struct OwnedAsyncTask {
+    name: &'static str,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl OwnedAsyncTaskSet {
+    pub fn push(&mut self, name: &'static str, handle: tokio::task::JoinHandle<()>) {
+        self.tasks.push(OwnedAsyncTask { name, handle });
+    }
+
+    /// Request cancellation without waiting, so every task is marked for abort
+    /// at the beginning of orderly shutdown rather than near pool teardown.
+    pub fn abort_all(&self) {
+        for task in &self.tasks {
+            task.handle.abort();
+        }
+    }
+
+    /// Join all previously aborted tasks with a per-task bound. A task currently
+    /// executing synchronous CPU work may not observe abort until it yields; the
+    /// bound keeps shutdown finite while the abort marker guarantees its future
+    /// is dropped before it can resume with another database operation.
+    pub async fn join_all(self, timeout: Duration) {
+        for task in self.tasks {
+            match tokio::time::timeout(timeout, task.handle).await {
+                Ok(Ok(())) => tracing::info!(task = task.name, "Startup maintenance task exited"),
+                Ok(Err(error)) if error.is_cancelled() => {
+                    tracing::info!(task = task.name, "Startup maintenance task cancelled")
+                }
+                Ok(Err(error)) => {
+                    tracing::error!(task = task.name, %error, "Startup maintenance task panicked")
+                }
+                Err(_) => tracing::warn!(
+                    task = task.name,
+                    "Startup maintenance task did not acknowledge cancellation within timeout"
+                ),
+            }
+        }
+    }
+}
+
 /// Coordinates orderly shutdown across sync and async components.
 ///
 /// - `Arc<AtomicBool>` for sync components (WorkPool, CronStateMachine, file watcher)
@@ -134,6 +188,28 @@ mod tests {
         coord.signal_shutdown();
         handle.await.expect("task completes");
         assert!(fired.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn owned_async_tasks_are_aborted_and_joined() {
+        let reached_after_wait = Arc::new(AtomicBool::new(false));
+        let reached_after_wait_task = Arc::clone(&reached_after_wait);
+        let mut tasks = OwnedAsyncTaskSet::default();
+        tasks.push(
+            "test-startup-task",
+            tokio::spawn(async move {
+                std::future::pending::<()>().await;
+                reached_after_wait_task.store(true, Ordering::Release);
+            }),
+        );
+
+        tasks.abort_all();
+        tasks.join_all(Duration::from_secs(1)).await;
+
+        assert!(
+            !reached_after_wait.load(Ordering::Acquire),
+            "an aborted startup task must not resume after its cancellation point"
+        );
     }
 
     /// Determinism fix (2026-05-23): the 1-second test timeout was

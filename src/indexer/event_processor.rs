@@ -10,14 +10,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::Sender;
 use dashmap::DashMap;
 use notify::{RecursiveMode, Watcher};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::config::{self, Config};
 use crate::context::SystemContext;
@@ -35,6 +35,9 @@ pub struct IndexerHandle {
     _subscriptions: Vec<crate::reactive::subscription::Subscription>,
     project_roots: Arc<DashMap<PathBuf, scanner::ProjectRoot>>,
     _watcher_cmd_thread: Option<std::thread::JoinHandle<()>>,
+    _background_rescan_thread: Option<std::thread::JoinHandle<()>>,
+    _event_filter_thread: Option<std::thread::JoinHandle<()>>,
+    _initial_scan_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[allow(dead_code)]
@@ -42,6 +45,54 @@ impl IndexerHandle {
     pub fn project_roots(&self) -> Arc<DashMap<PathBuf, scanner::ProjectRoot>> {
         Arc::clone(&self.project_roots)
     }
+
+    /// Stop event production before the embedding lanes are closed, then hand
+    /// every owned thread to the daemon's bounded join machinery.
+    pub fn shutdown_and_take_handles(self) -> Vec<std::thread::JoinHandle<()>> {
+        let Self {
+            _watcher,
+            _subscriptions,
+            project_roots: _,
+            _watcher_cmd_thread,
+            _background_rescan_thread,
+            _event_filter_thread,
+            _initial_scan_thread,
+        } = self;
+        for subscription in &_subscriptions {
+            subscription.cancel();
+        }
+        drop(_subscriptions);
+        drop(_watcher);
+        [
+            _watcher_cmd_thread,
+            _background_rescan_thread,
+            _event_filter_thread,
+            _initial_scan_thread,
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+enum BackgroundRescanCommand {
+    Rescan(PathBuf),
+    Drain(Sender<()>),
+}
+
+fn drain_background_rescans(tx: &Sender<BackgroundRescanCommand>, shutdown: &AtomicBool) -> bool {
+    let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+    if tx.send(BackgroundRescanCommand::Drain(ack_tx)).is_err() {
+        return false;
+    }
+    while !shutdown.load(Ordering::Acquire) {
+        match ack_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+    false
 }
 
 /// Start the full indexing pipeline.
@@ -106,7 +157,7 @@ pub fn start_indexing(
         let (tx, filtered_rx) = crossbeam_channel::bounded(2048);
 
         let shutdown_flag = shutdown.terminating_flag();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("pgmcp-event-filter".into())
             .spawn(move || {
                 for event in rx {
@@ -238,8 +289,10 @@ pub fn start_indexing(
             })
             .expect("Failed to spawn event filter thread");
 
-        filtered_rx
+        (filtered_rx, handle)
     };
+
+    let (filtered_rx, event_filter_thread) = filtered_rx;
 
     // 3. Debounce by path
     let debounce_ms = config_snapshot.indexer.debounce_ms;
@@ -257,9 +310,13 @@ pub fn start_indexing(
     let stats_for_debounce = Arc::clone(&stats);
     let project_roots_for_events = Arc::clone(&project_roots);
     let project_overrides_for_events = Arc::clone(&project_overrides);
+    let lifecycle_for_events = lifecycle.clone();
 
     let event_sub = crate::reactive::observable::Observable::from_receiver(debounced_rx).subscribe(
         move |event: watcher::FileEvent| {
+            if lifecycle_for_events.is_stopping() {
+                return;
+            }
             stats_for_debounce
                 .watcher_events_debounced
                 .fetch_add(1, Ordering::Relaxed);
@@ -277,8 +334,12 @@ pub fn start_indexing(
                 .files_submitted
                 .fetch_add(1, Ordering::Relaxed);
             if let Err(e) = embed_tx_for_events.send(EmbedIndexRequest::IndexFile(task)) {
-                error!(path = %event.path.display(), error = %e,
-                       "Failed to submit IndexFile task");
+                if lifecycle_for_events.is_stopping() {
+                    tracing::debug!(path = %event.path.display(), "index event channel closed during shutdown");
+                } else {
+                    error!(path = %event.path.display(), error = %e,
+                           "Failed to submit IndexFile task");
+                }
             }
         },
     );
@@ -293,7 +354,7 @@ pub fn start_indexing(
     let rt_for_scan = rt_handle.clone();
 
     let lifecycle_for_scan = lifecycle;
-    std::thread::Builder::new()
+    let initial_scan_thread = std::thread::Builder::new()
         .name("pgmcp-scanner".into())
         .spawn(move || {
             let (file_tx, file_rx) = crossbeam_channel::bounded(4096);
@@ -380,7 +441,7 @@ pub fn start_indexing(
             // after the walk so git-touched-but-unchanged files stop reading stale.
             let mut skipped_paths: Vec<String> = Vec::with_capacity(metadata_map.len());
 
-            for path in file_rx {
+            for path in file_rx.iter() {
                 // Bail out early on SIGTERM so we don't enqueue more
                 // work into `embed_tx_for_scan` only to have the next
                 // send() fail when shutdown drops the receiver. See
@@ -457,30 +518,71 @@ pub fn start_indexing(
                 }
             }
 
+            drop(file_rx);
             let _ = scan_handle.join();
+            if lifecycle_for_scan.is_stopping() {
+                tracing::debug!("initial scan stopped during daemon shutdown");
+                return;
+            }
 
             // Remove stale files: indexed in DB but no longer found on disk
-            let stale_paths: Vec<String> = metadata_map
-                .keys()
-                .filter(|path| !seen_paths.contains(*path))
-                .cloned()
+            let stale_paths: Vec<crate::db::queries::StaleFileCandidate> = metadata_map
+                .values()
+                .filter(|meta| !seen_paths.contains(&meta.path))
+                .map(crate::db::queries::IndexedFileMeta::stale_candidate)
                 .collect();
             let stale_count = stale_paths.len() as u64;
+            let mut stale_deleted = 0u64;
+            let mut stale_remaining = 0u64;
             if !stale_paths.is_empty() {
                 match rt_for_scan.block_on(db_for_scan.delete_files_batch(&stale_paths)) {
-                    Ok(deleted) => {
-                        info!(
-                            detected = stale_count,
-                            deleted, "Removed stale files from index"
-                        );
+                    Ok(outcome) => {
+                        stale_deleted = outcome.deleted;
+                        stale_remaining = outcome.remaining;
+                        stats_for_scan
+                            .files_stale_detected
+                            .fetch_add(outcome.detected, Ordering::Relaxed);
+                        stats_for_scan
+                            .files_stale_removed
+                            .fetch_add(outcome.deleted, Ordering::Relaxed);
+                        stats_for_scan
+                            .files_stale_delete_failures
+                            .fetch_add(outcome.failed_batches, Ordering::Relaxed);
+                        stats_for_scan
+                            .index_reconcile_degraded
+                            .store(!outcome.is_clean(), Ordering::Release);
+                        if outcome.is_clean() {
+                            info!(
+                                detected = outcome.detected,
+                                deleted = outcome.deleted,
+                                resolved_without_delete = outcome.resolved_without_delete,
+                                "Removed stale files from index"
+                            );
+                        } else {
+                            error!(
+                                detected = outcome.detected,
+                                deleted = outcome.deleted,
+                                remaining = outcome.remaining,
+                                failed_batches = outcome.failed_batches,
+                                errors = ?outcome.failure_examples,
+                                "Stale-file reconciliation made partial progress"
+                            );
+                        }
                     }
                     Err(e) => {
+                        stale_remaining = stale_count;
+                        stats_for_scan
+                            .files_stale_detected
+                            .fetch_add(stale_count, Ordering::Relaxed);
+                        stats_for_scan
+                            .files_stale_delete_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        stats_for_scan
+                            .index_reconcile_degraded
+                            .store(true, Ordering::Release);
                         error!(count = stale_count, error = %e, "Failed to remove stale files");
                     }
                 }
-                stats_for_scan
-                    .files_stale_removed
-                    .fetch_add(stale_count, Ordering::Relaxed);
 
                 // Clean up projects left empty after stale file removal
                 match rt_for_scan.block_on(db_for_scan.cleanup_orphaned_projects()) {
@@ -570,14 +672,25 @@ pub fn start_indexing(
                 total = total_scanned,
                 unchanged = skipped,
                 submitted,
-                stale_removed = stale_count,
+                stale_detected = stale_count,
+                stale_removed = stale_deleted,
+                stale_remaining,
                 "Initial scan complete"
             );
-            info!(
-                target: "pgmcp::recovery_times",
-                phase = "scan_complete",
-                "initial scan complete — daemon fully indexed"
-            );
+            if stale_remaining == 0 {
+                info!(
+                    target: "pgmcp::recovery_times",
+                    phase = "scan_complete",
+                    "initial scan complete — daemon fully indexed"
+                );
+            } else {
+                warn!(
+                    target: "pgmcp::recovery_times",
+                    phase = "scan_complete_degraded",
+                    stale_remaining,
+                    "initial scan complete — serving with stale reconciliation pending"
+                );
+            }
 
             // Signal that the daemon is ready for full operation (gates heavy
             // crons; serving-readiness for /health + search is separate).
@@ -585,11 +698,61 @@ pub fn start_indexing(
         })
         .expect("Failed to spawn scanner thread");
 
-    // 6. Spawn watcher command handler thread
+    // 6. Run ordinary reconciliation rescans on their own serial lane. A
+    // workspace-wide rescan can spend minutes backpressured on the ordinary
+    // embedding queue; keeping it off the watcher-command thread lets an
+    // explicitly tracked file/project rescan reach its priority embedding lane
+    // immediately. Unwatch drains this lane before deleting project state.
+    let (background_rescan_tx, background_rescan_rx) =
+        crossbeam_channel::unbounded::<BackgroundRescanCommand>();
+    let config_for_background_rescan = Arc::clone(&config);
+    let db_for_background_rescan = Arc::clone(&db);
+    let embed_tx_for_background_rescan = embed_tx.clone();
+    let roots_for_background_rescan = Arc::clone(&project_roots);
+    let overrides_for_background_rescan = Arc::clone(&project_overrides);
+    let rt_for_background_rescan = rt_handle.clone();
+    let shutdown_for_background_rescan = shutdown.terminating_flag();
+    let stats_for_background_rescan = Arc::clone(&stats);
+    let background_rescan_thread = std::thread::Builder::new()
+        .name("pgmcp-rescan".into())
+        .spawn(move || {
+            while !shutdown_for_background_rescan.load(Ordering::Acquire) {
+                let command = match background_rescan_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(command) => command,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                };
+                match command {
+                    BackgroundRescanCommand::Rescan(path) => {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            rescan_workspace(
+                                &path,
+                                &config_for_background_rescan,
+                                &db_for_background_rescan,
+                                &embed_tx_for_background_rescan,
+                                &roots_for_background_rescan,
+                                &overrides_for_background_rescan,
+                                &rt_for_background_rescan,
+                                &stats_for_background_rescan,
+                                false,
+                            )
+                        }));
+                        if result.is_err() {
+                            error!(path = %path.display(), "background workspace rescan panicked; worker continuing");
+                        }
+                    }
+                    BackgroundRescanCommand::Drain(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        })
+        .expect("Failed to spawn background rescan thread");
+
+    // 7. Spawn watcher command handler thread
     let watcher_for_cmd = Arc::clone(&watcher_handle);
     let config_for_cmd = Arc::clone(&config);
     let db_for_cmd = db;
-    let embed_tx_for_cmd = embed_tx;
     let tracked_embed_tx_for_cmd = tracked_embed_tx;
     let roots_for_cmd = Arc::clone(&project_roots);
     let overrides_for_cmd = Arc::clone(&project_overrides);
@@ -601,14 +764,17 @@ pub fn start_indexing(
     // the original `start_watching` call.
     let stats_for_reinit = Arc::clone(&stats);
     let reinit_cmd_tx = watcher_cmd_tx.clone();
+    let background_rescan_tx_for_cmd = background_rescan_tx;
 
     let watcher_cmd_thread = std::thread::Builder::new()
         .name("pgmcp-watcher-cmd".into())
         .spawn(move || {
-            for cmd in watcher_cmd_rx {
-                if shutdown_for_cmd.load(Ordering::Acquire) {
-                    break;
-                }
+            while !shutdown_for_cmd.load(Ordering::Acquire) {
+                let cmd = match watcher_cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(cmd) => cmd,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                };
                 match cmd {
                     WatcherCommand::Watch(path) => {
                         if let Ok(mut w) = watcher_for_cmd.lock() {
@@ -627,6 +793,15 @@ pub fn start_indexing(
                         }
                     }
                     WatcherCommand::Unwatch(path) => {
+                        if !drain_background_rescans(
+                            &background_rescan_tx_for_cmd,
+                            &shutdown_for_cmd,
+                        ) {
+                            if !shutdown_for_cmd.load(Ordering::Acquire) {
+                                error!(path = %path.display(), "background rescan lane stopped before unwatch could drain");
+                            }
+                            break;
+                        }
                         if let Ok(mut w) = watcher_for_cmd.lock() {
                             match w.unwatch(&path) {
                                 Ok(()) => {
@@ -667,17 +842,12 @@ pub fn start_indexing(
                         }
                     }
                     WatcherCommand::Rescan(path) => {
-                        let _ = rescan_workspace(
-                            &path,
-                            &config_for_cmd,
-                            &db_for_cmd,
-                            &embed_tx_for_cmd,
-                            &roots_for_cmd,
-                            &overrides_for_cmd,
-                            &rt_for_cmd,
-                            &stats_for_cmd,
-                            false,
-                        );
+                        if background_rescan_tx_for_cmd
+                            .send(BackgroundRescanCommand::Rescan(path.clone()))
+                            .is_err()
+                        {
+                            error!(path = %path.display(), "background rescan lane is unavailable");
+                        }
                     }
                     WatcherCommand::RescanTracked { path, completion } => {
                         let result = rescan_workspace(
@@ -754,11 +924,14 @@ pub fn start_indexing(
         _subscriptions: vec![event_sub],
         project_roots,
         _watcher_cmd_thread: Some(watcher_cmd_thread),
+        _background_rescan_thread: Some(background_rescan_thread),
+        _event_filter_thread: Some(event_filter_thread),
+        _initial_scan_thread: Some(initial_scan_thread),
     })
 }
 
 /// Check if a glob-like pattern matches a path string.
-fn check_pattern(pattern: &str, path_str: &str) -> bool {
+pub(crate) fn check_pattern(pattern: &str, path_str: &str) -> bool {
     if let Some(suffix) = pattern.strip_prefix('*') {
         path_str.ends_with(suffix)
     } else {
@@ -954,33 +1127,69 @@ fn rescan_workspace(
     // file_symbols / file_chunks, so deleting the parent row suffices.
     if walk_ok && total_scanned > 0 {
         let ws_prefix = format!("{}/", workspace_path_str.trim_end_matches('/'));
-        let stale_paths: Vec<String> = metadata_map
-            .keys()
-            .filter(|p| {
-                (p.as_str() == workspace_path_str || p.starts_with(&ws_prefix))
-                    && !seen_paths.contains(*p)
+        let stale_paths: Vec<crate::db::queries::StaleFileCandidate> = metadata_map
+            .values()
+            .filter(|meta| {
+                (meta.path == workspace_path_str || meta.path.starts_with(&ws_prefix))
+                    && !seen_paths.contains(&meta.path)
             })
-            .cloned()
+            .map(crate::db::queries::IndexedFileMeta::stale_candidate)
             .collect();
         if !stale_paths.is_empty() {
             let detected = stale_paths.len() as u64;
             match rt_handle.block_on(db.delete_files_batch(&stale_paths)) {
-                Ok(deleted) => {
-                    phantom_deleted = deleted;
-                    info!(
-                        workspace = %workspace_path_str,
-                        detected,
-                        deleted,
-                        "Pruned phantom index rows (deleted/renamed on disk)"
-                    );
+                Ok(outcome) => {
+                    phantom_deleted = outcome.deleted;
+                    stats
+                        .files_stale_detected
+                        .fetch_add(outcome.detected, Ordering::Relaxed);
                     stats
                         .files_stale_removed
-                        .fetch_add(detected, Ordering::Relaxed);
+                        .fetch_add(outcome.deleted, Ordering::Relaxed);
+                    stats
+                        .files_stale_delete_failures
+                        .fetch_add(outcome.failed_batches, Ordering::Relaxed);
+                    // A workspace-local success cannot prove another workspace's
+                    // prior partial failure has been repaired. Only the full
+                    // startup reconciliation clears this process-wide state.
+                    if !outcome.is_clean() {
+                        stats
+                            .index_reconcile_degraded
+                            .store(true, Ordering::Release);
+                    }
+                    if outcome.is_clean() {
+                        info!(
+                            workspace = %workspace_path_str,
+                            detected = outcome.detected,
+                            deleted = outcome.deleted,
+                            resolved_without_delete = outcome.resolved_without_delete,
+                            "Pruned phantom index rows (deleted/renamed on disk)"
+                        );
+                    } else {
+                        tracing::error!(
+                            workspace = %workspace_path_str,
+                            detected = outcome.detected,
+                            deleted = outcome.deleted,
+                            remaining = outcome.remaining,
+                            failed_batches = outcome.failed_batches,
+                            errors = ?outcome.failure_examples,
+                            "Phantom-row prune made partial progress"
+                        );
+                    }
                     if let Err(e) = rt_handle.block_on(db.cleanup_orphaned_projects()) {
                         tracing::error!(error = %e, "Failed to clean up orphaned projects after phantom prune");
                     }
                 }
                 Err(e) => {
+                    stats
+                        .files_stale_detected
+                        .fetch_add(detected, Ordering::Relaxed);
+                    stats
+                        .files_stale_delete_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    stats
+                        .index_reconcile_degraded
+                        .store(true, Ordering::Release);
                     tracing::error!(
                         workspace = %workspace_path_str,
                         count = detected,
@@ -1074,3 +1283,62 @@ fn rescan_workspace(
 // `handle_file_event` and `processor::process_file` are no longer needed:
 // the inference-pool worker now owns the entire pipeline. See
 // `src/embed/pool.rs::process_index_file_task`.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn background_rescan_drain_waits_for_prior_work() {
+        let (command_tx, command_rx) = crossbeam_channel::unbounded();
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let worker = std::thread::spawn(move || {
+            assert!(matches!(
+                command_rx.recv().expect("rescan command"),
+                BackgroundRescanCommand::Rescan(_)
+            ));
+            started_tx.send(()).expect("announce rescan start");
+            release_rx.recv().expect("release rescan");
+            let BackgroundRescanCommand::Drain(ack) = command_rx.recv().expect("drain command")
+            else {
+                panic!("drain must remain ordered behind prior rescans");
+            };
+            ack.send(()).expect("acknowledge drain");
+        });
+        command_tx
+            .send(BackgroundRescanCommand::Rescan(PathBuf::from("workspace")))
+            .expect("queue rescan");
+        started_rx.recv().expect("rescan started");
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let drain_tx = command_tx.clone();
+        let drain_shutdown = Arc::clone(&shutdown);
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let drainer = std::thread::spawn(move || {
+            done_tx
+                .send(drain_background_rescans(&drain_tx, &drain_shutdown))
+                .expect("report drain outcome");
+        });
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(25)),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        ));
+        release_tx.send(()).expect("finish prior rescan");
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("drain completion")
+        );
+        drainer.join().expect("drainer join");
+        worker.join().expect("worker join");
+    }
+
+    #[test]
+    fn background_rescan_drain_observes_shutdown() {
+        let (command_tx, _command_rx) = crossbeam_channel::unbounded();
+        let shutdown = AtomicBool::new(true);
+        assert!(!drain_background_rescans(&command_tx, &shutdown));
+    }
+}

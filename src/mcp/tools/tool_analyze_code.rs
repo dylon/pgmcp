@@ -121,6 +121,8 @@ pub(crate) fn spawn_code_analysis_worker(
             worker_ctx
                 .task_store()
                 .update_progress(&worker_task_id, "Analyzing indexed project files");
+            let analysis_project = params.project.clone();
+            let requested_analyses = params.analyses.clone();
             let outcome = crate::cpg::analysis::analyze_code_controlled(
                 &worker_ctx,
                 params,
@@ -173,6 +175,14 @@ pub(crate) fn spawn_code_analysis_worker(
                     )
                     .await;
                     worker_ctx.task_store().fail_task(&worker_task_id, &message);
+                    tracing::error!(
+                        run_id = %run_id,
+                        task_id = %worker_task_id,
+                        project = %analysis_project,
+                        analyses = ?requested_analyses,
+                        error = %message,
+                        "classic code analysis failed"
+                    );
                 }
             }
         })

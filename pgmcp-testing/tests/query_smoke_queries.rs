@@ -340,9 +340,109 @@ async fn queries_delete_file_smoke() {
 async fn queries_delete_files_batch_smoke() {
     let db = require_test_db!();
     let _ = SyntheticCorpus::seed_with_assignments(db.pool()).await;
-    let _ = queries::delete_files_batch(db.pool(), &["/nonexistent".into()])
+    let outcome = queries::delete_files_batch(
+        db.pool(),
+        &[queries::StaleFileCandidate {
+            path: "/nonexistent".into(),
+            indexed_at: chrono::Utc::now(),
+        }],
+    )
+    .await
+    .expect("delete_files_batch");
+    assert_eq!(outcome.detected, 1);
+    assert_eq!(outcome.deleted, 0);
+    assert_eq!(outcome.resolved_without_delete, 1);
+    assert_eq!(outcome.remaining, 0);
+    assert!(outcome.is_clean());
+}
+
+#[tokio::test]
+async fn queries_delete_files_batch_retains_concurrently_refreshed_version() {
+    let db = require_test_db!();
+    let handles = SyntheticCorpus::seed_with_assignments(db.pool()).await;
+    let nonce = Uuid::new_v4();
+    let stale_path = format!("/tmp/pgmcp-stale-delete-{nonce}.rs");
+    let refreshed_path = format!("/tmp/pgmcp-refreshed-delete-{nonce}.rs");
+
+    let stale_indexed_at: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "INSERT INTO indexed_files
+            (project_id, path, relative_path, language, size_bytes, content,
+             content_hash, line_count, modified_at)
+         VALUES ($1, $2, 'stale.rs', 'rust', 1, 'x', 101, 1, NOW())
+         RETURNING indexed_at",
+    )
+    .bind(handles.auth_project_id)
+    .bind(&stale_path)
+    .fetch_one(db.pool())
+    .await
+    .expect("insert exact stale version");
+    let old_refreshed_indexed_at: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "INSERT INTO indexed_files
+            (project_id, path, relative_path, language, size_bytes, content,
+             content_hash, line_count, modified_at)
+         VALUES ($1, $2, 'refreshed.rs', 'rust', 1, 'x', 102, 1, NOW())
+         RETURNING indexed_at",
+    )
+    .bind(handles.auth_project_id)
+    .bind(&refreshed_path)
+    .fetch_one(db.pool())
+    .await
+    .expect("insert version that will be refreshed");
+    let new_refreshed_indexed_at: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE indexed_files
+         SET indexed_at = indexed_at + INTERVAL '1 second', content_hash = 103
+         WHERE path = $1
+         RETURNING indexed_at",
+    )
+    .bind(&refreshed_path)
+    .fetch_one(db.pool())
+    .await
+    .expect("advance indexed version");
+
+    let outcome = queries::delete_files_batch(
+        db.pool(),
+        &[
+            queries::StaleFileCandidate {
+                path: stale_path.clone(),
+                indexed_at: stale_indexed_at,
+            },
+            queries::StaleFileCandidate {
+                path: refreshed_path.clone(),
+                indexed_at: old_refreshed_indexed_at,
+            },
+        ],
+    )
+    .await
+    .expect("compare-and-delete stale versions");
+
+    assert_eq!(outcome.detected, 2);
+    assert_eq!(outcome.deleted, 1);
+    assert_eq!(outcome.resolved_without_delete, 1);
+    assert_eq!(outcome.remaining, 0);
+    assert_eq!(outcome.failed_batches, 0);
+    assert!(outcome.is_clean());
+    assert_eq!(
+        sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
+            "SELECT indexed_at FROM indexed_files WHERE path = $1",
+        )
+        .bind(&refreshed_path)
+        .fetch_one(db.pool())
         .await
-        .expect("delete_files_batch");
+        .expect("refreshed row must survive"),
+        new_refreshed_indexed_at,
+    );
+    assert!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM indexed_files WHERE path = $1")
+            .bind(&stale_path)
+            .fetch_one(db.pool())
+            .await
+            .expect("count exact stale row")
+            == 0
+    );
+
+    queries::delete_file(db.pool(), &refreshed_path)
+        .await
+        .expect("clean up refreshed fixture");
 }
 
 #[tokio::test]
@@ -1119,7 +1219,7 @@ async fn queries_insert_duplicate_file_smoke() {
     let db = require_test_db!();
     let h = SyntheticCorpus::seed_with_assignments(db.pool()).await;
     let canonical = any_file_id(db.pool()).await;
-    let _ = queries::insert_duplicate_file(
+    let inserted = queries::insert_duplicate_file(
         db.pool(),
         h.auth_project_id,
         "/ws/auth/dup.rs",
@@ -1132,6 +1232,10 @@ async fn queries_insert_duplicate_file_smoke() {
     )
     .await
     .expect("insert_duplicate_file");
+    assert!(
+        inserted.is_none(),
+        "a canonical hash mismatch must fall back to normal indexing"
+    );
 }
 
 // =============================================================================

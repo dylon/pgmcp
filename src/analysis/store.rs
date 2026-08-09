@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use super::model::{
@@ -44,6 +46,43 @@ struct AnalysisRunStatusRow {
     result: Option<serde_json::Value>,
 }
 
+const SNAPSHOT_STATUS_SQL: &str = r#"
+    SELECT jsonb_build_object(
+        'snapshot_id', id,
+        'language', language,
+        'profile', profile_name,
+        'status', status,
+        'source_fingerprint', source_fingerprint,
+        'analyzer_signature', analyzer_signature,
+        'execution_mode', execution_mode,
+        'capabilities', capabilities,
+        'coverage', coverage,
+        'availability', CASE
+            WHEN COALESCE((coverage->>'failed_files')::int, 0) > 0 THEN 'incomplete'
+            WHEN COALESCE((coverage->>'fallback_parsed_files')::int, 0) > 0
+              OR COALESCE((coverage->>'skipped_unavailable_source')::int, 0) > 0 THEN 'partial'
+            ELSE 'complete'
+        END,
+        'created_at', created_at,
+        'activated_at', activated_at,
+        'symbol_count', (
+            SELECT COUNT(*) FROM semantic_symbols s
+            WHERE s.snapshot_id = semantic_snapshots.id
+        ),
+        'edge_count', (
+            SELECT COUNT(*) FROM semantic_edges e
+            WHERE e.snapshot_id = semantic_snapshots.id
+        ),
+        'finding_count', (
+            SELECT COUNT(*) FROM analysis_findings f
+            WHERE f.snapshot_id = semantic_snapshots.id
+        )
+    )
+    FROM semantic_snapshots
+    WHERE run_id = $1
+    ORDER BY language, profile_name
+"#;
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AnalysisRunIdentity {
     pub project_id: i32,
@@ -75,6 +114,93 @@ pub struct PendingAnalysisRun {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
+#[derive(Debug, Clone)]
+pub struct EnqueuedAnalysisRun {
+    pub id: uuid::Uuid,
+    pub task_id: String,
+    pub status: String,
+    pub created: bool,
+}
+
+/// Atomically coalesce an equivalent active semantic refresh. The advisory
+/// transaction lock closes the select/insert race without imposing a permanent
+/// uniqueness constraint on terminal run history.
+pub async fn create_or_reuse_run(
+    pool: &PgPool,
+    project_id: i32,
+    task_id: &str,
+    request: &AnalysisRequest,
+) -> Result<EnqueuedAnalysisRun, sqlx::Error> {
+    let request_json =
+        serde_json::to_value(request).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    let lock_key = semantic_refresh_lock_key(project_id, &request_json);
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock_key)
+        .execute(&mut *tx)
+        .await?;
+    if let Some((id, existing_task_id, status)) = sqlx::query_as::<_, (uuid::Uuid, String, String)>(
+        "SELECT id,task_id,status FROM analysis_runs
+         WHERE project_id=$1 AND run_kind='semantic_refresh'
+           AND status IN ('queued','running') AND request=$2
+         ORDER BY created_at LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(&request_json)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        tx.commit().await?;
+        return Ok(EnqueuedAnalysisRun {
+            id,
+            task_id: existing_task_id,
+            status,
+            created: false,
+        });
+    }
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO analysis_runs
+         (id, project_id, task_id, requested_profiles, requested_analyses, execution_mode,
+          run_kind, request)
+         VALUES ($1, $2, $3, $4, $5, $6, 'semantic_refresh', $7)",
+    )
+    .bind(id)
+    .bind(project_id)
+    .bind(task_id)
+    .bind(serde_json::json!(request.profiles))
+    .bind(serde_json::json!(request.analyses))
+    .bind(&request.execution_mode)
+    .bind(request_json)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(EnqueuedAnalysisRun {
+        id,
+        task_id: task_id.to_string(),
+        status: "queued".to_string(),
+        created: true,
+    })
+}
+
+/// Build an unambiguous, PostgreSQL-`text`-safe identity for the transaction
+/// advisory lock. PostgreSQL text values cannot contain NUL bytes, so the
+/// namespace, project, and normalized JSON request are encoded as JSON rather
+/// than joined with binary delimiters.
+fn semantic_refresh_lock_key(project_id: i32, request: &serde_json::Value) -> String {
+    serde_json::json!({
+        "namespace": "semantic_refresh",
+        "project_id": project_id,
+        "request": request,
+    })
+    .to_string()
+}
+
+/// Low-level insertion hook used by integration tests that exercise recovery
+/// and status transitions for runs which did not come through the coalescing
+/// enqueue path. The binary mirrors the library module tree, so it does not see
+/// those external integration-test call sites.
+#[allow(dead_code)]
 pub async fn create_run(
     pool: &PgPool,
     project_id: i32,
@@ -140,7 +266,12 @@ pub async fn start_run(pool: &PgPool, run_id: uuid::Uuid) -> Result<bool, sqlx::
 /// resumed run starts from a clean generation and can reuse its original run
 /// and MCP task identifiers.
 pub async fn requeue_interrupted_runs(pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    // Deleting an interrupted large-project generation cascades through every
+    // persisted symbol, edge, finding, and artifact link. Startup must retain
+    // the atomic delete+requeue contract without inheriting the pool's
+    // 30-second per-statement ceiling, or each daemon restart repeats the same
+    // timed-out delete forever.
+    let mut tx = crate::db::pool::begin_heavy(pool, "10min", "semantic-recovery").await?;
     let runs =
         sqlx::query("SELECT id FROM analysis_runs WHERE status IN ('queued','running') FOR UPDATE")
             .fetch_all(&mut *tx)
@@ -250,6 +381,7 @@ pub async fn persist_snapshot(
     project_id: i32,
     bundle: &SnapshotBundle,
 ) -> Result<uuid::Uuid, sqlx::Error> {
+    validate_snapshot_keys(bundle)?;
     let snapshot_id = uuid::Uuid::new_v4();
     let mut tx = pool.begin().await?;
     let run_status: Option<String> =
@@ -357,6 +489,37 @@ pub async fn persist_snapshot(
     Ok(snapshot_id)
 }
 
+fn validate_snapshot_keys(bundle: &SnapshotBundle) -> Result<(), sqlx::Error> {
+    let mut symbols = HashSet::with_capacity(bundle.symbols.len());
+    for symbol in &bundle.symbols {
+        if !symbols.insert(symbol.symbol_id.as_str()) {
+            return Err(sqlx::Error::Protocol(format!(
+                "semantic snapshot contains duplicate symbol id {} at {} ({:?})",
+                symbol.symbol_id, symbol.qualified_name, symbol.definition_span
+            )));
+        }
+    }
+    let mut edges = HashSet::with_capacity(bundle.edges.len());
+    for edge in &bundle.edges {
+        if !edges.insert(edge.fingerprint.as_str()) {
+            return Err(sqlx::Error::Protocol(format!(
+                "semantic snapshot contains duplicate edge fingerprint {} ({} -> {:?})",
+                edge.fingerprint, edge.source_symbol_id, edge.target_symbol_id
+            )));
+        }
+    }
+    let mut findings = HashSet::with_capacity(bundle.findings.len());
+    for finding in &bundle.findings {
+        if !findings.insert(finding.id) {
+            return Err(sqlx::Error::Protocol(format!(
+                "semantic snapshot contains duplicate finding id {} ({})",
+                finding.id, finding.title
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Atomically publish every profile/language produced by one successful run.
 /// Until this transaction commits, readers continue to see the complete prior
 /// generation; a cancelled or failed multi-profile run can never expose a
@@ -367,7 +530,12 @@ pub async fn activate_run_snapshots(
     project_id: i32,
     retained: usize,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    // Publishing a large project retires and prunes complete generations:
+    // hundreds of thousands of edge rows plus their finding/artifact links may
+    // be updated or cascade-deleted. Keep the all-or-nothing transaction, but
+    // run it under the same finite heavy-operation contract as other bounded
+    // maintenance work instead of the pooled connection's 30-second default.
+    let mut tx = crate::db::pool::begin_heavy(pool, "10min", "semantic-activation").await?;
     let run: Option<(String, serde_json::Value)> = sqlx::query_as(
         "SELECT status,requested_profiles FROM analysis_runs WHERE id=$1 AND project_id=$2 FOR UPDATE",
     )
@@ -434,7 +602,7 @@ pub async fn activate_run_snapshots(
         "UPDATE analysis_artifact_links links SET active=false \
          FROM semantic_snapshots snapshot \
          WHERE links.snapshot_id=snapshot.id AND snapshot.status='superseded' \
-           AND snapshot.project_id=$1",
+           AND snapshot.project_id=$1 AND links.active",
     )
     .bind(project_id)
     .execute(&mut *tx)
@@ -446,7 +614,7 @@ pub async fn activate_run_snapshots(
     .bind(run_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE analysis_artifact_links SET active=true WHERE snapshot_id IN (SELECT id FROM semantic_snapshots WHERE run_id=$1 AND status='active')")
+    sqlx::query("UPDATE analysis_artifact_links SET active=true WHERE NOT active AND snapshot_id IN (SELECT id FROM semantic_snapshots WHERE run_id=$1 AND status='active')")
         .bind(run_id)
         .execute(&mut *tx)
         .await?;
@@ -654,20 +822,10 @@ async fn render_run_status(
 ) -> Result<serde_json::Value, sqlx::Error> {
     let mut runs = Vec::with_capacity(rows.len());
     for row in rows {
-        let snapshots = sqlx::query_scalar::<_, serde_json::Value>(
-            "SELECT jsonb_build_object(\
-               'snapshot_id',id,'language',language,'profile',profile_name,'status',status,\
-               'source_fingerprint',source_fingerprint,'analyzer_signature',analyzer_signature,\
-               'execution_mode',execution_mode,'capabilities',capabilities,'coverage',coverage,\
-               'created_at',created_at,'activated_at',activated_at,\
-               'symbol_count',(SELECT COUNT(*) FROM semantic_symbols s WHERE s.snapshot_id=semantic_snapshots.id),\
-               'edge_count',(SELECT COUNT(*) FROM semantic_edges e WHERE e.snapshot_id=semantic_snapshots.id),\
-               'finding_count',(SELECT COUNT(*) FROM analysis_findings f WHERE f.snapshot_id=semantic_snapshots.id)) \
-             FROM semantic_snapshots WHERE run_id=$1 ORDER BY language,profile_name",
-        )
-        .bind(row.id)
-        .fetch_all(pool)
-        .await?;
+        let snapshots = sqlx::query_scalar::<_, serde_json::Value>(SNAPSHOT_STATUS_SQL)
+            .bind(row.id)
+            .fetch_all(pool)
+            .await?;
         runs.push(serde_json::json!({
             "run_id":row.id,"project_id":row.project_id,"project":row.project,
             "task_id":row.task_id,
@@ -677,7 +835,7 @@ async fn render_run_status(
             "requested_profiles":row.requested_profiles,
             "requested_analyses":row.requested_analyses,
             "execution_mode":row.execution_mode,"snapshots":snapshots,
-            "result_available":row.result.is_some()
+            "result_available":row.result.is_some(),"result":row.result
         }));
     }
     Ok(serde_json::json!({"runs":runs}))
@@ -909,4 +1067,45 @@ pub async fn latest_findings(
             "stale_edge_status":false
         })).collect::<Vec<_>>()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SNAPSHOT_STATUS_SQL, semantic_refresh_lock_key};
+
+    #[test]
+    fn snapshot_status_sql_preserves_case_token_boundaries() {
+        assert!(SNAPSHOT_STATUS_SQL.contains("'availability', CASE\n"));
+        assert!(SNAPSHOT_STATUS_SQL.contains("THEN 'incomplete'\n"));
+        assert!(SNAPSHOT_STATUS_SQL.contains("THEN 'partial'\n"));
+        assert!(!SNAPSHOT_STATUS_SQL.contains("CASEWHEN"));
+        assert!(!SNAPSHOT_STATUS_SQL.contains("'incomplete'WHEN"));
+        assert!(!SNAPSHOT_STATUS_SQL.contains("'partial'ELSE"));
+    }
+
+    #[test]
+    fn semantic_refresh_lock_key_is_text_safe_and_identity_preserving() {
+        let request = serde_json::json!({
+            "project": "mettail-rust",
+            "profiles": ["default", "all-features"],
+            "analyses": ["typed_interprocedural_scc"],
+            "execution_mode": "safe",
+        });
+        let key = semantic_refresh_lock_key(386_164, &request);
+
+        assert!(!key.as_bytes().contains(&0));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&key).expect("lock key is valid JSON"),
+            serde_json::json!({
+                "namespace": "semantic_refresh",
+                "project_id": 386_164,
+                "request": request.clone(),
+            })
+        );
+        assert_ne!(key, semantic_refresh_lock_key(386_165, &request));
+
+        let mut different_request = request;
+        different_request["execution_mode"] = serde_json::json!("trusted");
+        assert_ne!(key, semantic_refresh_lock_key(386_164, &different_request));
+    }
 }

@@ -967,7 +967,8 @@ pub fn schedule_maintenance_jobs(
     general_pool: Option<Arc<crate::work_pool::pool::WorkPool>>,
     system_ctx: crate::context::SystemContext,
     last_runs: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
-) {
+) -> crate::shutdown::OwnedAsyncTaskSet {
+    let mut startup_tasks = crate::shutdown::OwnedAsyncTaskSet::default();
     // Restart-survival initial-delay helper (ADR-018 §5): every recurring cron's
     // first-tick delay is computed from its last persisted successful completion
     // (`last_runs`, read at startup in `daemon.rs`) rather than a fresh stagger,
@@ -2489,10 +2490,13 @@ pub fn schedule_maintenance_jobs(
     // P6b — one-shot learned-sparse backfill on startup (independent of the
     // interval cron above). Drains the entire `sparse_v2` backlog and builds the
     // HNSW index so the sparse RRF leg works, then stays a cheap no-op on later
-    // boots. Detached (never delays serving-readiness) and admission-gated (yields
-    // the GPU to the query pool between cycles); self-skips with no sparse head or
+    // boots. Backgrounded (never delays serving-readiness), lifecycle-owned, and
+    // admission-gated (yields the GPU to the query pool between cycles);
+    // self-skips with no sparse head or
     // an already-drained backlog. `false` in `[cron] sparse_backfill_on_start`
-    // opts out. This is the mechanism that finally populates `sparse_v2`, which
+    // opts out. The returned owned task handle lets daemon shutdown abort and
+    // join the drain before closing its database pool. This is the mechanism
+    // that finally populates `sparse_v2`, which
     // the default-off interval cron never reached (P6b root cause).
     if config.sparse_backfill_on_start {
         let db_sparse = Arc::clone(&db);
@@ -2502,7 +2506,7 @@ pub fn schedule_maintenance_jobs(
             config.embedding_migration_batch_size,
             config.embedding_migration_max_batches,
         );
-        rt.spawn(async move {
+        let task = rt.spawn(async move {
             let Some(pool) = db_sparse.pool().cloned() else {
                 tracing::warn!("sparse-backfill: DbClient has no pool; skipping startup drain");
                 return;
@@ -2517,6 +2521,7 @@ pub fn schedule_maintenance_jobs(
                 tracing::error!(error = %e, "sparse-backfill: startup drain failed");
             }
         });
+        startup_tasks.push("sparse-backfill", task);
     }
 
     // P6c — per-chunk extractive-summary batch (remote LLM on sparky). Two
@@ -2532,7 +2537,7 @@ pub fn schedule_maintenance_jobs(
         let db_summary = Arc::clone(&db);
         let stats_summary = Arc::clone(&stats);
         let cfg_summary = summary_cfg.clone();
-        rt.spawn(async move {
+        let task = rt.spawn(async move {
             let Some(pool) = db_summary.pool().cloned() else {
                 tracing::warn!("chunk-summary: DbClient has no pool; skipping startup drain");
                 return;
@@ -2547,6 +2552,7 @@ pub fn schedule_maintenance_jobs(
                 tracing::error!(error = %e, "chunk-summary: startup drain failed");
             }
         });
+        startup_tasks.push("chunk-summary", task);
     }
     if summary_cfg.enabled && summary_cfg.interval_secs > 0 {
         let summary_interval_ms = summary_cfg.interval_secs * 1000;
@@ -2714,6 +2720,8 @@ pub fn schedule_maintenance_jobs(
             run.ok();
         },
     );
+
+    startup_tasks
 }
 
 // ============================================================================

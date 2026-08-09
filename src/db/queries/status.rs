@@ -234,20 +234,35 @@ pub async fn status_snapshot(pool: &PgPool) -> Result<StatusSnapshot, sqlx::Erro
             .unwrap_or(0);
     let blame_coverage_total: i64 = chunk_count;
 
-    // Per-project breakdown: indexed_files, chunks, file_metrics,
-    // last_indexed for every project. Single LEFT-JOIN'd query.
+    // Per-project breakdown. Pre-aggregate each one-to-many relation before
+    // joining it to projects: joining chunks and metrics through indexed_files
+    // first creates a large multiplicative row set and forces costly DISTINCT
+    // aggregates on every status refresh.
     let per_project_rows: Vec<PerProjectRow> = sqlx::query_as(
         "SELECT
              p.name,
-             COUNT(DISTINCT f.id)::BIGINT,
-             COUNT(c.id)::BIGINT,
-             COUNT(DISTINCT fm.file_id)::BIGINT,
-             MAX(f.modified_at)
+             COALESCE(files.file_count, 0)::BIGINT,
+             COALESCE(chunks.chunk_count, 0)::BIGINT,
+             COALESCE(metrics.metric_count, 0)::BIGINT,
+             files.last_indexed_at
          FROM projects p
-         LEFT JOIN indexed_files f ON f.project_id = p.id
-         LEFT JOIN file_chunks c ON c.file_id = f.id
-         LEFT JOIN file_metrics fm ON fm.file_id = f.id
-         GROUP BY p.id, p.name
+         LEFT JOIN (
+             SELECT project_id, COUNT(*)::BIGINT AS file_count,
+                    MAX(modified_at) AS last_indexed_at
+             FROM indexed_files GROUP BY project_id
+         ) files ON files.project_id = p.id
+         LEFT JOIN (
+             SELECT f.project_id, COUNT(*)::BIGINT AS chunk_count
+             FROM indexed_files f
+             JOIN file_chunks c ON c.file_id = f.id
+             GROUP BY f.project_id
+         ) chunks ON chunks.project_id = p.id
+         LEFT JOIN (
+             SELECT f.project_id, COUNT(*)::BIGINT AS metric_count
+             FROM indexed_files f
+             JOIN file_metrics fm ON fm.file_id = f.id
+             GROUP BY f.project_id
+         ) metrics ON metrics.project_id = p.id
          ORDER BY p.name",
     )
     .fetch_all(&mut *tx)

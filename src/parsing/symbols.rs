@@ -309,6 +309,10 @@ pub struct Symbol {
     /// Nesting depth of this symbol (0 = top-level) — shadow-ASR addition.
     #[serde(default)]
     pub scope_depth: Option<u32>,
+    /// True when the definition is gated by a test-only language construct
+    /// such as Rust's `#[cfg(test)]` / `#[test]`.
+    #[serde(default)]
+    pub is_test_only: bool,
 }
 
 /// One token-level identifier occurrence (ADR-024, v45 `symbol_occurrences`).
@@ -700,6 +704,7 @@ mod tests {
         assert!(s.effects.is_empty());
         assert!(s.scope_path.is_none());
         assert!(s.scope_depth.is_none());
+        assert!(!s.is_test_only);
     }
 
     #[test]
@@ -764,6 +769,7 @@ mod tests {
             ],
             scope_path: Some("crate::auth::authenticate".into()),
             scope_depth: Some(2),
+            is_test_only: false,
         };
         let json = serde_json::to_string(&s).expect("serialize");
         let parsed: Symbol = serde_json::from_str(&json).expect("deserialize");

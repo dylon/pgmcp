@@ -15,10 +15,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// process-wide tunable (mirrors `a2a::client::set_default_timeout_secs`) so the
 /// query layer needn't thread config through every refresh caller.
 static MATVIEW_REFRESH_WORK_MEM_MIB: AtomicU64 = AtomicU64::new(1024);
+/// Corpus-scaled vector refreshes maintain the same HNSW index as a fresh build,
+/// so they use the existing `[vector] hnsw_build_statement_timeout_secs` safety
+/// ceiling instead of a separate hard-coded timeout. Default 3600 seconds.
+static MATVIEW_REFRESH_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(3600);
 
 /// Set the session-local `maintenance_work_mem` (MiB) for matview refreshes.
 pub fn set_matview_refresh_maintenance_work_mem_mib(mib: u64) {
     MATVIEW_REFRESH_WORK_MEM_MIB.store(mib, Ordering::Relaxed);
+}
+
+/// Set the per-transaction statement timeout used by concurrent matview
+/// refreshes. This intentionally shares the configured HNSW-build ceiling: the
+/// vectors matview maintains that multi-gigabyte index during each refresh.
+pub fn set_matview_refresh_statement_timeout_secs(secs: u64) {
+    MATVIEW_REFRESH_TIMEOUT_SECS.store(secs, Ordering::Relaxed);
 }
 
 /// Substring/ILIKE search across entity names, types, and observation
@@ -899,11 +910,19 @@ async fn refresh_matview_concurrently(
     job_tag: &str,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    // 10 minutes: generous headroom over the ~tens-of-seconds the refresh needs,
-    // while still bounding a runaway. Matches `cron::graph_analysis`'s literal.
-    sqlx::query("SET LOCAL statement_timeout = '600s'")
-        .execute(&mut *tx)
-        .await?;
+    // The vectors relation is corpus-scaled (currently 12 GB / 1.1M rows in the
+    // production workspace) and maintains a multi-GB HNSW index. A fixed 600 s
+    // ceiling repeatedly cancelled healthy refreshes as the corpus grew. Reuse
+    // the HNSW build ceiling (default one hour, 0 = unlimited) so the same costly
+    // index has one operator-controlled safety bound in both paths.
+    let timeout_ms = MATVIEW_REFRESH_TIMEOUT_SECS
+        .load(Ordering::Relaxed)
+        .saturating_mul(1000);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET LOCAL statement_timeout = {timeout_ms}"
+    )))
+    .execute(&mut *tx)
+    .await?;
     // Raise maintenance_work_mem for just this refresh session (`SET LOCAL`
     // scopes it to the tx). The unified nodes/vectors refresh rebuilds a multi-GB
     // HNSW index over ~1M rows; at the cluster default (commonly 64 MB) that
@@ -957,7 +976,12 @@ pub async fn refresh_memory_unified_edges(pool: &PgPool) -> Result<(), sqlx::Err
 /// the `memory-graph-refresh` cron. No-op (`42P01`) is impossible once the split
 /// build has run; the caller treats a missing matview as a soft failure.
 pub async fn refresh_memory_unified_node_vectors(pool: &PgPool) -> Result<(), sqlx::Error> {
-    refresh_matview_concurrently(pool, "memory_unified_node_vectors", "memory-graph-refresh").await
+    refresh_matview_concurrently(
+        pool,
+        "memory_unified_node_vectors",
+        "memory-vectors-refresh",
+    )
+    .await
 }
 
 /// True if `e` is PostgreSQL `42P01 undefined_table` — used to tolerate a

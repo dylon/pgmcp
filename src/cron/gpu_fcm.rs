@@ -107,7 +107,7 @@ impl GpuFcm {
         let n = data.nrows();
         let d = data.ncols();
 
-        let ctx = CudaContext::new(0)?;
+        let ctx = crate::cuda::shared_primary_context()?;
         let stream = ctx.default_stream();
         let blas = CudaBlas::new(stream.clone())?;
 
@@ -356,7 +356,7 @@ impl GpuFcmFp16 {
         let n = data.nrows();
         let d = data.ncols();
 
-        let ctx = CudaContext::new(0)?;
+        let ctx = crate::cuda::shared_primary_context()?;
         let stream = ctx.default_stream();
         let blas = CudaBlas::new(stream.clone())?;
 
@@ -567,7 +567,7 @@ impl GpuFcmBf16 {
         let n = data.nrows();
         let d = data.ncols();
 
-        let ctx = CudaContext::new(0)?;
+        let ctx = crate::cuda::shared_primary_context()?;
         let stream = ctx.default_stream();
         let blas = CudaBlas::new(stream.clone())?;
 

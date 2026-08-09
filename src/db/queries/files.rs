@@ -6,6 +6,33 @@ use crate::db::queries::*;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
+const STALE_DELETE_BATCH_SIZE: usize = 100;
+const STALE_DELETE_ATTEMPTS: usize = 3;
+
+/// Outcome of a bounded stale-path reconciliation pass.
+///
+/// A pass can make partial progress when one cascade-heavy batch is blocked.
+/// Callers must use `deleted` for counters and the verified `remaining` value
+/// to decide whether the index is clean; `failed_batches` records operational
+/// failures and `detected` is never a deletion count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StaleDeleteOutcome {
+    pub detected: u64,
+    pub deleted: u64,
+    /// Candidates that disappeared or advanced to a newer indexed version
+    /// before this pass could delete the exact version observed by the scan.
+    pub resolved_without_delete: u64,
+    pub remaining: u64,
+    pub failed_batches: u64,
+    pub failure_examples: Vec<String>,
+}
+
+impl StaleDeleteOutcome {
+    pub fn is_clean(&self) -> bool {
+        self.remaining == 0
+    }
+}
+
 // ============================================================================
 // Scan-time metadata (Level 1 skip check)
 // ============================================================================
@@ -14,15 +41,35 @@ use sqlx::PgPool;
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct IndexedFileMeta {
     pub path: String,
+    pub indexed_at: DateTime<Utc>,
     pub modified_at: DateTime<Utc>,
     pub size_bytes: i64,
+}
+
+/// One path/version pair proven stale by a completed filesystem walk.
+///
+/// Deletion compares both fields so a concurrent re-index of the same path is
+/// retained as current instead of being removed by an older scan snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleFileCandidate {
+    pub path: String,
+    pub indexed_at: DateTime<Utc>,
+}
+
+impl IndexedFileMeta {
+    pub fn stale_candidate(&self) -> StaleFileCandidate {
+        StaleFileCandidate {
+            path: self.path.clone(),
+            indexed_at: self.indexed_at,
+        }
+    }
 }
 
 /// Load all indexed file metadata in a single batch query.
 /// Only returns files with non-NULL content_hash (fully indexed).
 pub async fn get_all_file_metadata(pool: &PgPool) -> Result<Vec<IndexedFileMeta>, sqlx::Error> {
     sqlx::query_as::<_, IndexedFileMeta>(
-        "SELECT path, modified_at, size_bytes FROM indexed_files WHERE content_hash IS NOT NULL",
+        "SELECT path, indexed_at, modified_at, size_bytes FROM indexed_files WHERE content_hash IS NOT NULL",
     )
     .fetch_all(pool)
     .await
@@ -188,17 +235,125 @@ pub async fn delete_file(pool: &PgPool, path: &str) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Batch-delete indexed files by path. Returns the number of rows deleted.
-/// `ON DELETE CASCADE` on `file_chunks.file_id` handles chunk cleanup automatically.
-pub async fn delete_files_batch(pool: &PgPool, paths: &[String]) -> Result<u64, sqlx::Error> {
-    if paths.is_empty() {
-        return Ok(0);
+/// Delete indexed files in bounded, independently committed batches.
+///
+/// `indexed_files` fans out through several `ON DELETE CASCADE` relations, so
+/// one statement over a large workspace can exceed the ordinary 30-second
+/// statement timeout and roll the entire reconciliation back. Each batch gets
+/// a bounded heavy-query timeout and lock retries; failures are reported as
+/// partial progress instead of being confused with successful deletion.
+pub async fn delete_files_batch(
+    pool: &PgPool,
+    candidates: &[StaleFileCandidate],
+) -> Result<StaleDeleteOutcome, sqlx::Error> {
+    if candidates.is_empty() {
+        return Ok(StaleDeleteOutcome::default());
     }
-    let result = sqlx::query("DELETE FROM indexed_files WHERE path = ANY($1)")
-        .bind(paths)
-        .execute(pool)
-        .await?;
-    Ok(result.rows_affected())
+
+    let mut unique = candidates.to_vec();
+    unique.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    unique.dedup_by(|left, right| left.path == right.path);
+    let mut outcome = StaleDeleteOutcome {
+        detected: unique.len() as u64,
+        ..StaleDeleteOutcome::default()
+    };
+
+    for batch in unique.chunks(STALE_DELETE_BATCH_SIZE) {
+        let paths: Vec<String> = batch
+            .iter()
+            .map(|candidate| candidate.path.clone())
+            .collect();
+        let indexed_at: Vec<DateTime<Utc>> =
+            batch.iter().map(|candidate| candidate.indexed_at).collect();
+        let mut last_error = None;
+        let mut committed = false;
+        for attempt in 0..STALE_DELETE_ATTEMPTS {
+            let mut tx = match crate::db::pool::begin_heavy(pool, "60s", "stale-delete").await {
+                Ok(tx) => tx,
+                Err(error) if outcome.deleted == 0 && outcome.failed_batches == 0 => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    last_error = Some(error.to_string());
+                    break;
+                }
+            };
+            match sqlx::query(
+                "DELETE FROM indexed_files AS current
+                 USING UNNEST($1::text[], $2::timestamptz[]) AS stale(path, indexed_at)
+                 WHERE current.path = stale.path
+                   AND current.indexed_at = stale.indexed_at",
+            )
+            .bind(&paths)
+            .bind(&indexed_at)
+            .execute(&mut *tx)
+            .await
+            {
+                Ok(result) => match tx.commit().await {
+                    Ok(()) => {
+                        outcome.deleted += result.rows_affected();
+                        committed = true;
+                        break;
+                    }
+                    Err(error) => last_error = Some(error.to_string()),
+                },
+                Err(error) => last_error = Some(error.to_string()),
+            }
+            if attempt + 1 < STALE_DELETE_ATTEMPTS {
+                tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt as u64 + 1)))
+                    .await;
+            }
+        }
+        if !committed {
+            outcome.failed_batches += 1;
+            if outcome.failure_examples.len() < 5 {
+                outcome.failure_examples.push(last_error.unwrap_or_else(|| {
+                    "stale deletion batch failed without a database diagnostic".to_string()
+                }));
+            }
+        }
+    }
+    // Rows can disappear or be refreshed concurrently. Re-read the exact
+    // path/version pairs so a newer row at the same path is current data, not
+    // a failed stale deletion.
+    let paths: Vec<String> = unique
+        .iter()
+        .map(|candidate| candidate.path.clone())
+        .collect();
+    let indexed_at: Vec<DateTime<Utc>> = unique
+        .iter()
+        .map(|candidate| candidate.indexed_at)
+        .collect();
+    match sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*)
+         FROM indexed_files AS current
+         JOIN UNNEST($1::text[], $2::timestamptz[]) AS stale(path, indexed_at)
+           ON current.path = stale.path
+          AND current.indexed_at = stale.indexed_at",
+    )
+    .bind(&paths)
+    .bind(&indexed_at)
+    .fetch_one(pool)
+    .await
+    {
+        Ok(remaining) => {
+            outcome.remaining = remaining.max(0) as u64;
+            outcome.resolved_without_delete = outcome
+                .detected
+                .saturating_sub(outcome.deleted)
+                .saturating_sub(outcome.remaining);
+        }
+        Err(error) => {
+            outcome.remaining = outcome.detected.saturating_sub(outcome.deleted);
+            outcome.failed_batches += 1;
+            if outcome.failure_examples.len() < 5 {
+                outcome.failure_examples.push(format!(
+                    "could not verify stale-delete postcondition: {error}"
+                ));
+            }
+        }
+    }
+    Ok(outcome)
 }
 
 /// Delete every indexed file of a given language (and its chunks), so the
@@ -527,7 +682,7 @@ pub async fn insert_duplicate_file(
     content_hash: i64,
     canonical_file_id: i64,
     modified_at: DateTime<Utc>,
-) -> Result<i64, sqlx::Error> {
+) -> Result<Option<i64>, sqlx::Error> {
     // Plain-text duplicates exist verbatim on disk at their own `path`, so their
     // text is recoverable from a hash-verified disk read; document-language
     // duplicates are not (their canonical stores normalized text inline, reached
@@ -535,6 +690,25 @@ pub async fn insert_duplicate_file(
     // the asymmetric-storage policy in `embed/pool.rs` so a direct read of this
     // duplicate row (without the canonical join) can still recover plain text.
     let recoverable = !crate::indexer::extract::is_document_language(language);
+    let mut tx = pool.begin().await?;
+    // Hold a key-share lock through the pointer insert. A concurrent stale-row
+    // prune may delete the canonical before this transaction starts; that is a
+    // normal dedup miss, not an indexing failure. Once selected, the FK target
+    // cannot disappear between this check and the insert.
+    let canonical_exists: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM indexed_files
+         WHERE id = $1 AND project_id = $2 AND content_hash = $3
+           AND duplicate_of_file_id IS NULL
+         FOR KEY SHARE",
+    )
+    .bind(canonical_file_id)
+    .bind(project_id)
+    .bind(content_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if canonical_exists.is_none() {
+        return Ok(None);
+    }
     let id: (i64,) = sqlx::query_as(
         "INSERT INTO indexed_files (
             project_id, path, relative_path, language, size_bytes,
@@ -564,14 +738,15 @@ pub async fn insert_duplicate_file(
     .bind(modified_at)
     .bind(canonical_file_id)
     .bind(recoverable)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     // Recovered-as-duplicate: drop any stale failure-ledger row for this path.
     sqlx::query("DELETE FROM index_failures WHERE path = $1")
         .bind(path)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(id.0)
+    tx.commit().await?;
+    Ok(Some(id.0))
 }
 
 /// Resolve file_id to its line_count (for estimating shared lines).

@@ -175,8 +175,11 @@ impl DbClient for PgPool {
         queries::delete_file(self, path).await
     }
 
-    async fn delete_files_batch(&self, paths: &[String]) -> Result<u64, sqlx::Error> {
-        queries::delete_files_batch(self, paths).await
+    async fn delete_files_batch(
+        &self,
+        candidates: &[queries::StaleFileCandidate],
+    ) -> Result<queries::StaleDeleteOutcome, sqlx::Error> {
+        queries::delete_files_batch(self, candidates).await
     }
 
     async fn delete_files_by_language(&self, language: &str) -> Result<u64, sqlx::Error> {
@@ -395,7 +398,7 @@ impl DbClient for PgPool {
         content_hash: i64,
         canonical_file_id: i64,
         modified_at: DateTime<Utc>,
-    ) -> Result<i64, sqlx::Error> {
+    ) -> Result<Option<i64>, sqlx::Error> {
         queries::insert_duplicate_file(
             self,
             project_id,

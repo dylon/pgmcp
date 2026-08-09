@@ -307,7 +307,8 @@ async fn insert_duplicate_file_marks_plaintext_recoverable() {
         chrono::Utc::now(),
     )
     .await
-    .expect("insert plain-text duplicate");
+    .expect("insert plain-text duplicate")
+    .expect("canonical row still exists");
     let plain_recoverable: bool =
         sqlx::query_scalar("SELECT content_recoverable_from_disk FROM indexed_files WHERE id = $1")
             .bind(plain_dup)
@@ -331,7 +332,8 @@ async fn insert_duplicate_file_marks_plaintext_recoverable() {
         chrono::Utc::now(),
     )
     .await
-    .expect("insert document duplicate");
+    .expect("insert document duplicate")
+    .expect("canonical row still exists");
     let doc_recoverable: bool =
         sqlx::query_scalar("SELECT content_recoverable_from_disk FROM indexed_files WHERE id = $1")
             .bind(doc_dup)

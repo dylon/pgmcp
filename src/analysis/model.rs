@@ -69,6 +69,13 @@ pub struct AnalysisFinding {
 pub struct Coverage {
     pub indexed_files: usize,
     pub parsed_files: usize,
+    /// Files whose token stream was valid but whose proc-macro input is not
+    /// accepted by `syn` as ordinary Rust syntax.
+    #[serde(default)]
+    pub fallback_parsed_files: usize,
+    /// Relative paths represented only partially in this snapshot.
+    #[serde(default)]
+    pub partial_files: Vec<String>,
     pub failed_files: usize,
     pub skipped_unavailable_source: usize,
     pub symbols: usize,
@@ -83,6 +90,8 @@ impl Default for Coverage {
         Self {
             indexed_files: 0,
             parsed_files: 0,
+            fallback_parsed_files: 0,
+            partial_files: Vec::new(),
             failed_files: 0,
             skipped_unavailable_source: 0,
             symbols: 0,

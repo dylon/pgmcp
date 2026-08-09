@@ -39,6 +39,7 @@ pub mod context;
 pub mod cpg;
 pub mod cron;
 pub mod csm;
+mod cuda;
 pub mod daemon;
 pub mod daemon_state;
 pub mod datatable;

@@ -1407,6 +1407,12 @@ pub async fn run_migrations(
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        "ALTER TABLE file_symbols
+         ADD COLUMN IF NOT EXISTS is_test_only BOOLEAN NOT NULL DEFAULT FALSE",
+    )
+    .execute(pool)
+    .await?;
 
     let file_symbols_indexes = vec![
         "CREATE INDEX IF NOT EXISTS idx_file_symbols_file ON file_symbols(file_id)",

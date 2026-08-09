@@ -402,10 +402,20 @@ impl DbClient for MockDbClient {
         Ok(())
     }
 
-    async fn delete_files_batch(&self, paths: &[String]) -> Result<u64, sqlx::Error> {
+    async fn delete_files_batch(
+        &self,
+        candidates: &[pgmcp::db::queries::StaleFileCandidate],
+    ) -> Result<pgmcp::db::queries::StaleDeleteOutcome, sqlx::Error> {
         let mut log = self.deleted_file_paths.lock();
-        log.extend(paths.iter().cloned());
-        Ok(paths.len() as u64)
+        log.extend(candidates.iter().map(|candidate| candidate.path.clone()));
+        Ok(pgmcp::db::queries::StaleDeleteOutcome {
+            detected: candidates.len() as u64,
+            deleted: candidates.len() as u64,
+            resolved_without_delete: 0,
+            remaining: 0,
+            failed_batches: 0,
+            failure_examples: Vec::new(),
+        })
     }
 
     async fn delete_files_by_language(&self, _language: &str) -> Result<u64, sqlx::Error> {
@@ -631,8 +641,8 @@ impl DbClient for MockDbClient {
         _content_hash: i64,
         _canonical_file_id: i64,
         _modified_at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<i64, sqlx::Error> {
-        Ok(0)
+    ) -> Result<Option<i64>, sqlx::Error> {
+        Ok(Some(0))
     }
 
     async fn project_tree(

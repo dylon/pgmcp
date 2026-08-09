@@ -145,7 +145,8 @@ where
         let n = data.nrows();
         let d = data.ncols();
 
-        let ctx = CudaContext::new(0).map_err(|e| FcmError::CudaInit(e.to_string()))?;
+        let ctx =
+            crate::cuda::shared_primary_context().map_err(|e| FcmError::CudaInit(e.to_string()))?;
         let stream = ctx.default_stream();
         let blas = CudaBlas::new(stream.clone()).map_err(|e| FcmError::CudaInit(e.to_string()))?;
         let kernels = FcmKernels::load(&ctx).map_err(|e| FcmError::CudaInit(e.to_string()))?;
