@@ -1,0 +1,47 @@
+@startuml
+!theme plain
+title Typed heap-backed pushdown machine
+
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName Sans
+skinparam ArrowColor #37474F
+skinparam componentBorderColor #37474F
+skinparam noteBackgroundColor #FFFDE7
+skinparam noteBorderColor #FBC02D
+
+rectangle "Recursive subject\n(tree / schema / tokens / graph)" as Subject #E8EAF6
+queue "Work stack\nLIFO frames\nVisit · Build · Resume · Retry" as Work #BBDEFB
+component "Finite driver loop\n<latex>O(1)</latex> native stack" as Driver #C8E6C9
+collections "Typed value stack(s)\ncompleted child results" as Values #FFE0B2
+database "Output / effects\nbytes · text · verdicts · events" as Sink #D1C4E9
+rectangle "Domain policy\nvalidation · ordering · errors · caps" as Policy #FFCDD2
+queue "Owned teardown stack\npartial values and failures" as Teardown #B2DFDB
+
+Subject --> Driver : root Visit
+Driver <--> Work : pop one frame\npush resumptions and children
+Driver <--> Values : push leaf/result\npop declared arity
+Driver --> Sink : pre-order emission\nor final result
+Policy --> Driver : transition semantics
+Policy --> Work : cursor and retry progress
+Driver --> Teardown : error or early exit\nwith owned deep values
+Teardown --> Sink : bounded cleanup outcome
+
+note right of Work
+  Reverse-push children to
+  preserve source-order pops.
+end note
+
+note bottom of Values
+  Terminal contract:
+  exactly one root result,
+  unless the operation is a
+  pure effect/discard traversal.
+end note
+
+note bottom of Driver
+  Balance is a conservation law.
+  Resume and Retry also require
+  an independent progress measure.
+end note
+
+@enduml

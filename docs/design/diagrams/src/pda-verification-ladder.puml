@@ -1,0 +1,46 @@
+@startuml
+!theme plain
+title Verification ladder for a recursive-to-pushdown conversion
+
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName Sans
+skinparam ActivityBackgroundColor #E3F2FD
+skinparam ActivityBorderColor #1565C0
+skinparam ActivityDiamondBackgroundColor #FFF9C4
+skinparam ActivityDiamondBorderColor #F9A825
+skinparam ArrowColor #37474F
+skinparam NoteBackgroundColor #FFFDE7
+skinparam NoteBorderColor #FBC02D
+
+start
+partition "Semantic equivalence" #E8F5E9 {
+  :example corpus covers every constructor,\norder, short circuit, and error site;
+  :property differential compares bounded\nrecursive oracle with production machine;
+  :wire paths compare exact bytes,\naccepted language, and error classes;
+}
+partition "Structural mechanism" #E3F2FD {
+  :generated-source gate requires typed\nsame-SCC visits and rejects host calls;
+  :libcpg post-pass reports no production\nmutual-recursion component;
+  :positive mutation proves both gates\nwould detect the former mechanism;
+}
+partition "Resource behavior" #FFF3E0 {
+  :depth-20,000 subject runs on\n256 KiB native thread stack;
+  :depth-axis minimum-stack slope is flat;
+  :width and counted-length gates bound\nworklist and allocation behavior;
+  :deep malformed input and early exit\nuse stack-safe teardown;
+}
+partition "Formal correspondence" #F3E5F5 {
+  :compile/run theorem is parametric in\npending work and prior values;
+  :lifecycle theorem visits and releases\neach owned node exactly once;
+}
+if (every layer passes?) then ([yes])
+  :accept conversion and record provenance;
+  stop
+else ([no])
+  :reject the checkpoint;
+  :repair the failed semantic, structural,\nresource, or proof layer;
+  :restart verification from the\nexample and property oracles;
+  stop
+endif
+
+@enduml

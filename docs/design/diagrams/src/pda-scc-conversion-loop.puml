@@ -1,0 +1,50 @@
+@startuml
+!theme plain
+title libcpg-driven recursive-SCC conversion and closure
+
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName Sans
+skinparam ActivityBackgroundColor #E3F2FD
+skinparam ActivityBorderColor #1565C0
+skinparam ActivityDiamondBackgroundColor #FFF9C4
+skinparam ActivityDiamondBorderColor #F9A825
+skinparam ArrowColor #37474F
+skinparam NoteBackgroundColor #FFFDE7
+skinparam NoteBorderColor #FBC02D
+
+start
+partition "Production graph" #E8EAF6 {
+  :extract functions and calls\n<b>after</b> macro expansion,\nauto-injection, and generation;
+  :construct libcpg call-graph projection\n<latex>G=(F,E)</latex>;
+}
+partition "libcpg analysis" #E3F2FD {
+  :run deterministic iterative\nstrongly connected component decomposition;
+  :materialize cyclic components\nand condensation directed acyclic graph;
+}
+while (cyclic component exists?) is ([yes])
+  partition "Typed conversion" #E8F5E9 {
+    :choose one machine for the\nwhole cyclic component;
+    :same-component edge\n→ typed Visit/Build/Resume frame;
+    :cross-component edge\n→ bounded direct call;
+    :reject unclassifiable generated shapes;
+  }
+  partition "Evidence" #FFF3E0 {
+    :run example and property differentials;
+    :run malformed/error teardown gates;
+    :run 256 KiB depth and width gates;
+  }
+  partition "Closure" #F3E5F5 {
+    :rerun libcpg over production code;
+    if (false positive or test-only oracle?) then ([yes])
+      :disambiguate or record the\nnon-production disposition;
+    else ([no — production edge])
+      :extend the machine alphabet\nor conversion boundary;
+    endif
+    :refresh the production call graph\nand SCC decomposition;
+  }
+endwhile ([no])
+:retain the acyclic result as\ncalibrated closure evidence;
+:require positive recursive controls\nso a zero result is non-vacuous;
+stop
+
+@enduml

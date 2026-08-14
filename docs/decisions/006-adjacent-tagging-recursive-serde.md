@@ -2,7 +2,10 @@
 
 - **Status:** Accepted
 - **Date:** 2026-05-26
-- **Related:** ADR-005 (the 1024-only cutover, landed in the same work session)
+- **Related:** ADR-005 (the 1024-only cutover, landed in the same work
+  session);
+  [Stack-safe flattening of recursive Rust programs](../design/stack-safe-pushdown-flattening.md)
+  (the distinct runtime-depth problem)
 
 ## Context
 
@@ -80,3 +83,7 @@ no benefit over adjacent).
 - **General rule for this codebase:** any new *recursive* serde enum must avoid
   internal tagging (`#[serde(tag = "...")]` without `content`). Use adjacent
   tagging, external tagging, or a hand-written impl.
+- This decision does not make a recursive serializer, deserializer, lifecycle
+  trait, or domain traversal runtime-stack-safe. Apply the separate
+  [pushdown-flattening guidance](../design/stack-safe-pushdown-flattening.md)
+  when input depth can control native call depth.
