@@ -143,32 +143,41 @@ impl CpgService {
 
         // Cache miss (or stale/corrupt): build fresh and upsert.
         let graph = build::build(&source, libcpg_lang)?;
-        let blob = cache::serialize_cpg(&graph)?;
         let node_count = graph.node_count() as i32;
 
-        if let Err(e) = sqlx::query(
-            "INSERT INTO cpg_cache (file_id, content_sha, lang, cpg_blob, node_count, builder_sig) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (file_id) DO UPDATE SET \
-                 content_sha = EXCLUDED.content_sha, \
-                 lang        = EXCLUDED.lang, \
-                 cpg_blob    = EXCLUDED.cpg_blob, \
-                 node_count  = EXCLUDED.node_count, \
-                 builder_sig = EXCLUDED.builder_sig, \
-                 built_at    = NOW()",
-        )
-        .bind(file_id)
-        .bind(&content_sha)
-        .bind(language.as_str())
-        .bind(&blob)
-        .bind(node_count)
-        .bind(cache::CPG_BUILDER_SIGNATURE)
-        .execute(pool)
-        .await
-        {
-            // Caching is best-effort; a failed write must not fail the tool, but
-            // it *is* a caught IO failure (ADR-021 → error!).
-            tracing::error!(file_id, error = %e, "failed to persist CPG cache blob");
+        match cache::serialize_cpg(&graph) {
+            Ok(blob) => {
+                if let Err(e) = sqlx::query(
+                    "INSERT INTO cpg_cache (file_id, content_sha, lang, cpg_blob, node_count, builder_sig) \
+                     VALUES ($1, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (file_id) DO UPDATE SET \
+                         content_sha = EXCLUDED.content_sha, \
+                         lang        = EXCLUDED.lang, \
+                         cpg_blob    = EXCLUDED.cpg_blob, \
+                         node_count  = EXCLUDED.node_count, \
+                         builder_sig = EXCLUDED.builder_sig, \
+                         built_at    = NOW()",
+                )
+                .bind(file_id)
+                .bind(&content_sha)
+                .bind(language.as_str())
+                .bind(&blob)
+                .bind(node_count)
+                .bind(cache::CPG_BUILDER_SIGNATURE)
+                .execute(pool)
+                .await
+                {
+                    // Caching is best-effort; a failed write must not fail the
+                    // tool, but it is a caught IO failure (ADR-021 → error!).
+                    tracing::error!(file_id, error = %e, "failed to persist CPG cache blob");
+                }
+            }
+            Err(e) => {
+                // A graph too large for the bounded cache remains valid for the
+                // current request. Skipping persistence preserves the cache's
+                // best-effort contract without weakening the decode boundary.
+                tracing::error!(file_id, error = %e, "failed to serialize CPG cache blob");
+            }
         }
 
         Ok(Some(Cpg {

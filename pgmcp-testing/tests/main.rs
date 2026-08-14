@@ -29,6 +29,7 @@ mod cli_subcommands_smoke;
 mod config_watcher_e2e;
 mod context_tape_preregister;
 mod corpus_topics;
+mod cpg_cache_wire;
 mod cron_history_integration;
 mod cron_jobs_e2e;
 mod cross_project_coupling;

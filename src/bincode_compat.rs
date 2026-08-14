@@ -7,25 +7,26 @@
 //! closed by leaving the crate, so this module reproduces the bincode 1.x API
 //! this codebase used, on top of the maintained `bincode-next` fork.
 //!
-//! # Two encodings, both persisted, both preserved
+//! # Persisted encoding
 //!
-//! This crate wrote bincode blobs to PostgreSQL through *two different* bincode
-//! 1.x entry points, which are not interchangeable:
+//! The remaining bincode-backed PostgreSQL payload is a topic dendrogram. Its
+//! historical bincode 1.x entry point used the standard varint configuration:
 //!
 //! | Old call | Encoding | Written to | Equivalent here |
 //! |---|---|---|---|
-//! | `bincode::serialize` / `deserialize` | fixed-int LE | `cpg_cache.cpg_blob` | [`serialize`] / [`deserialize`] (`config::legacy()`) |
 //! | `bincode::DefaultOptions::new().serialize` | **varint** | `topic_dendrograms.dendrogram_blob` | [`serialize_varint`] / [`deserialize_varint`] (`config::standard()`) |
 //!
-//! Collapsing those onto one config would silently corrupt whichever set of rows
-//! got the wrong decoder. Both are kept distinct and named for what they are.
+//! CPG cache rows formerly used bincode's fixed-width legacy configuration.
+//! They now use the versioned, project-owned format in [`crate::cpg::cache`].
+//! The builder signature changed with that migration, so old rows are stale and
+//! are rebuilt instead of decoded. Keeping an unused fixed-width compatibility
+//! API would therefore imply support for a format that is intentionally retired.
 //!
 //! # The mapping was measured, not assumed
 //!
 //! A probe crate depending on bincode 1.3 and `bincode-next` 3 simultaneously
 //! encoded the same values through both and compared bytes:
 //!
-//! - bincode 1.x crate-root `serialize` == `bincode-next` `config::legacy()`
 //! - bincode 1.x `DefaultOptions` == `bincode-next` `config::standard()`,
 //!   varint-for-varint (e.g. `300u64` encodes to `[251, 44, 1]` in both)
 //!
@@ -43,23 +44,6 @@ pub enum Error {
     Encode(#[from] bincode::error::EncodeError),
     #[error("bincode decode error: {0}")]
     Decode(#[from] bincode::error::DecodeError),
-}
-
-/// Fixed-int little-endian encoding — the bincode 1.x crate-root default.
-///
-/// Use for `cpg_cache.cpg_blob`. Equivalent to the old `bincode::serialize`.
-pub fn serialize<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
-    Ok(bincode::serde::encode_to_vec(
-        value,
-        bincode::config::legacy(),
-    )?)
-}
-
-/// Inverse of [`serialize`]. Equivalent to the old `bincode::deserialize`.
-pub fn deserialize<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-    let (value, _read): (T, usize) =
-        bincode::serde::decode_from_slice(bytes, bincode::config::legacy())?;
-    Ok(value)
 }
 
 /// Varint encoding — what bincode 1.x's `DefaultOptions` produced.
@@ -84,22 +68,6 @@ pub fn deserialize_varint<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error>
 mod wire_format_pins {
     use super::*;
 
-    /// `legacy()` must stay fixed-width little-endian: this is what
-    /// `cpg_cache.cpg_blob` rows were written with.
-    #[test]
-    fn legacy_is_fixed_width_little_endian() {
-        assert_eq!(serialize(&1u64).expect("u64"), [1, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(serialize(&300u64).expect("u64"), [44, 1, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(
-            serialize(&vec![1u8, 2, 3]).expect("vec"),
-            [3, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3]
-        );
-        assert_eq!(
-            serialize(&"ab".to_string()).expect("string"),
-            [2, 0, 0, 0, 0, 0, 0, 0, b'a', b'b']
-        );
-    }
-
     /// `standard()` must stay varint: this is what
     /// `topic_dendrograms.dendrogram_blob` rows were written with, via the old
     /// `DefaultOptions`. The `300u64` case is the discriminating one — fixint
@@ -114,33 +82,14 @@ mod wire_format_pins {
         );
     }
 
-    /// The two encodings must remain genuinely distinct, so that mixing them up
-    /// fails loudly rather than producing plausible garbage.
     #[test]
-    fn the_two_encodings_are_not_interchangeable() {
-        let fixint = serialize(&300u64).expect("legacy");
-        let varint = serialize_varint(&300u64).expect("standard");
-        assert_ne!(fixint, varint);
-        assert_eq!(deserialize::<u64>(&fixint).expect("legacy round-trip"), 300);
-        assert_eq!(
-            deserialize_varint::<u64>(&varint).expect("standard round-trip"),
-            300
-        );
-    }
-
-    #[test]
-    fn both_encodings_round_trip_structured_values() {
+    fn standard_encoding_round_trips_structured_values() {
         let value = (String::from("pgmcp"), 42u64, vec![-1i32, 0, 1], Some(7u8));
 
-        let a = serialize(&value).expect("legacy encode");
+        let encoded = serialize_varint(&value).expect("standard encode");
         assert_eq!(
-            deserialize::<(String, u64, Vec<i32>, Option<u8>)>(&a).expect("legacy decode"),
-            value
-        );
-
-        let b = serialize_varint(&value).expect("standard encode");
-        assert_eq!(
-            deserialize_varint::<(String, u64, Vec<i32>, Option<u8>)>(&b).expect("standard decode"),
+            deserialize_varint::<(String, u64, Vec<i32>, Option<u8>)>(&encoded)
+                .expect("standard decode"),
             value
         );
     }
