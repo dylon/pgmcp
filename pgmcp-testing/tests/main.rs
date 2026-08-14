@@ -86,6 +86,7 @@ mod hybrid_search_three_leg;
 mod index_freshness_integration;
 mod indexer_pipeline_e2e;
 mod insert_chunks_batch;
+mod libcpg_adapter;
 mod lsp_query_lifecycle;
 mod manifest_index;
 mod mcp_stdio_protocol_e2e;

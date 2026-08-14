@@ -33,13 +33,14 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres",
 pgvector = { version = "0.4.2", features = ["sqlx"] }
 
 # Code Property Graph substrate (P7b, ADR-039). Path dep on the workspace-local
-# libcpg (git-tagged v0.1.0; now at v0.1.1, which moved to tree-sitter 0.26.11 —
-# see ADR-043 for the migration that pin forced across this graph). Bring-up
-# libcpg's language-independent graph analyses run over every Mode-A frontend.
+# libcpg (git-tagged v0.1.0; now at v0.1.1, which moved to tree-sitter 0.26.11
+# and petgraph 0.7 — see ADR-043 for the grammar migration). The analysis-
+# expansion worktree supplies the deterministic GraphProjection/algorithm seam
+# used by src/graph/libcpg_adapter.rs and the staged graph-engine rewires.
 # Grammar versions are aligned with pgmcp's direct tree-sitter dependencies, so
 # Cargo links one package instance per grammar rather than duplicate C symbols.
 # `serde` enables bincode of the CodePropertyGraph for the cpg_cache blob.
-libcpg = { path = "/home/dylon/Workspace/f1r3fly.io/libcpg", features = ["lang-all", "design-patterns", "algorithm-detection", "serde"] }
+libcpg = { path = "/home/dylon/Workspace/f1r3fly.io/libcpg-ax-epic", features = ["lang-all", "design-patterns", "algorithm-detection", "serde"] }
 
 # Embeddings — direct candle stack. Pure Rust BERT inference; uses cudarc
 # (already a direct dep) for CUDA. No ONNX Runtime, no fastembed, no

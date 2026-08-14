@@ -3087,7 +3087,7 @@ name = "libcpg"
 version = "0.1.1"
 dependencies = [
  "ahash",
- "petgraph 0.6.5",
+ "petgraph 0.7.1",
  "rayon",
  "regex",
  "rustc-hash 2.1.3",
@@ -4158,8 +4158,6 @@ checksum = "b4c5cc86750666a3ed20bdaf5ca2a0344f9c67674cae0515bec2da16fbaa47db"
 dependencies = [
  "fixedbitset 0.4.2",
  "indexmap",
- "serde",
- "serde_derive",
 ]
 
 [[package]]
@@ -4170,6 +4168,8 @@ checksum = "3672b37090dbd86368a4145bc067582552b29c27377cad4e0a306c97f9bd7772"
 dependencies = [
  "fixedbitset 0.5.7",
  "indexmap",
+ "serde",
+ "serde_derive",
 ]
 
 [[package]]
