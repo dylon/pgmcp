@@ -13,21 +13,65 @@
 
 use std::sync::atomic::Ordering;
 
+use libcpg::{NodeId, analysis::two_edge_connected_components};
+use petgraph::graph::NodeIndex;
 use rmcp::ErrorData as McpError;
 use rmcp::model::CallToolResult;
 use serde_json::json;
 
 use crate::context::SystemContext;
 use crate::graph::algorithms::louvain_communities;
-use crate::graph::connectivity::{
-    global_min_cut, refine_communities_connected, two_edge_connected_components,
-};
+use crate::graph::connectivity::{global_min_cut, refine_communities_connected};
+use crate::graph::libcpg_adapter::to_projection;
 use crate::mcp::server::GraphConnectivityParams;
 use crate::mcp::tools::graph_scope::load_scoped_graph;
 use crate::mcp::tools::sota_helpers::{json_result, project_id_or_err};
 
 /// Stoer-Wagner is O(V³); skip the global min-cut above this many nodes.
 const MAX_MINCUT_NODES: usize = 2000;
+
+fn remap_components(
+    components: Vec<Vec<NodeId>>,
+    back_map: &[NodeIndex],
+) -> Result<Vec<Vec<NodeIndex>>, McpError> {
+    let mut remapped = components
+        .into_iter()
+        .map(|component| {
+            if component.is_empty() {
+                return Err(McpError::internal_error(
+                    "libcpg returned an empty 2-edge component",
+                    None,
+                ));
+            }
+            component
+                .into_iter()
+                .map(|node| {
+                    back_map
+                        .get(node.as_u32() as usize)
+                        .copied()
+                        .ok_or_else(|| {
+                            McpError::internal_error(
+                                format!(
+                                    "libcpg 2-edge component returned unknown dense node {}",
+                                    node.as_u32()
+                                ),
+                                None,
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Preserve pgmcp's established presentation order. libcpg's canonical
+    // kernel order is by smallest member; only the tool-facing order differs.
+    remapped.sort_by(|left, right| {
+        right
+            .len()
+            .cmp(&left.len())
+            .then(left[0].index().cmp(&right[0].index()))
+    });
+    Ok(remapped)
+}
 
 pub async fn tool_graph_connectivity(
     ctx: &SystemContext,
@@ -51,7 +95,14 @@ pub async fn tool_graph_connectivity(
     }
 
     // 2-edge-connected components.
-    let comps = two_edge_connected_components(&g);
+    let (projection, back_map) = to_projection(&g, |_| 1.0);
+    let decomposition = two_edge_connected_components(&projection).map_err(|error| {
+        McpError::internal_error(
+            format!("libcpg 2-edge connectivity analysis failed: {error}"),
+            None,
+        )
+    })?;
+    let comps = remap_components(decomposition.components, &back_map)?;
     let singletons = comps.iter().filter(|c| c.len() == 1).count();
     let comp_json: Vec<serde_json::Value> = comps
         .iter()
@@ -116,4 +167,25 @@ pub async fn tool_graph_connectivity(
             and had to be broken apart by the Leiden well-connectedness refinement — a nonzero value means \
             plain Louvain was over-merging across a structural gap."
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn component_remap_preserves_sparse_nodes_and_largest_first_order() {
+        let back_map = [NodeIndex::new(2), NodeIndex::new(7), NodeIndex::new(11)];
+        let components = vec![vec![NodeId::new(2)], vec![NodeId::new(0), NodeId::new(1)]];
+
+        assert_eq!(
+            remap_components(components, &back_map).expect("valid dense identifiers"),
+            vec![
+                vec![NodeIndex::new(2), NodeIndex::new(7)],
+                vec![NodeIndex::new(11)],
+            ]
+        );
+        assert!(remap_components(vec![vec![NodeId::new(3)]], &back_map).is_err());
+        assert!(remap_components(vec![Vec::new()], &back_map).is_err());
+    }
 }

@@ -1,101 +1,22 @@
-//! 2-edge connectivity + global min-cut (graph-roadmap Phase 3.6).
+//! Global min-cut and connected-community refinement (graph-roadmap Phase 3.6).
 //!
-//! - **2-edge-connected components** (Tarjan 1972): maximal node sets that stay
-//!   connected after removing any single edge — robustly multiply-connected
-//!   subsystems. Derived by deleting bridges (Hopcroft-Tarjan, already in
-//!   `algorithms_ext::articulation_points_and_bridges`) and taking the connected
-//!   components of what remains. A component of size 1 is a single-thread node.
 //! - **Global min-cut** (Stoer & Wagner, JACM 1997): the minimum-weight edge set
 //!   whose removal splits the graph into two non-empty parts — the natural
 //!   "weakest seam", feeding module-decoupling suggestions.
+//! - **Connected-community refinement**: splits each proposed community into
+//!   its undirected connected components, enforcing the well-connectedness
+//!   property that plain Louvain clustering does not guarantee.
 //!
 //! Topology / weight generic over `DiGraph<N, E>`; the undirected projection is
-//! used (dependency direction doesn't change connectivity). Min-cut is O(V³),
-//! so the caller gates it on node count.
+//! used because dependency direction does not change connectivity. The
+//! minimum-cut kernel is cubic in node count, so the caller gates it on size.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef;
 
-use crate::graph::algorithms_ext::articulation_points_and_bridges;
 use crate::graph::types::EdgeCost;
-
-/// Minimal union-find over `0..n` with path compression + union by size.
-struct UnionFind {
-    parent: Vec<usize>,
-    size: Vec<usize>,
-}
-
-impl UnionFind {
-    fn new(n: usize) -> Self {
-        UnionFind {
-            parent: (0..n).collect(),
-            size: vec![1; n],
-        }
-    }
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
-        }
-        x
-    }
-    fn union(&mut self, a: usize, b: usize) {
-        let (ra, rb) = (self.find(a), self.find(b));
-        if ra == rb {
-            return;
-        }
-        let (big, small) = if self.size[ra] >= self.size[rb] {
-            (ra, rb)
-        } else {
-            (rb, ra)
-        };
-        self.parent[small] = big;
-        self.size[big] += self.size[small];
-    }
-}
-
-#[inline]
-fn norm_pair(a: usize, b: usize) -> (usize, usize) {
-    if a <= b { (a, b) } else { (b, a) }
-}
-
-/// Partition the graph's nodes into 2-edge-connected components (bridge
-/// removal + union-find over the remaining undirected edges). Components are
-/// returned largest-first; every node appears in exactly one (size-1 = a node
-/// reachable only across bridges, i.e. a single point of edge failure).
-pub fn two_edge_connected_components<N, E>(graph: &DiGraph<N, E>) -> Vec<Vec<NodeIndex>> {
-    let n = graph.node_count();
-    if n == 0 {
-        return Vec::new();
-    }
-    let cut = articulation_points_and_bridges(graph);
-    let bridges: HashSet<(usize, usize)> = cut
-        .bridges
-        .iter()
-        .map(|(a, b)| norm_pair(a.index(), b.index()))
-        .collect();
-
-    let mut uf = UnionFind::new(n);
-    for e in graph.edge_references() {
-        let (a, b) = (e.source().index(), e.target().index());
-        if a == b {
-            continue;
-        }
-        if !bridges.contains(&norm_pair(a, b)) {
-            uf.union(a, b);
-        }
-    }
-
-    let mut groups: HashMap<usize, Vec<NodeIndex>> = HashMap::new();
-    for ni in graph.node_indices() {
-        groups.entry(uf.find(ni.index())).or_default().push(ni);
-    }
-    let mut comps: Vec<Vec<NodeIndex>> = groups.into_values().collect();
-    comps.sort_by(|a, b| b.len().cmp(&a.len()).then(a[0].index().cmp(&b[0].index())));
-    comps
-}
 
 /// A global minimum cut: its total weight and the (smaller-or-equal) side of
 /// the bipartition.
@@ -273,31 +194,6 @@ mod tests {
     }
 
     #[test]
-    fn two_triangles_joined_by_a_bridge() {
-        // Triangle {0,1,2} — bridge 2-3 — triangle {3,4,5}. The bridge splits the
-        // graph into two 2-edge-connected components.
-        let g = weighted(
-            6,
-            &[
-                (0, 1, 1.0),
-                (1, 2, 1.0),
-                (2, 0, 1.0),
-                (2, 3, 1.0), // bridge
-                (3, 4, 1.0),
-                (4, 5, 1.0),
-                (5, 3, 1.0),
-            ],
-        );
-        let comps = two_edge_connected_components(&g);
-        assert_eq!(
-            comps.len(),
-            2,
-            "two triangles, one bridge → 2 components: {comps:?}"
-        );
-        assert!(comps.iter().all(|c| c.len() == 3));
-    }
-
-    #[test]
     fn min_cut_finds_the_bridge() {
         // Same shape: the global min cut is the single bridge edge (weight 1),
         // separating one triangle from the other.
@@ -324,10 +220,9 @@ mod tests {
     }
 
     #[test]
-    fn single_node_has_no_cut_and_one_component() {
+    fn single_node_has_no_global_cut() {
         let g = weighted(1, &[]);
         assert!(global_min_cut(&g).is_none());
-        assert_eq!(two_edge_connected_components(&g).len(), 1);
     }
 
     #[test]
