@@ -1,8 +1,8 @@
 //! SOTA Phase 2 extended graph algorithms.
 //!
 //! These complement the existing PageRank / Brandes / Louvain / Tarjan SCC in
-//! `algorithms.rs` and cover all 11 algorithms named in the SOTA plan:
-//! K-core (Seidman 1983), K-truss (Cohen 2008), Personalized PageRank
+//! `algorithms.rs`. K-core has moved to libcpg; the remaining local algorithms
+//! named in the SOTA plan are K-truss (Cohen 2008), Personalized PageRank
 //! (Tong-Faloutsos-Pan ICDM 2006), Edge Betweenness (Girvan-Newman 2002,
 //! Brandes edge variant), Eigenvector centrality (Bonacich 1987), Katz
 //! centrality (Katz 1953), Harmonic centrality (Marchiori-Latora 2000),
@@ -12,104 +12,13 @@
 
 #![allow(dead_code)] // Consumers (cron + MCP tools) wire up incrementally.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use petgraph::Direction;
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef;
 
 use super::types::EdgeCost;
-
-// ============================================================================
-// 2.1 K-core decomposition (Batagelj-Zaversnik 2003 O(m) algorithm)
-// ============================================================================
-
-#[derive(Debug, Clone)]
-pub struct KCoreResult {
-    pub coreness: HashMap<NodeIndex, u32>,
-    pub max_core: u32,
-}
-
-/// K-core decomposition over the *undirected* projection (sum of in+out
-/// neighbours, deduped).
-pub fn k_core_decomposition<N, E>(graph: &DiGraph<N, E>) -> KCoreResult {
-    let n = graph.node_count();
-    if n == 0 {
-        return KCoreResult {
-            coreness: HashMap::new(),
-            max_core: 0,
-        };
-    }
-
-    // Build undirected adjacency.
-    let mut adj: HashMap<NodeIndex, HashSet<NodeIndex>> = HashMap::with_capacity(n);
-    for ni in graph.node_indices() {
-        adj.entry(ni).or_default();
-    }
-    for edge in graph.edge_references() {
-        let s = edge.source();
-        let t = edge.target();
-        if s != t {
-            adj.entry(s).or_default().insert(t);
-            adj.entry(t).or_default().insert(s);
-        }
-    }
-
-    let mut deg: HashMap<NodeIndex, u32> = adj.iter().map(|(k, v)| (*k, v.len() as u32)).collect();
-    let mut coreness: HashMap<NodeIndex, u32> = HashMap::with_capacity(n);
-    let mut max_core: u32 = 0;
-
-    // Process in non-decreasing order of current degree. Each removal updates
-    // neighbour degrees, so re-bucket via a BTreeMap<degree, set of nodes>.
-    let mut bucket: BTreeMap<u32, HashSet<NodeIndex>> = BTreeMap::new();
-    for (&ni, &d) in &deg {
-        bucket.entry(d).or_default().insert(ni);
-    }
-
-    while let Some((&min_d, _)) = bucket.iter().next() {
-        let ni = match bucket
-            .get_mut(&min_d)
-            .and_then(|s| s.iter().next().copied())
-        {
-            Some(n) => n,
-            None => {
-                bucket.remove(&min_d);
-                continue;
-            }
-        };
-        bucket.get_mut(&min_d).expect("min_d set").remove(&ni);
-        if bucket.get(&min_d).map(|s| s.is_empty()).unwrap_or(true) {
-            bucket.remove(&min_d);
-        }
-        let core = deg[&ni].max(coreness.get(&ni).copied().unwrap_or(0));
-        coreness.insert(ni, core);
-        max_core = max_core.max(core);
-
-        // Drop ni; decrement neighbours.
-        if let Some(nbrs) = adj.remove(&ni) {
-            for nb in nbrs {
-                if let Some(adj_set) = adj.get_mut(&nb) {
-                    adj_set.remove(&ni);
-                }
-                if let Some(old_deg) = deg.get(&nb).copied()
-                    && old_deg > min_d
-                {
-                    bucket.entry(old_deg).and_modify(|s| {
-                        s.remove(&nb);
-                    });
-                    if bucket.get(&old_deg).map(|s| s.is_empty()).unwrap_or(true) {
-                        bucket.remove(&old_deg);
-                    }
-                    let new_deg = old_deg - 1;
-                    deg.insert(nb, new_deg);
-                    bucket.entry(new_deg).or_default().insert(nb);
-                }
-            }
-        }
-    }
-
-    KCoreResult { coreness, max_core }
-}
 
 // ============================================================================
 // 2.2 K-truss decomposition (Cohen 2008; edge-trussness via triangle support)
@@ -1368,33 +1277,6 @@ mod tests {
             g.add_edge(nodes[i], nodes[i + 1], ew());
         }
         g
-    }
-
-    #[test]
-    fn kcore_chain_is_1_core() {
-        let g = build_chain(5);
-        let r = k_core_decomposition(&g);
-        assert_eq!(r.max_core, 1);
-    }
-
-    #[test]
-    fn kcore_clique_has_core_n_minus_1() {
-        // Build a complete graph of 4 nodes (undirected projection from
-        // bidirectional edges).
-        let mut g: DiGraph<FileNode, EdgeWeight> = DiGraph::new();
-        let nodes: Vec<NodeIndex> = (0..4)
-            .map(|i| g.add_node(fnode(i as i64 + 1, &format!("n{}", i))))
-            .collect();
-        for i in 0..4 {
-            for j in 0..4 {
-                if i != j {
-                    g.add_edge(nodes[i], nodes[j], ew());
-                }
-            }
-        }
-        let r = k_core_decomposition(&g);
-        // K4 has every node in the 3-core.
-        assert_eq!(r.max_core, 3);
     }
 
     #[test]

@@ -16,8 +16,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use libcpg::analysis::k_core_decomposition;
 use petgraph::graph::{DiGraph, NodeIndex};
 
+use crate::graph::libcpg_adapter::to_projection;
 use crate::graph::types::EdgeCost;
 use crate::work_pool::pool::WorkPool;
 
@@ -207,8 +209,21 @@ impl CallGraph {
     /// K-core coreness over the call graph, keyed by `symbol_id` — functions in
     /// the densely interconnected execution core (hard to remove/refactor).
     pub fn kcore(&self) -> HashMap<i64, u32> {
-        let kc = crate::graph::algorithms_ext::k_core_decomposition(&self.graph);
-        self.remap(&kc.coreness)
+        let (projection, back_map) = to_projection(&self.graph, |_| 1.0);
+        let decomposition = k_core_decomposition(&projection)
+            .expect("the adapter always constructs a well-formed libcpg projection");
+        back_map
+            .into_iter()
+            .zip(decomposition.coreness)
+            .map(|(node, coreness)| {
+                let symbol_id = self
+                    .graph
+                    .node_weight(node)
+                    .expect("the adapter back-map contains only graph nodes")
+                    .symbol_id;
+                (symbol_id, coreness)
+            })
+            .collect()
     }
 
     /// Harmonic centrality over the call graph, keyed by `symbol_id`.
@@ -323,6 +338,32 @@ mod tests {
         // All SCCs are singletons.
         assert!(sccs.iter().all(|c| c.len() == 1));
         assert_eq!(sccs.len(), 3);
+    }
+
+    #[test]
+    fn kcore_maps_dense_projection_results_back_to_symbol_ids() {
+        // The first three functions form a triangle (2-core); the fourth is a
+        // leaf (1-core). Non-contiguous symbol identifiers ensure the wrapper
+        // is exercising the adapter back-map rather than dense identifiers.
+        let graph = CallGraph::build(
+            vec![
+                node(41, "parse"),
+                node(7, "analyze"),
+                node(103, "emit"),
+                node(9001, "leaf"),
+            ],
+            vec![
+                edge(41, Some(7)),
+                edge(7, Some(103)),
+                edge(103, Some(41)),
+                edge(41, Some(9001)),
+            ],
+        );
+
+        assert_eq!(
+            graph.kcore(),
+            HashMap::from([(41, 2), (7, 2), (103, 2), (9001, 1)])
+        );
     }
 
     #[test]
