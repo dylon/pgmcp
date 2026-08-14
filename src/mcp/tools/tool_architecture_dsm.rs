@@ -12,15 +12,58 @@
 
 use std::sync::atomic::Ordering;
 
+use libcpg::{
+    MAX_DSM_NODES,
+    analysis::{CorePeriphery, analyze_dsm, classify_core_periphery},
+};
+use petgraph::graph::NodeIndex;
 use rmcp::ErrorData as McpError;
 use rmcp::model::CallToolResult;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::context::SystemContext;
-use crate::graph::dsm::{CorePeriphery, analyze_dsm, classify_core_periphery};
+use crate::graph::libcpg_adapter::to_projection;
 use crate::mcp::server::ArchitectureDsmParams;
 use crate::mcp::tools::graph_scope::load_scoped_graph;
 use crate::mcp::tools::sota_helpers::{json_result, project_id_or_err};
+
+fn remap_dense_nodes(
+    dense_nodes: &[usize],
+    back_map: &[NodeIndex],
+) -> Result<Vec<NodeIndex>, McpError> {
+    dense_nodes
+        .iter()
+        .map(|&dense| {
+            back_map.get(dense).copied().ok_or_else(|| {
+                McpError::internal_error(
+                    format!(
+                        "libcpg DSM classification returned unknown dense cyclic-core node {dense}"
+                    ),
+                    None,
+                )
+            })
+        })
+        .collect()
+}
+
+fn incomplete_dsm_payload(project: &str, scope: &str, node_count: usize, capped: bool) -> Value {
+    json!({
+        "project": project,
+        "scope": scope,
+        "node_count": node_count,
+        "complete": false,
+        "capped": capped,
+        "max_nodes": MAX_DSM_NODES,
+        "guidance": if capped {
+            format!(
+                "DSM visibility analysis is O(n(n+m)) and is capped at {MAX_DSM_NODES} nodes; narrow the graph scope before retrying."
+            )
+        } else {
+            "libcpg rejected the projected graph as malformed; rebuild the graph index before retrying."
+                .to_string()
+        }
+    })
+}
 
 pub async fn tool_architecture_dsm(
     ctx: &SystemContext,
@@ -43,8 +86,24 @@ pub async fn tool_architecture_dsm(
         }));
     }
 
-    let dsm = analyze_dsm(&g);
-    let cp = classify_core_periphery(&g, &dsm);
+    let (projection, back_map) = to_projection(&g, |_| 1.0);
+    let dsm = analyze_dsm(&projection);
+    if !dsm.complete {
+        return json_result(&incomplete_dsm_payload(
+            &params.project,
+            scope,
+            n,
+            dsm.capped,
+        ));
+    }
+    let cp = classify_core_periphery(&projection, &dsm);
+    if !cp.complete {
+        return Err(McpError::internal_error(
+            "libcpg DSM core-periphery classification was incomplete for a complete analysis",
+            None,
+        ));
+    }
+    let cyclic_core_nodes = remap_dense_nodes(&cp.cyclic_core, &back_map)?;
 
     // Class counts.
     let mut counts = [0usize; 4]; // core, shared, control, peripheral
@@ -59,9 +118,11 @@ pub async fn tool_architecture_dsm(
     }
 
     // Per-node rows enriched with visibility metrics + class, for ranking.
-    let mut rows: Vec<(usize, usize, usize, CorePeriphery, serde_json::Value)> = (0..n)
-        .filter_map(|i| {
-            let ni = petgraph::graph::NodeIndex::new(i);
+    let mut rows: Vec<(usize, usize, usize, CorePeriphery, serde_json::Value)> = back_map
+        .iter()
+        .copied()
+        .enumerate()
+        .filter_map(|(i, ni)| {
             g.node_weight(ni).map(|m| {
                 (
                     dsm.visibility_fan_in[i],
@@ -97,14 +158,10 @@ pub async fn tool_architecture_dsm(
         .collect();
 
     // Cyclic-core members (resolve indices → node labels).
-    let cyclic_core: Vec<_> = cp
-        .cyclic_core
+    let cyclic_core: Vec<_> = cyclic_core_nodes
         .iter()
         .take(limit)
-        .filter_map(|&i| {
-            g.node_weight(petgraph::graph::NodeIndex::new(i))
-                .map(|m| m.to_json())
-        })
+        .filter_map(|&node| g.node_weight(node).map(|m| m.to_json()))
         .collect();
 
     let pc = dsm.propagation_cost;
@@ -143,4 +200,60 @@ pub async fn tool_architecture_dsm(
             risk — break it with `circular_dependencies` / `recommend_module_split`. High-VFO files are \
             the widest blast radius for a change; high-VFI files concentrate change risk."
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remaps_dense_cyclic_core_to_petgraph_nodes_in_kernel_order() {
+        let back_map = [NodeIndex::new(3), NodeIndex::new(11), NodeIndex::new(29)];
+
+        assert_eq!(
+            remap_dense_nodes(&[0, 2], &back_map).expect("known dense identifiers"),
+            vec![NodeIndex::new(3), NodeIndex::new(29)]
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_dense_cyclic_core_node() {
+        assert!(
+            remap_dense_nodes(&[0, 2], &[NodeIndex::new(7), NodeIndex::new(13)]).is_err(),
+            "an out-of-range libcpg cyclic-core identifier must not be silently omitted"
+        );
+    }
+
+    #[test]
+    fn incomplete_payload_distinguishes_resource_cap_from_malformed_projection() {
+        let capped = incomplete_dsm_payload("project", "file", MAX_DSM_NODES + 1, true);
+        assert_eq!(capped["project"], "project");
+        assert_eq!(capped["scope"], "file");
+        assert_eq!(
+            capped["node_count"].as_u64(),
+            u64::try_from(MAX_DSM_NODES + 1).ok()
+        );
+        assert_eq!(capped["complete"], false);
+        assert_eq!(capped["capped"], true);
+        assert_eq!(
+            capped["max_nodes"].as_u64(),
+            u64::try_from(MAX_DSM_NODES).ok()
+        );
+        assert!(
+            capped["guidance"]
+                .as_str()
+                .expect("capped guidance")
+                .contains("narrow the graph scope")
+        );
+
+        let malformed = incomplete_dsm_payload("project", "function", 4, false);
+        assert_eq!(malformed["complete"], false);
+        assert_eq!(malformed["capped"], false);
+        assert!(
+            malformed["guidance"]
+                .as_str()
+                .expect("malformed guidance")
+                .contains("rebuild the graph index")
+        );
+    }
 }

@@ -106,6 +106,7 @@ mod migrations_versioning;
 mod no_legacy_chunk_embedding_sql;
 mod no_swallowed_error_warn;
 mod oracle_anomaly_detection;
+mod oracle_architecture_dsm;
 mod oracle_architecture_quality;
 mod oracle_architecture_violations;
 mod oracle_articulation_points;
