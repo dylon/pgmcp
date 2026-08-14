@@ -108,6 +108,7 @@ mod no_swallowed_error_warn;
 mod oracle_anomaly_detection;
 mod oracle_architecture_quality;
 mod oracle_architecture_violations;
+mod oracle_articulation_points;
 mod oracle_bug_prediction;
 mod oracle_centrality_analysis;
 mod oracle_change_impact_analysis;
