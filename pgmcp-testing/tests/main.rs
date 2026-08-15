@@ -139,6 +139,7 @@ mod oracle_find_orphans;
 mod oracle_finding_evidence;
 mod oracle_graph_algorithms;
 mod oracle_graph_connectivity;
+mod oracle_hits;
 mod oracle_hot_path_audit;
 mod oracle_hybrid_search_rrf;
 mod oracle_invariant_mining;

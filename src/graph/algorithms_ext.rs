@@ -934,82 +934,6 @@ fn largest_component_size(
 }
 
 // ============================================================================
-// 2.13 HITS hubs & authorities (Kleinberg 1999)
-// ============================================================================
-
-#[derive(Debug, Clone, Default)]
-pub struct HitsResult {
-    /// Hub score: high = points to many good authorities (an orchestrator).
-    pub hubs: HashMap<NodeIndex, f64>,
-    /// Authority score: high = pointed to by many good hubs (a core utility).
-    pub authorities: HashMap<NodeIndex, f64>,
-}
-
-/// HITS via mutually-reinforcing power iteration on the directed graph.
-/// Separates orchestrators (hubs) from utilities (authorities) — a distinction
-/// PageRank conflates.
-pub fn hits<N, E>(graph: &DiGraph<N, E>, max_iter: usize, tolerance: f64) -> HitsResult {
-    let n = graph.node_count();
-    if n == 0 {
-        return HitsResult::default();
-    }
-    let nodes: Vec<NodeIndex> = graph.node_indices().collect();
-    let mut hub: HashMap<NodeIndex, f64> = nodes.iter().map(|&v| (v, 1.0)).collect();
-    let mut auth: HashMap<NodeIndex, f64> = nodes.iter().map(|&v| (v, 1.0)).collect();
-
-    for _ in 0..max_iter {
-        // authority[v] = Σ hub[u] over u → v
-        let mut new_auth: HashMap<NodeIndex, f64> = HashMap::with_capacity(n);
-        for &v in &nodes {
-            let s: f64 = graph
-                .neighbors_directed(v, Direction::Incoming)
-                .map(|u| hub[&u])
-                .sum();
-            new_auth.insert(v, s);
-        }
-        // hub[v] = Σ authority[w] over v → w  (using the freshly-updated auth)
-        let mut new_hub: HashMap<NodeIndex, f64> = HashMap::with_capacity(n);
-        for &v in &nodes {
-            let s: f64 = graph
-                .neighbors_directed(v, Direction::Outgoing)
-                .map(|w| new_auth[&w])
-                .sum();
-            new_hub.insert(v, s);
-        }
-        // L2-normalize each vector.
-        let an = new_auth.values().map(|x| x * x).sum::<f64>().sqrt();
-        if an > 0.0 {
-            for x in new_auth.values_mut() {
-                *x /= an;
-            }
-        }
-        let hn = new_hub.values().map(|x| x * x).sum::<f64>().sqrt();
-        if hn > 0.0 {
-            for x in new_hub.values_mut() {
-                *x /= hn;
-            }
-        }
-        let diff = nodes
-            .iter()
-            .map(|v| {
-                (new_auth[v] - auth[v])
-                    .abs()
-                    .max((new_hub[v] - hub[v]).abs())
-            })
-            .fold(0.0_f64, f64::max);
-        auth = new_auth;
-        hub = new_hub;
-        if diff < tolerance {
-            break;
-        }
-    }
-    HitsResult {
-        hubs: hub,
-        authorities: auth,
-    }
-}
-
-// ============================================================================
 // 2.14 Dominator tree (Cooper-Harvey-Kennedy 2001 iterative algorithm)
 // ============================================================================
 
@@ -1234,14 +1158,6 @@ mod tests {
             "reverse pagerank sum = {}",
             total
         );
-    }
-
-    #[test]
-    fn hits_returns_scores_for_all_nodes() {
-        let g = build_chain(5);
-        let r = hits(&g, 100, 1e-8);
-        assert_eq!(r.hubs.len(), 5);
-        assert_eq!(r.authorities.len(), 5);
     }
 
     #[test]
