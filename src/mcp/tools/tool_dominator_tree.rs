@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::context::SystemContext;
 use crate::graph::algorithms::compute_degrees;
-use crate::graph::algorithms_ext::dominator_tree;
+use crate::graph::libcpg_adapter::dominator_tree;
 use crate::mcp::server::DominatorTreeParams;
 use crate::mcp::tools::graph_scope::load_scoped_graph;
 use crate::mcp::tools::sota_helpers::{json_result, project_id_or_err};
@@ -62,7 +62,9 @@ pub async fn tool_dominator_tree(
         }
     };
 
-    let idom = dominator_tree(&g, root_ni);
+    let idom = dominator_tree(&g, root_ni).map_err(|error| {
+        McpError::internal_error(format!("libcpg dominator analysis failed: {error}"), None)
+    })?;
 
     // dominated[d] = number of nodes d strictly dominates (its dominator-tree
     // subtree minus itself): removing d cuts that many nodes off from the root.

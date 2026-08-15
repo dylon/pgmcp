@@ -1,12 +1,13 @@
 //! SOTA Phase 2 extended graph algorithms.
 //!
 //! These complement the existing PageRank / Brandes / Louvain / Tarjan SCC in
-//! `algorithms.rs`. K-core has moved to libcpg; the remaining local algorithms
+//! `algorithms.rs`. K-core, distance centrality, and dominator trees have moved
+//! to libcpg; the remaining local algorithms
 //! named in the SOTA plan are K-truss (Cohen 2008), Personalized PageRank
 //! (Tong-Faloutsos-Pan ICDM 2006), Edge Betweenness (Girvan-Newman 2002,
 //! Brandes edge variant), Eigenvector centrality (Bonacich 1987), Katz
-//! centrality (Katz 1953), Harmonic centrality (Marchiori-Latora 2000),
-//! Burt's structural-holes constraint (Burt 1992), Motif / graphlet census
+//! centrality (Katz 1953), Burt's structural-holes constraint (Burt 1992),
+//! Motif / graphlet census
 //! (Milo et al. Science 2002), and modularity-based attack vulnerability
 //! (Holme et al. PRE 2002).
 
@@ -823,103 +824,6 @@ fn largest_component_size(
     best
 }
 
-// ============================================================================
-// 2.14 Dominator tree (Cooper-Harvey-Kennedy 2001 iterative algorithm)
-// ============================================================================
-
-/// Immediate-dominator walk-up helper: ascend the two fingers by reverse-
-/// postorder number until they meet (the common dominator).
-fn dom_intersect(
-    mut a: NodeIndex,
-    mut b: NodeIndex,
-    idom: &HashMap<NodeIndex, NodeIndex>,
-    rpo_num: &HashMap<NodeIndex, usize>,
-) -> NodeIndex {
-    while a != b {
-        while rpo_num[&a] > rpo_num[&b] {
-            a = idom[&a];
-        }
-        while rpo_num[&b] > rpo_num[&a] {
-            b = idom[&b];
-        }
-    }
-    a
-}
-
-/// Immediate-dominator map from `root` over the nodes reachable from it
-/// (Cooper-Harvey-Kennedy). `idom[root] == root`; every other reachable node
-/// maps to its immediate dominator — the last node every path from `root` must
-/// pass through to reach it. Unreachable nodes are absent.
-pub fn dominator_tree<N, E>(
-    graph: &DiGraph<N, E>,
-    root: NodeIndex,
-) -> HashMap<NodeIndex, NodeIndex> {
-    // Iterative postorder DFS from root.
-    let mut postorder: Vec<NodeIndex> = Vec::new();
-    let mut visited: HashSet<NodeIndex> = HashSet::new();
-    visited.insert(root);
-    let mut stack: Vec<(NodeIndex, Vec<NodeIndex>, usize)> = vec![(
-        root,
-        graph
-            .neighbors_directed(root, Direction::Outgoing)
-            .collect(),
-        0,
-    )];
-    while !stack.is_empty() {
-        let top = stack.len() - 1;
-        let (v, ref succ, idx) = stack[top];
-        if idx < succ.len() {
-            let w = succ[idx];
-            stack[top].2 += 1;
-            if visited.insert(w) {
-                let wsucc: Vec<NodeIndex> =
-                    graph.neighbors_directed(w, Direction::Outgoing).collect();
-                stack.push((w, wsucc, 0));
-            }
-            let _ = v;
-        } else {
-            postorder.push(v);
-            stack.pop();
-        }
-    }
-
-    let rpo: Vec<NodeIndex> = postorder.iter().rev().copied().collect();
-    let mut rpo_num: HashMap<NodeIndex, usize> = HashMap::with_capacity(rpo.len());
-    for (i, &v) in rpo.iter().enumerate() {
-        rpo_num.insert(v, i);
-    }
-
-    let mut idom: HashMap<NodeIndex, NodeIndex> = HashMap::with_capacity(rpo.len());
-    idom.insert(root, root);
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in &rpo {
-            if b == root {
-                continue;
-            }
-            let mut new_idom: Option<NodeIndex> = None;
-            for p in graph.neighbors_directed(b, Direction::Incoming) {
-                if !rpo_num.contains_key(&p) || !idom.contains_key(&p) {
-                    continue; // predecessor not yet processed / unreachable
-                }
-                new_idom = Some(match new_idom {
-                    None => p,
-                    Some(cur) => dom_intersect(p, cur, &idom, &rpo_num),
-                });
-            }
-            if let Some(ni) = new_idom
-                && idom.get(&b) != Some(&ni)
-            {
-                idom.insert(b, ni);
-                changed = true;
-            }
-        }
-    }
-    idom
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::types::{EdgeWeight, FileNode};
@@ -1024,18 +928,5 @@ mod tests {
             "reverse pagerank sum = {}",
             total
         );
-    }
-
-    #[test]
-    fn dominator_tree_on_chain_is_linear() {
-        // On 0→1→2→3→4, each node's immediate dominator is its predecessor.
-        let g = build_chain(5);
-        let nodes: Vec<NodeIndex> = g.node_indices().collect();
-        let idom = dominator_tree(&g, nodes[0]);
-        assert_eq!(idom[&nodes[0]], nodes[0], "root self-dominates");
-        assert_eq!(idom[&nodes[1]], nodes[0]);
-        assert_eq!(idom[&nodes[2]], nodes[1]);
-        assert_eq!(idom[&nodes[3]], nodes[2]);
-        assert_eq!(idom[&nodes[4]], nodes[3]);
     }
 }

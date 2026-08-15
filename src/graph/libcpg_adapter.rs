@@ -17,6 +17,38 @@ use petgraph::{
 };
 use thiserror::Error;
 
+/// Failure at the petgraph-to-libcpg dominator-tree boundary.
+#[derive(Debug, Error)]
+pub enum DominatorTreeError {
+    /// The requested petgraph root does not belong to the projected graph.
+    #[error("dominator root {root} does not belong to the graph")]
+    RootOutsideGraph {
+        /// Petgraph index of the missing root.
+        root: usize,
+    },
+    /// Libcpg rejected the projection or failed to converge within its bound.
+    #[error("libcpg dominator analysis failed: {source}")]
+    Analysis {
+        /// Structured libcpg failure.
+        #[source]
+        source: AnalysisError,
+    },
+    /// Libcpg returned a stable identifier outside the dense adapter domain.
+    #[error("libcpg dominator analysis returned unknown dense {role} node {node}")]
+    UnknownNode {
+        /// Role of the invalid identifier in the immediate-dominator relation.
+        role: &'static str,
+        /// Unknown dense identifier.
+        node: u32,
+    },
+    /// Libcpg returned the root or another child more than once.
+    #[error("libcpg dominator analysis returned duplicate dense child node {node}")]
+    DuplicateNode {
+        /// Repeated dense child identifier.
+        node: u32,
+    },
+}
+
 /// Distance measure computed by libcpg over pgmcp's graph projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DistanceCentrality {
@@ -131,6 +163,58 @@ pub fn to_projection<N, E>(
         GraphProjection::from_edges(ProjectionKind::External, nodes, edges),
         back_map,
     )
+}
+
+/// Computes libcpg immediate dominators and remaps them to petgraph indices.
+///
+/// Only nodes reachable from `root` are returned. To preserve pgmcp's public
+/// tool semantics, the root maps to itself; every other entry maps a reachable
+/// node to its unique immediate dominator. The conversion and analysis do not
+/// mutate `graph`.
+pub fn dominator_tree<N, E>(
+    graph: &DiGraph<N, E>,
+    root: NodeIndex,
+) -> Result<HashMap<NodeIndex, NodeIndex>, DominatorTreeError> {
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let root_dense = back_map
+        .iter()
+        .position(|&node| node == root)
+        .ok_or(DominatorTreeError::RootOutsideGraph { root: root.index() })?;
+    let root_dense = NodeId::new(
+        u32::try_from(root_dense).expect("petgraph node count fits libcpg's dense-ID domain"),
+    );
+    let tree = libcpg::dominator_tree(&projection, root_dense)
+        .map_err(|source| DominatorTreeError::Analysis { source })?;
+    remap_dominator_tree(tree.root, &tree.idom, &back_map)
+}
+
+fn remap_dominator_tree(
+    root: NodeId,
+    idom: &BTreeMap<NodeId, NodeId>,
+    back_map: &[NodeIndex],
+) -> Result<HashMap<NodeIndex, NodeIndex>, DominatorTreeError> {
+    let remap = |node: NodeId, role: &'static str| {
+        back_map
+            .get(node.as_u32() as usize)
+            .copied()
+            .ok_or(DominatorTreeError::UnknownNode {
+                role,
+                node: node.as_u32(),
+            })
+    };
+    let mapped_root = remap(root, "root")?;
+    let mut remapped = HashMap::with_capacity(idom.len().saturating_add(1));
+    remapped.insert(mapped_root, mapped_root);
+    for (&node, &parent) in idom {
+        let mapped_node = remap(node, "child")?;
+        let mapped_parent = remap(parent, "parent")?;
+        if remapped.insert(mapped_node, mapped_parent).is_some() {
+            return Err(DominatorTreeError::DuplicateNode {
+                node: node.as_u32(),
+            });
+        }
+    }
+    Ok(remapped)
 }
 
 /// Computes and remaps a libcpg distance centrality over a petgraph graph.
@@ -266,6 +350,48 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn dominator_adapter_preserves_root_reachability_and_immediate_parents() {
+        let mut graph = DiGraph::<&str, ()>::new();
+        let root = graph.add_node("root");
+        let left = graph.add_node("left");
+        let right = graph.add_node("right");
+        let join = graph.add_node("join");
+        let unreachable = graph.add_node("unreachable");
+        graph.add_edge(root, left, ());
+        graph.add_edge(root, right, ());
+        graph.add_edge(left, join, ());
+        graph.add_edge(right, join, ());
+
+        let idom = dominator_tree(&graph, root).expect("root belongs to the graph");
+
+        assert_eq!(idom.len(), 4);
+        assert_eq!(idom[&root], root);
+        assert_eq!(idom[&left], root);
+        assert_eq!(idom[&right], root);
+        assert_eq!(idom[&join], root);
+        assert!(!idom.contains_key(&unreachable));
+    }
+
+    #[test]
+    fn dominator_remapping_rejects_unknown_and_duplicate_children() {
+        let back_map = [NodeIndex::new(8), NodeIndex::new(3)];
+        let unknown = BTreeMap::from([(NodeId::new(1), NodeId::new(7))]);
+        assert!(matches!(
+            remap_dominator_tree(NodeId::new(0), &unknown, &back_map),
+            Err(DominatorTreeError::UnknownNode {
+                role: "parent",
+                node: 7
+            })
+        ));
+
+        let duplicate_root = BTreeMap::from([(NodeId::new(0), NodeId::new(0))]);
+        assert!(matches!(
+            remap_dominator_tree(NodeId::new(0), &duplicate_root, &back_map),
+            Err(DominatorTreeError::DuplicateNode { node: 0 })
+        ));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
 
@@ -336,6 +462,56 @@ mod tests {
                     prop_assert_eq!(mapped[&node], direct.scores[dense]);
                 }
             }
+        }
+
+
+        #[test]
+        fn dominator_adapter_matches_libcpg_for_generated_graphs_and_edge_orders(
+            node_count in 1usize..32,
+            root in 0usize..32,
+            edge_specs in vec((0usize..32, 0usize..32), 0..128),
+        ) {
+            let root = root % node_count;
+            let canonical: BTreeMap<_, _> = edge_specs
+                .into_iter()
+                .map(|(source, target)| ((source % node_count, target % node_count), ()))
+                .collect();
+            let build = |reverse: bool| {
+                let mut graph = DiGraph::<usize, ()>::new();
+                let nodes: Vec<_> =
+                    (0..node_count).map(|node| graph.add_node(node)).collect();
+                let edges: Vec<_> = canonical.keys().copied().collect();
+                let ordered: Box<dyn Iterator<Item = _>> = if reverse {
+                    Box::new(edges.into_iter().rev())
+                } else {
+                    Box::new(edges.into_iter())
+                };
+                for (source, target) in ordered {
+                    graph.add_edge(nodes[source], nodes[target], ());
+                }
+                (graph, nodes)
+            };
+            let (forward, forward_nodes) = build(false);
+            let (permuted, permuted_nodes) = build(true);
+
+            let actual = dominator_tree(&forward, forward_nodes[root])
+                .expect("generated root belongs to the graph");
+            let repeated = dominator_tree(&forward, forward_nodes[root])
+                .expect("repeated generated analysis");
+            let reordered = dominator_tree(&permuted, permuted_nodes[root])
+                .expect("edge-permuted generated analysis");
+            prop_assert_eq!(&actual, &repeated);
+            prop_assert_eq!(&actual, &reordered);
+
+            let (projection, back_map) = to_projection(&forward, |_| 1.0);
+            let direct = libcpg::dominator_tree(
+                &projection,
+                NodeId::new(u32::try_from(root).expect("generated root fits u32")),
+            )
+            .expect("generated projection has a valid root");
+            let expected = remap_dominator_tree(direct.root, &direct.idom, &back_map)
+                .expect("libcpg returns in-domain identifiers");
+            prop_assert_eq!(actual, expected);
         }
     }
 }
