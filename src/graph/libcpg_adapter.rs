@@ -5,16 +5,79 @@
 //! (CSR) graph kernel. The returned back-map translates every dense projection
 //! identifier to the corresponding petgraph [`NodeIndex`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use libcpg::{
-    NodeId,
+    AnalysisError, CentralityBudget, CentralityScores, NodeId,
     analysis::{GraphProjection, ProjectionKind},
 };
 use petgraph::{
     graph::{DiGraph, NodeIndex},
     visit::EdgeRef,
 };
+use thiserror::Error;
+
+/// Distance measure computed by libcpg over pgmcp's graph projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistanceCentrality {
+    /// Mean reciprocal shortest-path distance.
+    Harmonic,
+    /// Wasserman–Faust normalized inverse mean distance.
+    Closeness,
+}
+
+impl DistanceCentrality {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Harmonic => "harmonic",
+            Self::Closeness => "closeness",
+        }
+    }
+}
+
+/// Failure at the petgraph-to-libcpg distance-centrality boundary.
+#[derive(Debug, Error)]
+pub enum DistanceCentralityError {
+    /// Libcpg rejected the projection or requested work budget.
+    #[error("libcpg {analysis} analysis failed: {source}")]
+    Analysis {
+        /// Analysis name used in diagnostics.
+        analysis: &'static str,
+        /// Structured libcpg failure.
+        #[source]
+        source: AnalysisError,
+    },
+    /// Libcpg returned vectors that do not cover the projected graph exactly.
+    #[error(
+        "libcpg {analysis} returned misaligned centrality vectors: projected={projected}, nodes={nodes}, scores={scores}"
+    )]
+    Misaligned {
+        /// Analysis name used in diagnostics.
+        analysis: &'static str,
+        /// Number of projected petgraph nodes.
+        projected: usize,
+        /// Number of stable identifiers returned by libcpg.
+        nodes: usize,
+        /// Number of scores returned by libcpg.
+        scores: usize,
+    },
+    /// Libcpg returned a stable identifier outside the dense adapter domain.
+    #[error("libcpg {analysis} returned unknown dense node {node}")]
+    UnknownNode {
+        /// Analysis name used in diagnostics.
+        analysis: &'static str,
+        /// Unknown dense identifier.
+        node: u32,
+    },
+    /// Libcpg returned the same dense identifier more than once.
+    #[error("libcpg {analysis} returned duplicate dense node {node}")]
+    DuplicateNode {
+        /// Analysis name used in diagnostics.
+        analysis: &'static str,
+        /// Repeated dense identifier.
+        node: u32,
+    },
+}
 
 /// Projects a petgraph directed graph into libcpg's deterministic CSR kernel.
 ///
@@ -70,6 +133,63 @@ pub fn to_projection<N, E>(
     )
 }
 
+/// Computes and remaps a libcpg distance centrality over a petgraph graph.
+///
+/// Edge direction is intentionally forgotten by both measures. Reciprocal and
+/// parallel edges collapse to one adjacency, and self-loops do not affect
+/// distances. The returned map covers every petgraph node exactly once.
+pub fn distance_centrality<N, E>(
+    graph: &DiGraph<N, E>,
+    metric: DistanceCentrality,
+    budget: CentralityBudget,
+) -> Result<HashMap<NodeIndex, f64>, DistanceCentralityError> {
+    let analysis = metric.name();
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let scores = match metric {
+        DistanceCentrality::Harmonic => libcpg::harmonic_centrality(&projection, budget),
+        DistanceCentrality::Closeness => libcpg::closeness_centrality(&projection, budget),
+    }
+    .map_err(|source| DistanceCentralityError::Analysis { analysis, source })?;
+    remap_distance_scores(analysis, &scores, &back_map)
+}
+
+fn remap_distance_scores(
+    analysis: &'static str,
+    centrality: &CentralityScores,
+    back_map: &[NodeIndex],
+) -> Result<HashMap<NodeIndex, f64>, DistanceCentralityError> {
+    if centrality.nodes.len() != centrality.scores.len() || centrality.nodes.len() != back_map.len()
+    {
+        return Err(DistanceCentralityError::Misaligned {
+            analysis,
+            projected: back_map.len(),
+            nodes: centrality.nodes.len(),
+            scores: centrality.scores.len(),
+        });
+    }
+    let mut remapped = HashMap::with_capacity(back_map.len());
+    for (node, score) in centrality
+        .nodes
+        .iter()
+        .copied()
+        .zip(centrality.scores.iter().copied())
+    {
+        let mapped = back_map.get(node.as_u32() as usize).copied().ok_or(
+            DistanceCentralityError::UnknownNode {
+                analysis,
+                node: node.as_u32(),
+            },
+        )?;
+        if remapped.insert(mapped, score).is_some() {
+            return Err(DistanceCentralityError::DuplicateNode {
+                analysis,
+                node: node.as_u32(),
+            });
+        }
+    }
+    Ok(remapped)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -80,6 +200,16 @@ mod tests {
 
     fn projection_edges(projection: &GraphProjection) -> Vec<(u32, u32, f64)> {
         projection.edges().collect()
+    }
+
+    fn centrality(nodes: Vec<NodeId>, scores: Vec<f64>) -> CentralityScores {
+        CentralityScores {
+            kind: libcpg::CentralityKind::Harmonic,
+            nodes,
+            scores,
+            iterations: 1,
+            converged: true,
+        }
     }
 
     #[test]
@@ -105,6 +235,35 @@ mod tests {
             vec![(0, 1, 2.5), (0, 2, 1.0), (1, 2, 4.0)]
         );
         assert!(projection.is_well_formed());
+    }
+
+    #[test]
+    fn distance_score_remapping_rejects_misalignment_unknowns_and_duplicates() {
+        let back_map = [NodeIndex::new(8), NodeIndex::new(3)];
+        assert!(matches!(
+            remap_distance_scores(
+                "harmonic",
+                &centrality(vec![NodeId::new(0)], vec![1.0]),
+                &back_map,
+            ),
+            Err(DistanceCentralityError::Misaligned { .. })
+        ));
+        assert!(matches!(
+            remap_distance_scores(
+                "harmonic",
+                &centrality(vec![NodeId::new(0), NodeId::new(7)], vec![1.0, 0.5]),
+                &back_map,
+            ),
+            Err(DistanceCentralityError::UnknownNode { node: 7, .. })
+        ));
+        assert!(matches!(
+            remap_distance_scores(
+                "harmonic",
+                &centrality(vec![NodeId::new(0), NodeId::new(0)], vec![1.0, 0.5]),
+                &back_map,
+            ),
+            Err(DistanceCentralityError::DuplicateNode { node: 0, .. })
+        ));
     }
 
     proptest! {
@@ -153,12 +312,30 @@ mod tests {
                 .collect();
 
             prop_assert_eq!(first_back_map.as_slice(), forward.node_indices().collect::<Vec<_>>());
-            prop_assert_eq!(repeated_back_map, first_back_map);
+            prop_assert_eq!(&repeated_back_map, &first_back_map);
             prop_assert_eq!(permuted_back_map.as_slice(), reversed.node_indices().collect::<Vec<_>>());
             prop_assert_eq!(&first, &repeated);
             prop_assert_eq!(&first, &permuted);
             prop_assert_eq!(projection_edges(&first), expected_edges);
             prop_assert!(first.is_well_formed());
+
+            for metric in [DistanceCentrality::Harmonic, DistanceCentrality::Closeness] {
+                let mapped = distance_centrality(&forward, metric, CentralityBudget::default())
+                    .expect("generated graph fits the default traversal budget");
+                let direct = match metric {
+                    DistanceCentrality::Harmonic => {
+                        libcpg::harmonic_centrality(&first, CentralityBudget::default())
+                    }
+                    DistanceCentrality::Closeness => {
+                        libcpg::closeness_centrality(&first, CentralityBudget::default())
+                    }
+                }
+                .expect("generated projection fits the default traversal budget");
+                prop_assert_eq!(mapped.len(), node_count);
+                for (dense, &node) in first_back_map.iter().enumerate() {
+                    prop_assert_eq!(mapped[&node], direct.scores[dense]);
+                }
+            }
         }
     }
 }

@@ -235,7 +235,18 @@ async fn analyze_project(
         std::collections::HashMap::new()
     };
     let harmonic = if n_nodes <= DENSE_CENTRALITY_MAX_NODES {
-        graph.harmonic()
+        match graph.harmonic() {
+            Ok(scores) => scores,
+            Err(error) => {
+                warn!(
+                    project = %project_name,
+                    nodes = n_nodes,
+                    %error,
+                    "Call-graph: libcpg harmonic centrality unavailable"
+                );
+                std::collections::HashMap::new()
+            }
+        }
     } else {
         std::collections::HashMap::new()
     };

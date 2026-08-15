@@ -406,116 +406,6 @@ pub fn katz_centrality<N, E: EdgeCost>(
 }
 
 // ============================================================================
-// 2.7 Harmonic centrality (Marchiori-Latora 2000)
-// ============================================================================
-
-pub fn harmonic_centrality<N, E>(graph: &DiGraph<N, E>) -> HashMap<NodeIndex, f64> {
-    let n = graph.node_count();
-    if n == 0 {
-        return HashMap::new();
-    }
-    let nodes: Vec<NodeIndex> = graph.node_indices().collect();
-    let mut adj: HashMap<NodeIndex, Vec<NodeIndex>> = HashMap::with_capacity(n);
-    for ni in &nodes {
-        adj.entry(*ni).or_default();
-    }
-    for e in graph.edge_references() {
-        adj.entry(e.source()).or_default().push(e.target());
-        adj.entry(e.target()).or_default().push(e.source());
-    }
-
-    let mut out: HashMap<NodeIndex, f64> = HashMap::with_capacity(n);
-
-    for &source in &nodes {
-        // BFS unweighted distance
-        let mut dist: HashMap<NodeIndex, i64> = HashMap::new();
-        for &v in &nodes {
-            dist.insert(v, -1);
-        }
-        dist.insert(source, 0);
-        let mut q: VecDeque<NodeIndex> = VecDeque::new();
-        q.push_back(source);
-        while let Some(v) = q.pop_front() {
-            for &w in adj.get(&v).map(|x| x.as_slice()).unwrap_or(&[]) {
-                if dist[&w] < 0 {
-                    dist.insert(w, dist[&v] + 1);
-                    q.push_back(w);
-                }
-            }
-        }
-        let mut sum: f64 = 0.0;
-        for &v in &nodes {
-            if v != source && dist[&v] > 0 {
-                sum += 1.0 / dist[&v] as f64;
-            }
-        }
-        out.insert(source, sum / (n as f64 - 1.0).max(1.0));
-    }
-    out
-}
-
-// ============================================================================
-// 2.7b Closeness centrality (Bavelas 1950 / Sabidussi 1966) with the
-// Wasserman-Faust (1994) disconnected-graph normalization.
-// ============================================================================
-
-/// Closeness centrality over the undirected projection. For each node v with
-/// `r` other reachable nodes and shortest-path sum `S`, returns the
-/// Wasserman-Faust value `(r / (n-1)) * (r / S)` — the standard `r/S` closeness
-/// scaled by the reachable fraction so nodes in small components don't score
-/// spuriously high. Nodes that reach nothing get 0.
-pub fn closeness_centrality<N, E>(graph: &DiGraph<N, E>) -> HashMap<NodeIndex, f64> {
-    let n = graph.node_count();
-    if n == 0 {
-        return HashMap::new();
-    }
-    let nodes: Vec<NodeIndex> = graph.node_indices().collect();
-    let mut adj: HashMap<NodeIndex, Vec<NodeIndex>> = HashMap::with_capacity(n);
-    for ni in &nodes {
-        adj.entry(*ni).or_default();
-    }
-    for e in graph.edge_references() {
-        adj.entry(e.source()).or_default().push(e.target());
-        adj.entry(e.target()).or_default().push(e.source());
-    }
-
-    let mut out: HashMap<NodeIndex, f64> = HashMap::with_capacity(n);
-    let denom = (n as f64 - 1.0).max(1.0);
-    for &source in &nodes {
-        let mut dist: HashMap<NodeIndex, i64> = HashMap::with_capacity(n);
-        for &v in &nodes {
-            dist.insert(v, -1);
-        }
-        dist.insert(source, 0);
-        let mut q: VecDeque<NodeIndex> = VecDeque::new();
-        q.push_back(source);
-        while let Some(v) = q.pop_front() {
-            for &w in adj.get(&v).map(|x| x.as_slice()).unwrap_or(&[]) {
-                if dist[&w] < 0 {
-                    dist.insert(w, dist[&v] + 1);
-                    q.push_back(w);
-                }
-            }
-        }
-        let mut reachable = 0.0_f64;
-        let mut sum_d = 0.0_f64;
-        for &v in &nodes {
-            if v != source && dist[&v] > 0 {
-                reachable += 1.0;
-                sum_d += dist[&v] as f64;
-            }
-        }
-        let c = if sum_d > 0.0 {
-            (reachable / denom) * (reachable / sum_d)
-        } else {
-            0.0
-        };
-        out.insert(source, c);
-    }
-    out
-}
-
-// ============================================================================
 // 2.7c Reverse PageRank / SinkRank (Berkhin 2005) — PageRank on the transpose.
 // ============================================================================
 
@@ -1097,16 +987,6 @@ mod tests {
     }
 
     #[test]
-    fn harmonic_centrality_endpoints_smaller_than_middle() {
-        let g = build_chain(5);
-        let h = harmonic_centrality(&g);
-        let nodes: Vec<NodeIndex> = g.node_indices().collect();
-        let endpoint = h[&nodes[0]];
-        let middle = h[&nodes[2]];
-        assert!(middle >= endpoint);
-    }
-
-    #[test]
     fn burt_constraint_isolated_node_is_zero() {
         let mut g: DiGraph<FileNode, EdgeWeight> = DiGraph::new();
         let n = g.add_node(fnode(1, "a"));
@@ -1131,20 +1011,6 @@ mod tests {
         let r = modularity_attack(&g, &nodes, 5);
         assert_eq!(r.trace.len(), 5);
         assert_eq!(r.trace.last().expect("last").largest_component, 0);
-    }
-
-    #[test]
-    fn closeness_centrality_middle_ge_endpoints() {
-        // On a path, the middle node is closer to all others than an endpoint.
-        let g = build_chain(5);
-        let c = closeness_centrality(&g);
-        let nodes: Vec<NodeIndex> = g.node_indices().collect();
-        assert!(
-            c[&nodes[2]] >= c[&nodes[0]],
-            "middle closeness {} should be ≥ endpoint {}",
-            c[&nodes[2]],
-            c[&nodes[0]]
-        );
     }
 
     #[test]

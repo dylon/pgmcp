@@ -133,6 +133,7 @@ mod oracle_engineering_scorecard;
 mod oracle_experiment_list;
 mod oracle_experiment_render_ledger;
 mod oracle_experiment_search;
+mod oracle_extended_distance_centrality;
 mod oracle_find_coupled_files;
 mod oracle_find_misplaced_code;
 mod oracle_find_orphans;

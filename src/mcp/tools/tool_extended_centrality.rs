@@ -15,11 +15,9 @@ use std::sync::atomic::Ordering;
 
 use crate::context::SystemContext;
 use crate::db::queries;
-use crate::graph::algorithms_ext::{
-    closeness_centrality, eigenvector_centrality, harmonic_centrality, katz_centrality,
-    reverse_pagerank,
-};
+use crate::graph::algorithms_ext::{eigenvector_centrality, katz_centrality, reverse_pagerank};
 use crate::graph::call_graph::{CallGraph, FunctionNode, RawCallEdge};
+use crate::graph::libcpg_adapter::{DistanceCentrality, distance_centrality};
 use crate::graph::types::EdgeCost;
 use crate::mcp::server::ExtendedCentralityParams;
 use crate::mcp::tools::fix_helpers::load_import_graph;
@@ -40,15 +38,19 @@ fn compute_metric<N, E: EdgeCost>(
     metric: &str,
     alpha: f64,
     beta: f64,
-) -> HashMap<NodeIndex, f64> {
-    match metric {
+) -> Result<HashMap<NodeIndex, f64>, McpError> {
+    let distance = |metric| {
+        distance_centrality(graph, metric, libcpg::CentralityBudget::default())
+            .map_err(|error| McpError::internal_error(error.to_string(), None))
+    };
+    Ok(match metric {
         "eigenvector" => eigenvector_centrality(graph, 100, 1e-6),
         "katz" => katz_centrality(graph, alpha, beta, 100, 1e-6),
-        "harmonic" => harmonic_centrality(graph),
-        "closeness" => closeness_centrality(graph),
+        "harmonic" => return distance(DistanceCentrality::Harmonic),
+        "closeness" => return distance(DistanceCentrality::Closeness),
         "reverse_pagerank" => reverse_pagerank(graph, 0.85, 100, 1e-6),
         _ => HashMap::new(),
-    }
+    })
 }
 
 pub async fn tool_extended_centrality(
@@ -113,7 +115,7 @@ pub async fn tool_extended_centrality(
                 })
                 .collect();
             let cg = CallGraph::build(nodes, edges);
-            let scores = compute_metric(&cg.graph, metric, alpha, beta);
+            let scores = compute_metric(&cg.graph, metric, alpha, beta)?;
             scores
                 .iter()
                 .filter_map(|(ni, &s)| {
@@ -125,7 +127,7 @@ pub async fn tool_extended_centrality(
         }
         "file" => {
             let bundle = load_import_graph(ctx, project_id).await?;
-            let scores = compute_metric(&bundle.graph.graph, metric, alpha, beta);
+            let scores = compute_metric(&bundle.graph.graph, metric, alpha, beta)?;
             scores
                 .iter()
                 .filter_map(|(ni, &s)| {
@@ -148,7 +150,12 @@ pub async fn tool_extended_centrality(
         }
     };
 
-    entries.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    entries.sort_by(|a, b| {
+        b.2.partial_cmp(&a.2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     entries.truncate(limit);
 
     let results: Vec<_> = entries
@@ -173,4 +180,31 @@ pub async fn tool_extended_centrality(
             _ => "",
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distance_metrics_route_through_libcpg_on_a_disconnected_path() {
+        let mut graph = DiGraph::<(), ()>::new();
+        let nodes: Vec<_> = (0..4).map(|_| graph.add_node(())).collect();
+        graph.add_edge(nodes[0], nodes[1], ());
+        graph.add_edge(nodes[1], nodes[2], ());
+
+        let harmonic =
+            compute_metric(&graph, "harmonic", 0.1, 1.0).expect("small harmonic traversal");
+        assert_eq!(harmonic[&nodes[0]], 0.5);
+        assert_eq!(harmonic[&nodes[1]], 2.0 / 3.0);
+        assert_eq!(harmonic[&nodes[2]], 0.5);
+        assert_eq!(harmonic[&nodes[3]], 0.0);
+
+        let closeness =
+            compute_metric(&graph, "closeness", 0.1, 1.0).expect("small closeness traversal");
+        assert_eq!(closeness[&nodes[0]], 4.0 / 9.0);
+        assert_eq!(closeness[&nodes[1]], 2.0 / 3.0);
+        assert_eq!(closeness[&nodes[2]], 4.0 / 9.0);
+        assert_eq!(closeness[&nodes[3]], 0.0);
+    }
 }

@@ -19,7 +19,9 @@ use std::sync::Arc;
 use libcpg::analysis::k_core_decomposition;
 use petgraph::graph::{DiGraph, NodeIndex};
 
-use crate::graph::libcpg_adapter::to_projection;
+use crate::graph::libcpg_adapter::{
+    DistanceCentrality, DistanceCentralityError, distance_centrality, to_projection,
+};
 use crate::graph::types::EdgeCost;
 use crate::work_pool::pool::WorkPool;
 
@@ -227,9 +229,16 @@ impl CallGraph {
     }
 
     /// Harmonic centrality over the call graph, keyed by `symbol_id`.
-    pub fn harmonic(&self) -> HashMap<i64, f64> {
-        let h = crate::graph::algorithms_ext::harmonic_centrality(&self.graph);
-        self.remap(&h)
+    ///
+    /// Returns an explicit error if libcpg's default all-sources traversal
+    /// budget is exceeded.
+    pub fn harmonic(&self) -> Result<HashMap<i64, f64>, DistanceCentralityError> {
+        let scores = distance_centrality(
+            &self.graph,
+            DistanceCentrality::Harmonic,
+            libcpg::CentralityBudget::default(),
+        )?;
+        Ok(self.remap(&scores))
     }
 }
 
@@ -394,7 +403,7 @@ mod tests {
 
         // k-core + harmonic: symbol_id-keyed, cover every node.
         assert_eq!(g.kcore().len(), 3);
-        assert_eq!(g.harmonic().len(), 3);
+        assert_eq!(g.harmonic().expect("small call graph").len(), 3);
 
         // Sequential Brandes betweenness: non-negative for every node.
         for (&sym, &v) in &g.betweenness(None) {
