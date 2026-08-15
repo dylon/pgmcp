@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use libcpg::{
-    AnalysisError, CentralityBudget, CentralityScores, NodeId, Spectral as LibcpgSpectral,
-    SpectralOptions,
+    AnalysisError, CentralityBudget, CentralityScores, EdgeCentralityScores, NodeId,
+    Spectral as LibcpgSpectral, SpectralOptions,
     analysis::{GraphProjection, ProjectionKind},
 };
 use petgraph::{
@@ -17,6 +17,77 @@ use petgraph::{
     visit::EdgeRef,
 };
 use thiserror::Error;
+
+/// Libcpg edge-betweenness scores remapped to pgmcp's petgraph indices.
+///
+/// Each edge is undirected and stored in ascending [`NodeIndex`] order. The
+/// vector itself is sorted by that canonical edge key, while callers may rank
+/// a copy by score for presentation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedEdgeCentrality {
+    /// Canonical petgraph edge keys paired with their Brandes scores.
+    pub scores: Vec<((NodeIndex, NodeIndex), f64)>,
+    /// Number of all-source shortest-path traversals completed.
+    pub iterations: usize,
+    /// Whether the bounded traversal completed.
+    pub converged: bool,
+}
+
+/// Failure at the petgraph-to-libcpg edge-betweenness boundary.
+#[derive(Debug, Error)]
+pub enum EdgeBetweennessError {
+    /// Libcpg rejected the projection or its modeled-work budget.
+    #[error("libcpg edge-betweenness analysis failed: {source}")]
+    Analysis {
+        /// Structured libcpg failure.
+        #[source]
+        source: AnalysisError,
+    },
+    /// Libcpg returned edge and score vectors of different lengths.
+    #[error(
+        "libcpg edge-betweenness analysis returned misaligned vectors: edges={edges}, scores={scores}"
+    )]
+    Misaligned {
+        /// Number of canonical edges returned by libcpg.
+        edges: usize,
+        /// Number of scores returned by libcpg.
+        scores: usize,
+    },
+    /// Libcpg returned a stable identifier outside the dense adapter domain.
+    #[error("libcpg edge-betweenness analysis returned unknown dense {role} node {node}")]
+    UnknownNode {
+        /// Endpoint role in the malformed edge.
+        role: &'static str,
+        /// Unknown dense identifier.
+        node: u32,
+    },
+    /// Libcpg returned a self-loop even though self-loops are analytically inert.
+    #[error("libcpg edge-betweenness analysis returned self-loop at dense node {node}")]
+    SelfLoop {
+        /// Dense self-loop endpoint.
+        node: u32,
+    },
+    /// Libcpg returned the same undirected edge more than once.
+    #[error("libcpg edge-betweenness analysis returned duplicate dense edge ({left}, {right})")]
+    DuplicateEdge {
+        /// First dense endpoint as returned by libcpg.
+        left: u32,
+        /// Second dense endpoint as returned by libcpg.
+        right: u32,
+    },
+    /// Libcpg returned a score that cannot be ranked or serialized reliably.
+    #[error(
+        "libcpg edge-betweenness analysis returned non-finite score {score} for dense edge ({left}, {right})"
+    )]
+    NonFiniteScore {
+        /// First dense endpoint as returned by libcpg.
+        left: u32,
+        /// Second dense endpoint as returned by libcpg.
+        right: u32,
+        /// Non-finite score.
+        score: f64,
+    },
+}
 
 /// Libcpg spectral result remapped to pgmcp's petgraph indices.
 #[derive(Debug, Clone, PartialEq)]
@@ -300,6 +371,86 @@ pub fn spectral_analysis<N, E>(
         .transpose()
 }
 
+/// Computes undirected edge betweenness with libcpg and remaps every edge.
+///
+/// Edge direction, numeric weights, reciprocal duplicates, parallel edges,
+/// and self-loops are intentionally forgotten by libcpg. For each unordered
+/// endpoint pair, the score accumulates the fraction of its shortest paths that
+/// use the corresponding simple edge. [`CentralityBudget`] bounds modeled
+/// adjacency visits so an MCP request fails explicitly instead of monopolizing
+/// the server.
+pub fn edge_betweenness<N, E>(
+    graph: &DiGraph<N, E>,
+    budget: CentralityBudget,
+) -> Result<ProjectedEdgeCentrality, EdgeBetweennessError> {
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let centrality = libcpg::edge_betweenness(&projection, budget)
+        .map_err(|source| EdgeBetweennessError::Analysis { source })?;
+    remap_edge_centrality(&centrality, &back_map)
+}
+
+fn remap_edge_centrality(
+    centrality: &EdgeCentralityScores,
+    back_map: &[NodeIndex],
+) -> Result<ProjectedEdgeCentrality, EdgeBetweennessError> {
+    if centrality.edges.len() != centrality.scores.len() {
+        return Err(EdgeBetweennessError::Misaligned {
+            edges: centrality.edges.len(),
+            scores: centrality.scores.len(),
+        });
+    }
+    let remap = |node: NodeId, role| {
+        back_map
+            .get(node.as_u32() as usize)
+            .copied()
+            .ok_or(EdgeBetweennessError::UnknownNode {
+                role,
+                node: node.as_u32(),
+            })
+    };
+    let mut seen = HashSet::with_capacity(centrality.edges.len());
+    let mut scores = Vec::with_capacity(centrality.edges.len());
+    for ((left, right), score) in centrality
+        .edges
+        .iter()
+        .copied()
+        .zip(centrality.scores.iter().copied())
+    {
+        let mapped_left = remap(left, "left")?;
+        let mapped_right = remap(right, "right")?;
+        if mapped_left == mapped_right {
+            return Err(EdgeBetweennessError::SelfLoop {
+                node: left.as_u32(),
+            });
+        }
+        let edge = if mapped_left.index() < mapped_right.index() {
+            (mapped_left, mapped_right)
+        } else {
+            (mapped_right, mapped_left)
+        };
+        if !seen.insert(edge) {
+            return Err(EdgeBetweennessError::DuplicateEdge {
+                left: left.as_u32(),
+                right: right.as_u32(),
+            });
+        }
+        if !score.is_finite() {
+            return Err(EdgeBetweennessError::NonFiniteScore {
+                left: left.as_u32(),
+                right: right.as_u32(),
+                score,
+            });
+        }
+        scores.push((edge, score));
+    }
+    scores.sort_by_key(|&((left, right), _)| (left.index(), right.index()));
+    Ok(ProjectedEdgeCentrality {
+        scores,
+        iterations: centrality.iterations,
+        converged: centrality.converged,
+    })
+}
+
 fn remap_spectral(
     spectral: &LibcpgSpectral,
     back_map: &[NodeIndex],
@@ -482,6 +633,15 @@ mod tests {
             nodes,
             scores,
             iterations: 1,
+            converged: true,
+        }
+    }
+
+    fn edge_centrality(edges: Vec<(NodeId, NodeId)>, scores: Vec<f64>) -> EdgeCentralityScores {
+        EdgeCentralityScores {
+            edges,
+            scores,
+            iterations: 2,
             converged: true,
         }
     }
@@ -681,6 +841,84 @@ mod tests {
                 component: -0.5,
                 partition: true,
             })
+        ));
+    }
+
+    #[test]
+    fn edge_betweenness_adapter_preserves_path_closed_form_and_canonical_edges() {
+        let mut graph = DiGraph::<&str, ()>::new();
+        let nodes: Vec<_> = (0..4).map(|_| graph.add_node("path")).collect();
+        for pair in nodes.windows(2) {
+            graph.add_edge(pair[0], pair[1], ());
+        }
+
+        let result = edge_betweenness(&graph, CentralityBudget::default())
+            .expect("four-node path is within the default work budget");
+        assert_eq!(
+            result.scores,
+            vec![
+                ((nodes[0], nodes[1]), 3.0),
+                ((nodes[1], nodes[2]), 4.0),
+                ((nodes[2], nodes[3]), 3.0),
+            ]
+        );
+        assert_eq!(result.iterations, 4);
+        assert!(result.converged);
+    }
+
+    #[test]
+    fn edge_betweenness_remapping_rejects_every_malformed_result_shape() {
+        let back_map = [NodeIndex::new(8), NodeIndex::new(3), NodeIndex::new(5)];
+        assert!(matches!(
+            remap_edge_centrality(
+                &edge_centrality(vec![(NodeId::new(0), NodeId::new(1))], vec![]),
+                &back_map,
+            ),
+            Err(EdgeBetweennessError::Misaligned {
+                edges: 1,
+                scores: 0,
+            })
+        ));
+        assert!(matches!(
+            remap_edge_centrality(
+                &edge_centrality(vec![(NodeId::new(0), NodeId::new(7))], vec![1.0]),
+                &back_map,
+            ),
+            Err(EdgeBetweennessError::UnknownNode {
+                role: "right",
+                node: 7,
+            })
+        ));
+        assert!(matches!(
+            remap_edge_centrality(
+                &edge_centrality(vec![(NodeId::new(1), NodeId::new(1))], vec![1.0]),
+                &back_map,
+            ),
+            Err(EdgeBetweennessError::SelfLoop { node: 1 })
+        ));
+        assert!(matches!(
+            remap_edge_centrality(
+                &edge_centrality(
+                    vec![
+                        (NodeId::new(0), NodeId::new(1)),
+                        (NodeId::new(1), NodeId::new(0)),
+                    ],
+                    vec![1.0, 1.0],
+                ),
+                &back_map,
+            ),
+            Err(EdgeBetweennessError::DuplicateEdge { left: 1, right: 0 })
+        ));
+        assert!(matches!(
+            remap_edge_centrality(
+                &edge_centrality(
+                    vec![(NodeId::new(0), NodeId::new(2))],
+                    vec![f64::NAN],
+                ),
+                &back_map,
+            ),
+            Err(EdgeBetweennessError::NonFiniteScore { left: 0, right: 2, score })
+                if score.is_nan()
         ));
     }
 
@@ -910,6 +1148,55 @@ mod tests {
                 .transpose()
                 .expect("libcpg returns aligned identifiers");
             prop_assert_eq!(actual, direct);
+        }
+
+        #[test]
+        fn edge_betweenness_adapter_matches_libcpg_and_is_edge_order_deterministic(
+            node_count in 0usize..24,
+            edge_specs in vec((0usize..24, 0usize..24), 0..96),
+        ) {
+            let canonical: BTreeSet<_> = if node_count == 0 {
+                BTreeSet::new()
+            } else {
+                edge_specs
+                    .into_iter()
+                    .map(|(source, target)| (source % node_count, target % node_count))
+                    .collect()
+            };
+            let build = |reverse: bool| {
+                let mut graph = DiGraph::<usize, ()>::new();
+                let nodes: Vec<_> =
+                    (0..node_count).map(|node| graph.add_node(node)).collect();
+                let edges: Vec<_> = canonical.iter().copied().collect();
+                let ordered: Box<dyn Iterator<Item = _>> = if reverse {
+                    Box::new(edges.into_iter().rev())
+                } else {
+                    Box::new(edges.into_iter())
+                };
+                for (source, target) in ordered {
+                    graph.add_edge(nodes[source], nodes[target], ());
+                }
+                graph
+            };
+            let forward = build(false);
+            let permuted = build(true);
+            let budget = CentralityBudget::default();
+
+            let actual = edge_betweenness(&forward, budget)
+                .expect("generated graph is within the default work budget");
+            let repeated = edge_betweenness(&forward, budget)
+                .expect("repeated generated edge-betweenness analysis");
+            let reordered = edge_betweenness(&permuted, budget)
+                .expect("edge-permuted generated edge-betweenness analysis");
+            prop_assert_eq!(&actual, &repeated);
+            prop_assert_eq!(&actual, &reordered);
+
+            let (projection, back_map) = to_projection(&forward, |_| 1.0);
+            let direct = libcpg::edge_betweenness(&projection, budget)
+                .expect("generated projection is within the default work budget");
+            let expected = remap_edge_centrality(&direct, &back_map)
+                .expect("libcpg returns canonical in-domain edges");
+            prop_assert_eq!(actual, expected);
         }
     }
 }

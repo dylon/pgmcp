@@ -1,6 +1,8 @@
-//! `tool_edge_betweenness` — Brandes edge variant (SOTA Phase 2.4, Girvan-Newman 2002).
-
-#![allow(unused_imports)]
+//! `tool_edge_betweenness` — the
+//! [Brandes edge-betweenness algorithm](https://doi.org/10.1080/0022250X.2001.9990249)
+//! used by the
+//! [Girvan–Newman community method](https://doi.org/10.1073/pnas.122653799)
+//! (state-of-the-art graph-analysis roadmap, Phase 2.4).
 
 use rmcp::ErrorData as McpError;
 use rmcp::model::CallToolResult;
@@ -8,7 +10,7 @@ use serde_json::json;
 use std::sync::atomic::Ordering;
 
 use crate::context::SystemContext;
-use crate::graph::algorithms_ext::edge_betweenness;
+use crate::graph::libcpg_adapter::edge_betweenness;
 use crate::mcp::server::EdgeBetweennessParams;
 use crate::mcp::tools::fix_helpers::load_import_graph;
 use crate::mcp::tools::sota_helpers::{json_result, project_id_or_err};
@@ -24,16 +26,22 @@ pub async fn tool_edge_betweenness(
 
     let limit = params.limit.unwrap_or(50);
 
-    let scores = edge_betweenness(&bundle.graph.graph);
+    let scores = edge_betweenness(&bundle.graph.graph, libcpg::CentralityBudget::default())
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
     let mut rows: Vec<(String, String, f64)> = scores
+        .scores
         .iter()
-        .filter_map(|(&(a, b), &v)| {
+        .filter_map(|&((a, b), v)| {
             let an = bundle.graph.graph.node_weight(a)?;
             let bn = bundle.graph.graph.node_weight(b)?;
             Some((an.relative_path.clone(), bn.relative_path.clone(), v))
         })
         .collect();
-    rows.sort_by(|x, y| y.2.partial_cmp(&x.2).unwrap_or(std::cmp::Ordering::Equal));
+    rows.sort_by(|x, y| {
+        y.2.total_cmp(&x.2)
+            .then_with(|| x.0.cmp(&y.0))
+            .then_with(|| x.1.cmp(&y.1))
+    });
     rows.truncate(limit.max(0) as usize);
     let edges: Vec<_> = rows
         .iter()
@@ -70,6 +78,6 @@ pub async fn tool_edge_betweenness(
         "effect_breakdown": effect_breakdown,
         "project": params.project,
         "edges": edges,
-        "guidance": "Edge betweenness counts how many shortest paths route across each edge. Highest-rank edges are bottlenecks — removing them disconnects the graph or doubles path length."
+        "guidance": "Edge betweenness sums, over every endpoint pair, the fraction of its shortest paths routed across each edge. Highest-rank edges are bottlenecks — removing them disconnects the graph or lengthens many routes."
     }))
 }

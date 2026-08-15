@@ -130,6 +130,7 @@ mod oracle_discover_topics;
 mod oracle_doc_code_drift;
 mod oracle_doc_coverage_gaps;
 mod oracle_dominator_tree;
+mod oracle_edge_betweenness;
 mod oracle_engineering_scorecard;
 mod oracle_experiment_list;
 mod oracle_experiment_render_ledger;
