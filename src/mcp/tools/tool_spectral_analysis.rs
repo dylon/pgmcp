@@ -16,8 +16,7 @@ use rmcp::model::CallToolResult;
 use serde_json::json;
 
 use crate::context::SystemContext;
-use crate::graph::libcpg_adapter::structural_clone_classes;
-use crate::graph::spectral::algebraic_connectivity;
+use crate::graph::libcpg_adapter::{spectral_analysis, structural_clone_classes};
 use crate::mcp::server::SpectralAnalysisParams;
 use crate::mcp::tools::graph_scope::load_scoped_graph;
 use crate::mcp::tools::sota_helpers::{json_result, project_id_or_err};
@@ -49,36 +48,38 @@ pub async fn tool_spectral_analysis(
 
     // Spectral bisection (gated on node count).
     let spectral = if n <= MAX_SPECTRAL_NODES {
-        algebraic_connectivity(&g).map(|s| {
-            let (mut side_a, mut side_b) = (Vec::new(), Vec::new());
-            for (i, &val) in s.fiedler.iter().enumerate() {
-                let label = g
-                    .node_weight(petgraph::graph::NodeIndex::new(i))
-                    .map(|m| m.label.clone())
-                    .unwrap_or_default();
-                if val >= 0.0 {
-                    side_a.push(label);
-                } else {
-                    side_b.push(label);
+        spectral_analysis(&g, &libcpg::SpectralOptions::default())
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .map(|s| {
+                let (mut side_a, mut side_b) = (Vec::new(), Vec::new());
+                for &(node, val) in &s.fiedler {
+                    let label = g
+                        .node_weight(node)
+                        .map(|m| m.label.clone())
+                        .unwrap_or_default();
+                    if val >= 0.0 {
+                        side_a.push(label);
+                    } else {
+                        side_b.push(label);
+                    }
                 }
-            }
-            let band = if s.algebraic_connectivity < 1e-6 {
-                "disconnected (λ₂≈0)"
-            } else if s.algebraic_connectivity < 0.1 {
-                "near-bottleneck (weak global seam)"
-            } else {
-                "robustly connected"
-            };
-            json!({
-                "algebraic_connectivity": format!("{:.4}", s.algebraic_connectivity),
-                "band": band,
-                "converged": s.converged,
-                "bisection_size_a": side_a.len(),
-                "bisection_size_b": side_b.len(),
-                "bisection_a_sample": side_a.into_iter().take(limit).collect::<Vec<_>>(),
-                "bisection_b_sample": side_b.into_iter().take(limit).collect::<Vec<_>>(),
+                let band = if s.algebraic_connectivity < 1e-6 {
+                    "disconnected (λ₂≈0)"
+                } else if s.algebraic_connectivity < 0.1 {
+                    "near-bottleneck (weak global seam)"
+                } else {
+                    "robustly connected"
+                };
+                json!({
+                    "algebraic_connectivity": format!("{:.4}", s.algebraic_connectivity),
+                    "band": band,
+                    "converged": s.converged,
+                    "bisection_size_a": side_a.len(),
+                    "bisection_size_b": side_b.len(),
+                    "bisection_a_sample": side_a.into_iter().take(limit).collect::<Vec<_>>(),
+                    "bisection_b_sample": side_b.into_iter().take(limit).collect::<Vec<_>>(),
+                })
             })
-        })
     } else {
         None
     };

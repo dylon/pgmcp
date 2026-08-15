@@ -8,7 +8,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use libcpg::{
-    AnalysisError, CentralityBudget, CentralityScores, NodeId,
+    AnalysisError, CentralityBudget, CentralityScores, NodeId, Spectral as LibcpgSpectral,
+    SpectralOptions,
     analysis::{GraphProjection, ProjectionKind},
 };
 use petgraph::{
@@ -16,6 +17,67 @@ use petgraph::{
     visit::EdgeRef,
 };
 use thiserror::Error;
+
+/// Libcpg spectral result remapped to pgmcp's petgraph indices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedSpectral {
+    /// Second-smallest eigenvalue of the combinatorial Laplacian.
+    pub algebraic_connectivity: f64,
+    /// Canonical Fiedler components paired with their petgraph nodes.
+    pub fiedler: Vec<(NodeIndex, f64)>,
+    /// Whether libcpg met the requested eigenpair tolerance.
+    pub converged: bool,
+}
+
+/// Failure at the petgraph-to-libcpg spectral-analysis boundary.
+#[derive(Debug, Error)]
+pub enum SpectralAnalysisError {
+    /// Libcpg rejected the projection or iteration options.
+    #[error("libcpg spectral analysis failed: {source}")]
+    Analysis {
+        /// Structured libcpg failure.
+        #[source]
+        source: AnalysisError,
+    },
+    /// Libcpg returned vectors that do not cover the projected graph exactly.
+    #[error(
+        "libcpg spectral analysis returned misaligned vectors: projected={projected}, nodes={nodes}, fiedler={fiedler}, partition={partition}"
+    )]
+    Misaligned {
+        /// Number of projected petgraph nodes.
+        projected: usize,
+        /// Number of stable identifiers returned by libcpg.
+        nodes: usize,
+        /// Number of Fiedler components returned by libcpg.
+        fiedler: usize,
+        /// Number of partition entries returned by libcpg.
+        partition: usize,
+    },
+    /// Libcpg returned a stable identifier outside the dense adapter domain.
+    #[error("libcpg spectral analysis returned unknown dense node {node}")]
+    UnknownNode {
+        /// Unknown dense identifier.
+        node: u32,
+    },
+    /// Libcpg returned the same stable identifier more than once.
+    #[error("libcpg spectral analysis returned duplicate dense node {node}")]
+    DuplicateNode {
+        /// Repeated dense identifier.
+        node: u32,
+    },
+    /// Libcpg returned a partition entry that disagrees with its Fiedler sign.
+    #[error(
+        "libcpg spectral analysis returned inconsistent partition for dense node {node}: component={component}, partition={partition}"
+    )]
+    InconsistentPartition {
+        /// Dense identifier whose aligned values disagree.
+        node: u32,
+        /// Returned Fiedler component.
+        component: f64,
+        /// Returned sign-partition entry.
+        partition: bool,
+    },
+}
 
 /// Failure while remapping libcpg structural-clone classes to petgraph nodes.
 #[derive(Debug, Error)]
@@ -219,6 +281,72 @@ pub fn structural_clone_classes<N, E>(
     let (projection, back_map) = to_projection(graph, |_| 1.0);
     let classes = libcpg::structural_clone_classes(&projection, iterations, min_class);
     remap_structural_clone_classes(&classes, &back_map)
+}
+
+/// Computes libcpg algebraic connectivity and remaps its Fiedler vector.
+///
+/// Direction, numeric weights, self-loops, and duplicate undirected topology
+/// are intentionally ignored by libcpg. Graphs with fewer than two nodes
+/// return `Ok(None)`; invalid options and malformed analyses remain typed.
+pub fn spectral_analysis<N, E>(
+    graph: &DiGraph<N, E>,
+    options: &SpectralOptions,
+) -> Result<Option<ProjectedSpectral>, SpectralAnalysisError> {
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    libcpg::try_algebraic_connectivity(&projection, options)
+        .map_err(|source| SpectralAnalysisError::Analysis { source })?
+        .as_ref()
+        .map(|spectral| remap_spectral(spectral, &back_map))
+        .transpose()
+}
+
+fn remap_spectral(
+    spectral: &LibcpgSpectral,
+    back_map: &[NodeIndex],
+) -> Result<ProjectedSpectral, SpectralAnalysisError> {
+    if spectral.nodes.len() != spectral.fiedler.len()
+        || spectral.nodes.len() != spectral.partition.len()
+        || spectral.nodes.len() != back_map.len()
+    {
+        return Err(SpectralAnalysisError::Misaligned {
+            projected: back_map.len(),
+            nodes: spectral.nodes.len(),
+            fiedler: spectral.fiedler.len(),
+            partition: spectral.partition.len(),
+        });
+    }
+    let mut seen = HashSet::with_capacity(back_map.len());
+    let mut fiedler = Vec::with_capacity(back_map.len());
+    for ((&node, &value), &partition) in spectral
+        .nodes
+        .iter()
+        .zip(&spectral.fiedler)
+        .zip(&spectral.partition)
+    {
+        let mapped = back_map.get(node.as_u32() as usize).copied().ok_or(
+            SpectralAnalysisError::UnknownNode {
+                node: node.as_u32(),
+            },
+        )?;
+        if !seen.insert(mapped) {
+            return Err(SpectralAnalysisError::DuplicateNode {
+                node: node.as_u32(),
+            });
+        }
+        if partition != (value >= 0.0) {
+            return Err(SpectralAnalysisError::InconsistentPartition {
+                node: node.as_u32(),
+                component: value,
+                partition,
+            });
+        }
+        fiedler.push((mapped, value));
+    }
+    Ok(ProjectedSpectral {
+        algebraic_connectivity: spectral.algebraic_connectivity,
+        fiedler,
+        converged: spectral.converged,
+    })
 }
 
 fn remap_structural_clone_classes(
@@ -488,6 +616,74 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn spectral_adapter_preserves_closed_form_connectivity_and_fiedler_alignment() {
+        let mut graph = DiGraph::<&str, ()>::new();
+        let nodes: Vec<_> = (0..4).map(|_| graph.add_node("path")).collect();
+        for pair in nodes.windows(2) {
+            graph.add_edge(pair[0], pair[1], ());
+        }
+
+        let spectral = spectral_analysis(&graph, &SpectralOptions::default())
+            .expect("valid projection and options")
+            .expect("four-node path");
+        let expected = 2.0 - 2.0 * (std::f64::consts::PI / 4.0).cos();
+        assert!((spectral.algebraic_connectivity - expected).abs() <= 1.0e-8);
+        assert!(spectral.converged);
+        assert_eq!(
+            spectral
+                .fiedler
+                .iter()
+                .map(|&(node, _)| node)
+                .collect::<Vec<_>>(),
+            nodes
+        );
+        assert!(spectral.fiedler[0].1 * spectral.fiedler[3].1 < 0.0);
+    }
+
+    #[test]
+    fn spectral_remapping_rejects_malformed_identifiers_and_partitions() {
+        let back_map = [NodeIndex::new(8), NodeIndex::new(3)];
+        let mut spectral = LibcpgSpectral {
+            nodes: vec![NodeId::new(0), NodeId::new(1)],
+            algebraic_connectivity: 1.0,
+            fiedler: vec![0.5],
+            partition: vec![true, false],
+            iterations: 2,
+            starts: 2,
+            converged: true,
+            residual_norm: 0.0,
+        };
+        assert!(matches!(
+            remap_spectral(&spectral, &back_map),
+            Err(SpectralAnalysisError::Misaligned { .. })
+        ));
+
+        spectral.fiedler.push(-0.5);
+        spectral.nodes[1] = NodeId::new(7);
+        assert!(matches!(
+            remap_spectral(&spectral, &back_map),
+            Err(SpectralAnalysisError::UnknownNode { node: 7 })
+        ));
+
+        spectral.nodes[1] = NodeId::new(0);
+        assert!(matches!(
+            remap_spectral(&spectral, &back_map),
+            Err(SpectralAnalysisError::DuplicateNode { node: 0 })
+        ));
+
+        spectral.nodes[1] = NodeId::new(1);
+        spectral.partition[1] = true;
+        assert!(matches!(
+            remap_spectral(&spectral, &back_map),
+            Err(SpectralAnalysisError::InconsistentPartition {
+                node: 1,
+                component: -0.5,
+                partition: true,
+            })
+        ));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
 
@@ -608,8 +804,6 @@ mod tests {
                 .expect("libcpg returns in-domain identifiers");
             prop_assert_eq!(actual, expected);
         }
-
-
         #[test]
         fn structural_clone_adapter_matches_libcpg_and_ignores_edge_order(
             node_count in 0usize..32,
@@ -661,6 +855,61 @@ mod tests {
             let expected = remap_structural_clone_classes(&direct, &back_map)
                 .expect("libcpg returns in-domain unique identifiers");
             prop_assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn spectral_adapter_matches_libcpg_and_is_edge_order_deterministic(
+            node_count in 0usize..24,
+            max_iterations in 0usize..40,
+            edge_specs in vec((0usize..24, 0usize..24), 0..96),
+        ) {
+            let canonical: BTreeSet<_> = if node_count == 0 {
+                BTreeSet::new()
+            } else {
+                edge_specs
+                    .into_iter()
+                    .map(|(source, target)| (source % node_count, target % node_count))
+                    .collect()
+            };
+            let build = |reverse: bool| {
+                let mut graph = DiGraph::<usize, ()>::new();
+                let nodes: Vec<_> =
+                    (0..node_count).map(|node| graph.add_node(node)).collect();
+                let edges: Vec<_> = canonical.iter().copied().collect();
+                let ordered: Box<dyn Iterator<Item = _>> = if reverse {
+                    Box::new(edges.into_iter().rev())
+                } else {
+                    Box::new(edges.into_iter())
+                };
+                for (source, target) in ordered {
+                    graph.add_edge(nodes[source], nodes[target], ());
+                }
+                graph
+            };
+            let forward = build(false);
+            let permuted = build(true);
+            let options = SpectralOptions {
+                max_iterations,
+                tolerance: 1.0e-9,
+            };
+
+            let actual = spectral_analysis(&forward, &options)
+                .expect("generated projection and options are valid");
+            let repeated = spectral_analysis(&forward, &options)
+                .expect("repeated generated spectral analysis");
+            let reordered = spectral_analysis(&permuted, &options)
+                .expect("edge-permuted generated spectral analysis");
+            prop_assert_eq!(&actual, &repeated);
+            prop_assert_eq!(&actual, &reordered);
+
+            let (projection, back_map) = to_projection(&forward, |_| 1.0);
+            let direct = libcpg::try_algebraic_connectivity(&projection, &options)
+                .expect("generated libcpg inputs are valid")
+                .as_ref()
+                .map(|spectral| remap_spectral(spectral, &back_map))
+                .transpose()
+                .expect("libcpg returns aligned identifiers");
+            prop_assert_eq!(actual, direct);
         }
     }
 }

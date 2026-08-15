@@ -14,7 +14,6 @@ pub mod pathrank;
 pub mod petri;
 #[allow(dead_code)]
 pub mod ports;
-pub mod spectral;
 pub mod types;
 pub mod workspace_crate_map;
 
