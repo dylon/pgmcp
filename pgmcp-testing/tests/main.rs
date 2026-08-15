@@ -156,6 +156,7 @@ mod oracle_ontology_tools;
 mod oracle_ontology_trie_accel;
 mod oracle_pattern_migration;
 mod oracle_pattern_recommendations;
+mod oracle_personalized_pagerank;
 mod oracle_poincare_linkpred;
 mod oracle_project_topic_profile;
 mod oracle_project_topic_similarity;

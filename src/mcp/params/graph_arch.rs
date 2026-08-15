@@ -324,7 +324,7 @@ pub struct PersonalizedPagerankParams {
     pub project: String,
     #[schemars(description = "Seed file paths (required, ≥1)")]
     pub seed_files: Vec<String>,
-    #[schemars(description = "Damping factor (default: 0.85)")]
+    #[schemars(description = "Finite damping factor in [0, 1] (default: 0.85)")]
     pub damping: Option<f64>,
     #[schemars(description = "Max files to return (default: 50)")]
     pub limit: Option<i32>,

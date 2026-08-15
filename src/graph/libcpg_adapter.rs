@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use libcpg::{
-    AnalysisError, CentralityBudget, CentralityScores, EdgeCentralityScores, NodeId,
-    Spectral as LibcpgSpectral, SpectralOptions,
+    AnalysisError, CentralityBudget, CentralityKind, CentralityScores, EdgeCentralityScores,
+    NodeId, PageRankOptions, Spectral as LibcpgSpectral, SpectralOptions,
     analysis::{GraphProjection, ProjectionKind},
 };
 use petgraph::{
@@ -17,6 +17,94 @@ use petgraph::{
     visit::EdgeRef,
 };
 use thiserror::Error;
+
+/// Libcpg node-centrality scores remapped to pgmcp's petgraph indices.
+///
+/// Scores are aligned with ascending [`NodeIndex`] values so callers can
+/// preserve graph identity while applying their own presentation ranking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedNodeCentrality {
+    /// Petgraph nodes paired with their finite centrality scores.
+    pub scores: Vec<(NodeIndex, f64)>,
+    /// Number of fixed-point iterations completed.
+    pub iterations: usize,
+    /// Whether the configured componentwise tolerance was reached.
+    pub converged: bool,
+}
+
+/// Failure at a petgraph-to-libcpg node-centrality boundary.
+#[derive(Debug, Error)]
+pub enum NodeCentralityError {
+    /// A petgraph seed does not belong to the projected graph.
+    #[error("{analysis} seed node {node} does not belong to the graph")]
+    SeedOutsideGraph {
+        /// Analysis that rejected the seed.
+        analysis: &'static str,
+        /// Petgraph index of the missing seed.
+        node: usize,
+    },
+    /// Libcpg rejected the projection or seed weights.
+    #[error("libcpg {analysis} analysis failed: {source}")]
+    Analysis {
+        /// Analysis that failed.
+        analysis: &'static str,
+        /// Structured libcpg failure.
+        #[source]
+        source: AnalysisError,
+    },
+    /// Libcpg returned a different measure than the adapter requested.
+    #[error(
+        "libcpg {analysis} analysis returned unexpected kind {actual:?}; expected {expected:?}"
+    )]
+    UnexpectedKind {
+        /// Analysis whose output kind was checked.
+        analysis: &'static str,
+        /// Requested centrality kind.
+        expected: CentralityKind,
+        /// Returned centrality kind.
+        actual: CentralityKind,
+    },
+    /// Libcpg returned vectors that do not cover the projection exactly.
+    #[error(
+        "libcpg {analysis} analysis returned misaligned vectors: projected={projected}, nodes={nodes}, scores={scores}"
+    )]
+    Misaligned {
+        /// Analysis whose output was checked.
+        analysis: &'static str,
+        /// Number of projected petgraph nodes.
+        projected: usize,
+        /// Number of stable identifiers returned by libcpg.
+        nodes: usize,
+        /// Number of centrality scores returned by libcpg.
+        scores: usize,
+    },
+    /// Libcpg returned a stable identifier outside the dense adapter domain.
+    #[error("libcpg {analysis} analysis returned unknown dense node {node}")]
+    UnknownNode {
+        /// Analysis whose output was checked.
+        analysis: &'static str,
+        /// Unknown dense identifier.
+        node: u32,
+    },
+    /// Libcpg returned the same stable identifier more than once.
+    #[error("libcpg {analysis} analysis returned duplicate dense node {node}")]
+    DuplicateNode {
+        /// Analysis whose output was checked.
+        analysis: &'static str,
+        /// Repeated dense identifier.
+        node: u32,
+    },
+    /// Libcpg returned a score that cannot be ranked or serialized reliably.
+    #[error("libcpg {analysis} analysis returned non-finite score {score} for dense node {node}")]
+    NonFiniteScore {
+        /// Analysis whose output was checked.
+        analysis: &'static str,
+        /// Dense identifier aligned with the invalid score.
+        node: u32,
+        /// Non-finite score.
+        score: f64,
+    },
+}
 
 /// Libcpg edge-betweenness scores remapped to pgmcp's petgraph indices.
 ///
@@ -389,6 +477,115 @@ pub fn edge_betweenness<N, E>(
     remap_edge_centrality(&centrality, &back_map)
 }
 
+/// Computes personalized PageRank with libcpg and remaps every node score.
+///
+/// The restart weights are sorted by projected identifier before entering
+/// libcpg, making results independent of [`HashMap`] iteration order. Libcpg
+/// L1-normalizes finite nonnegative weights; if every supplied weight is zero,
+/// it assigns uniform restart mass across the distinct seeds. Edge weights are
+/// ignored, while edge direction and dangling-node redistribution are retained.
+pub fn personalized_pagerank<N, E>(
+    graph: &DiGraph<N, E>,
+    seeds: &HashMap<NodeIndex, f64>,
+    options: PageRankOptions,
+) -> Result<ProjectedNodeCentrality, NodeCentralityError> {
+    const ANALYSIS: &str = "personalized_pagerank";
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let dense_by_node: HashMap<_, _> = back_map
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(dense, node)| {
+            (
+                node,
+                NodeId::new(
+                    u32::try_from(dense)
+                        .expect("petgraph node count fits libcpg's dense-ID domain"),
+                ),
+            )
+        })
+        .collect();
+    let mut projected_seeds = seeds
+        .iter()
+        .map(|(&node, &weight)| {
+            dense_by_node
+                .get(&node)
+                .copied()
+                .map(|dense| (dense, weight))
+                .ok_or(NodeCentralityError::SeedOutsideGraph {
+                    analysis: ANALYSIS,
+                    node: node.index(),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    projected_seeds.sort_by_key(|&(node, _)| node.as_u32());
+    let centrality = libcpg::personalized_pagerank(&projection, &projected_seeds, options)
+        .map_err(|source| NodeCentralityError::Analysis {
+            analysis: ANALYSIS,
+            source,
+        })?;
+    remap_node_centrality(
+        ANALYSIS,
+        CentralityKind::PersonalizedPageRank,
+        &centrality,
+        &back_map,
+    )
+}
+
+fn remap_node_centrality(
+    analysis: &'static str,
+    expected: CentralityKind,
+    centrality: &CentralityScores,
+    back_map: &[NodeIndex],
+) -> Result<ProjectedNodeCentrality, NodeCentralityError> {
+    if centrality.kind != expected {
+        return Err(NodeCentralityError::UnexpectedKind {
+            analysis,
+            expected,
+            actual: centrality.kind,
+        });
+    }
+    if centrality.nodes.len() != centrality.scores.len() || centrality.nodes.len() != back_map.len()
+    {
+        return Err(NodeCentralityError::Misaligned {
+            analysis,
+            projected: back_map.len(),
+            nodes: centrality.nodes.len(),
+            scores: centrality.scores.len(),
+        });
+    }
+    let mut seen = HashSet::with_capacity(back_map.len());
+    let mut scores = Vec::with_capacity(back_map.len());
+    for (&node, &score) in centrality.nodes.iter().zip(&centrality.scores) {
+        let mapped = back_map.get(node.as_u32() as usize).copied().ok_or(
+            NodeCentralityError::UnknownNode {
+                analysis,
+                node: node.as_u32(),
+            },
+        )?;
+        if !seen.insert(mapped) {
+            return Err(NodeCentralityError::DuplicateNode {
+                analysis,
+                node: node.as_u32(),
+            });
+        }
+        if !score.is_finite() {
+            return Err(NodeCentralityError::NonFiniteScore {
+                analysis,
+                node: node.as_u32(),
+                score,
+            });
+        }
+        scores.push((mapped, score));
+    }
+    scores.sort_by_key(|&(node, _)| node.index());
+    Ok(ProjectedNodeCentrality {
+        scores,
+        iterations: centrality.iterations,
+        converged: centrality.converged,
+    })
+}
+
 fn remap_edge_centrality(
     centrality: &EdgeCentralityScores,
     back_map: &[NodeIndex],
@@ -640,6 +837,20 @@ mod tests {
     fn edge_centrality(edges: Vec<(NodeId, NodeId)>, scores: Vec<f64>) -> EdgeCentralityScores {
         EdgeCentralityScores {
             edges,
+            scores,
+            iterations: 2,
+            converged: true,
+        }
+    }
+
+    fn node_centrality(
+        kind: CentralityKind,
+        nodes: Vec<NodeId>,
+        scores: Vec<f64>,
+    ) -> CentralityScores {
+        CentralityScores {
+            kind,
+            nodes,
             scores,
             iterations: 2,
             converged: true,
@@ -922,6 +1133,100 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn personalized_pagerank_adapter_preserves_two_cycle_closed_form_and_seed_identity() {
+        let mut graph = DiGraph::<&str, ()>::new();
+        let left = graph.add_node("left");
+        let right = graph.add_node("right");
+        graph.add_edge(left, right, ());
+        graph.add_edge(right, left, ());
+        let seeds = HashMap::from([(left, 1.0)]);
+
+        let result = personalized_pagerank(
+            &graph,
+            &seeds,
+            PageRankOptions {
+                damping: 0.5,
+                max_iterations: 1_000,
+                tolerance: 1.0e-12,
+            },
+        )
+        .expect("two-cycle seed and options are valid");
+        assert!(result.converged);
+        assert!((result.scores[0].1 - 2.0 / 3.0).abs() <= 1.0e-12);
+        assert!((result.scores[1].1 - 1.0 / 3.0).abs() <= 1.0e-12);
+        assert_eq!(result.scores[0].0, left);
+        assert_eq!(result.scores[1].0, right);
+
+        let outside = HashMap::from([(NodeIndex::new(99), 1.0)]);
+        assert!(matches!(
+            personalized_pagerank(&graph, &outside, PageRankOptions::default()),
+            Err(NodeCentralityError::SeedOutsideGraph { node: 99, .. })
+        ));
+        let invalid = HashMap::from([(left, -1.0)]);
+        assert!(matches!(
+            personalized_pagerank(&graph, &invalid, PageRankOptions::default()),
+            Err(NodeCentralityError::Analysis { .. })
+        ));
+    }
+
+    #[test]
+    fn node_centrality_remapping_rejects_every_malformed_result_shape() {
+        const ANALYSIS: &str = "personalized_pagerank";
+        let kind = CentralityKind::PersonalizedPageRank;
+        let back_map = [NodeIndex::new(8), NodeIndex::new(3)];
+        assert!(matches!(
+            remap_node_centrality(
+                ANALYSIS,
+                kind,
+                &node_centrality(CentralityKind::PageRank, vec![], vec![]),
+                &back_map,
+            ),
+            Err(NodeCentralityError::UnexpectedKind { .. })
+        ));
+        assert!(matches!(
+            remap_node_centrality(
+                ANALYSIS,
+                kind,
+                &node_centrality(kind, vec![NodeId::new(0)], vec![1.0]),
+                &back_map,
+            ),
+            Err(NodeCentralityError::Misaligned { .. })
+        ));
+        assert!(matches!(
+            remap_node_centrality(
+                ANALYSIS,
+                kind,
+                &node_centrality(kind, vec![NodeId::new(0), NodeId::new(7)], vec![0.5, 0.5],),
+                &back_map,
+            ),
+            Err(NodeCentralityError::UnknownNode { node: 7, .. })
+        ));
+        assert!(matches!(
+            remap_node_centrality(
+                ANALYSIS,
+                kind,
+                &node_centrality(kind, vec![NodeId::new(0), NodeId::new(0)], vec![0.5, 0.5],),
+                &back_map,
+            ),
+            Err(NodeCentralityError::DuplicateNode { node: 0, .. })
+        ));
+        assert!(matches!(
+            remap_node_centrality(
+                ANALYSIS,
+                kind,
+                &node_centrality(
+                    kind,
+                    vec![NodeId::new(0), NodeId::new(1)],
+                    vec![0.5, f64::INFINITY],
+                ),
+                &back_map,
+            ),
+            Err(NodeCentralityError::NonFiniteScore { node: 1, score, .. })
+                if score.is_infinite()
+        ));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
 
@@ -1196,6 +1501,102 @@ mod tests {
                 .expect("generated projection is within the default work budget");
             let expected = remap_edge_centrality(&direct, &back_map)
                 .expect("libcpg returns canonical in-domain edges");
+            prop_assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn personalized_pagerank_adapter_matches_libcpg_and_is_edge_order_deterministic(
+            node_count in 1usize..24,
+            primary_seed in 0usize..24,
+            seed_specs in vec((0usize..24, 0u16..=1_000), 0..24),
+            damping_millis in 0u16..=1_000,
+            max_iterations in 0usize..40,
+            edge_specs in vec((0usize..24, 0usize..24), 0..96),
+        ) {
+            let canonical: BTreeSet<_> = edge_specs
+                .into_iter()
+                .map(|(source, target)| (source % node_count, target % node_count))
+                .collect();
+            let mut seed_weights: BTreeMap<usize, f64> = seed_specs
+                .into_iter()
+                .map(|(node, weight)| (node % node_count, f64::from(weight)))
+                .collect();
+            seed_weights.insert(primary_seed % node_count, 1.0);
+            let build = |reverse: bool| {
+                let mut graph = DiGraph::<usize, ()>::new();
+                let nodes: Vec<_> =
+                    (0..node_count).map(|node| graph.add_node(node)).collect();
+                let edges: Vec<_> = canonical.iter().copied().collect();
+                let ordered: Box<dyn Iterator<Item = _>> = if reverse {
+                    Box::new(edges.into_iter().rev())
+                } else {
+                    Box::new(edges.into_iter())
+                };
+                for (source, target) in ordered {
+                    graph.add_edge(nodes[source], nodes[target], ());
+                }
+                (graph, nodes)
+            };
+            let (forward, forward_nodes) = build(false);
+            let (permuted, permuted_nodes) = build(true);
+            let seeds: HashMap<_, _> = seed_weights
+                .iter()
+                .map(|(&node, &weight)| (forward_nodes[node], weight))
+                .collect();
+            let permuted_seeds: HashMap<_, _> = seed_weights
+                .iter()
+                .map(|(&node, &weight)| (permuted_nodes[node], weight))
+                .collect();
+            let options = PageRankOptions {
+                damping: f64::from(damping_millis) / 1_000.0,
+                max_iterations,
+                tolerance: 1.0e-9,
+            };
+
+            let actual = personalized_pagerank(&forward, &seeds, options)
+                .expect("generated seeds and options are valid");
+            let repeated = personalized_pagerank(&forward, &seeds, options)
+                .expect("repeated generated personalized PageRank");
+            let reordered = personalized_pagerank(&permuted, &permuted_seeds, options)
+                .expect("edge-permuted generated personalized PageRank");
+            prop_assert_eq!(&actual, &repeated);
+            prop_assert_eq!(&actual, &reordered);
+
+            let legacy = crate::graph::algorithms_ext::personalized_pagerank(
+                &forward,
+                &seeds,
+                options.damping,
+                options.max_iterations,
+                options.tolerance,
+            );
+            for &(node, score) in &actual.scores {
+                let prior = legacy.scores[&node];
+                prop_assert!(
+                    (score - prior).abs() <= 1.0e-9,
+                    "node {} differs from the prior kernel: libcpg={score}, prior={prior}",
+                    node.index(),
+                );
+            }
+
+            let (projection, back_map) = to_projection(&forward, |_| 1.0);
+            let projected_seeds: Vec<_> = seed_weights
+                .iter()
+                .map(|(&node, &weight)| {
+                    (
+                        NodeId::new(u32::try_from(node).expect("generated node fits u32")),
+                        weight,
+                    )
+                })
+                .collect();
+            let direct = libcpg::personalized_pagerank(&projection, &projected_seeds, options)
+                .expect("generated libcpg seeds and options are valid");
+            let expected = remap_node_centrality(
+                "personalized_pagerank",
+                CentralityKind::PersonalizedPageRank,
+                &direct,
+                &back_map,
+            )
+            .expect("libcpg returns finite in-domain node scores");
             prop_assert_eq!(actual, expected);
         }
     }
