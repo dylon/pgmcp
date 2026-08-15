@@ -1,15 +1,13 @@
-//! SOTA Phase 2 extended graph algorithms.
+//! Extended graph algorithms from the state-of-the-art (SOTA) roadmap.
 //!
 //! These complement the existing PageRank / Brandes / Louvain / Tarjan SCC in
 //! `algorithms.rs`. K-core, distance centrality, and dominator trees have moved
-//! to libcpg; the remaining local algorithms
-//! named in the SOTA plan are K-truss (Cohen 2008), Personalized PageRank
-//! (Tong-Faloutsos-Pan ICDM 2006), Edge Betweenness (Girvan-Newman 2002,
-//! Brandes edge variant), Eigenvector centrality (Bonacich 1987), Katz
-//! centrality (Katz 1953), Burt's structural-holes constraint (Burt 1992),
-//! Motif / graphlet census
-//! (Milo et al. Science 2002), and modularity-based attack vulnerability
-//! (Holme et al. PRE 2002).
+//! to libcpg, as has Brandes edge betweenness. The remaining local kernels are
+//! K-truss decomposition; [personalized PageRank](https://doi.org/10.1109/ICDM.2006.70);
+//! [eigenvector centrality](https://doi.org/10.1086/228631);
+//! [Katz centrality](https://doi.org/10.1007/BF02289026); Burt's
+//! structural-holes constraint; [motif and graphlet census](https://doi.org/10.1126/science.298.5594.824);
+//! and [modularity-based attack vulnerability](https://doi.org/10.1103/PhysRevE.65.056109).
 
 #![allow(dead_code)] // Consumers (cron + MCP tools) wire up incrementally.
 
@@ -211,85 +209,6 @@ pub fn personalized_pagerank<N, E>(
         iterations,
         converged,
     }
-}
-
-// ============================================================================
-// 2.4 Edge betweenness (Brandes 2001 edge variant)
-// ============================================================================
-
-/// Edge-key with canonical (u,v) ordering: u.index() <= v.index().
-pub type EdgeKey = (NodeIndex, NodeIndex);
-
-pub fn edge_betweenness<N, E>(graph: &DiGraph<N, E>) -> HashMap<EdgeKey, f64> {
-    let n = graph.node_count();
-    let mut result: HashMap<EdgeKey, f64> = HashMap::new();
-    if n == 0 {
-        return result;
-    }
-
-    let nodes: Vec<NodeIndex> = graph.node_indices().collect();
-    // Undirected projection: collect neighbours per node.
-    let mut adj: HashMap<NodeIndex, Vec<NodeIndex>> = HashMap::with_capacity(n);
-    for ni in &nodes {
-        adj.entry(*ni).or_default();
-    }
-    for e in graph.edge_references() {
-        let (a, b) = (e.source(), e.target());
-        if a == b {
-            continue;
-        }
-        adj.entry(a).or_default().push(b);
-        adj.entry(b).or_default().push(a);
-    }
-
-    for &source in &nodes {
-        // BFS shortest-path layers
-        let mut sigma: HashMap<NodeIndex, f64> = HashMap::new();
-        let mut dist: HashMap<NodeIndex, i64> = HashMap::new();
-        let mut preds: HashMap<NodeIndex, Vec<NodeIndex>> = HashMap::new();
-        let mut stack: Vec<NodeIndex> = Vec::new();
-        for &v in &nodes {
-            sigma.insert(v, 0.0);
-            dist.insert(v, -1);
-            preds.insert(v, Vec::new());
-        }
-        sigma.insert(source, 1.0);
-        dist.insert(source, 0);
-        let mut q: VecDeque<NodeIndex> = VecDeque::new();
-        q.push_back(source);
-        while let Some(v) = q.pop_front() {
-            stack.push(v);
-            for &w in adj.get(&v).map(|x| x.as_slice()).unwrap_or(&[]) {
-                if dist[&w] < 0 {
-                    dist.insert(w, dist[&v] + 1);
-                    q.push_back(w);
-                }
-                if dist[&w] == dist[&v] + 1 {
-                    let sv = sigma[&v];
-                    sigma.entry(w).and_modify(|x| *x += sv).or_insert(sv);
-                    preds.entry(w).or_default().push(v);
-                }
-            }
-        }
-        // Accumulate edge dependencies in reverse BFS order
-        let mut delta: HashMap<NodeIndex, f64> = nodes.iter().map(|&v| (v, 0.0)).collect();
-        while let Some(w) = stack.pop() {
-            let dw = delta[&w];
-            let sw = sigma[&w];
-            for &v in preds.get(&w).map(|x| x.as_slice()).unwrap_or(&[]) {
-                let c = (sigma[&v] / sw) * (1.0 + dw);
-                *delta.entry(v).or_insert(0.0) += c;
-                let key = canonical_pair(v, w);
-                *result.entry(key).or_insert(0.0) += c;
-            }
-        }
-    }
-
-    // For undirected sources, every edge was credited twice — halve.
-    for v in result.values_mut() {
-        *v /= 2.0;
-    }
-    result
 }
 
 // ============================================================================
@@ -866,14 +785,6 @@ mod tests {
         let r = personalized_pagerank(&g, &seeds, 0.85, 100, 1e-6);
         assert!(r.converged);
         assert!(r.scores[&seed_node] > 0.0);
-    }
-
-    #[test]
-    fn edge_betweenness_path_bottlenecks_middle_edges() {
-        let g = build_chain(5);
-        let bw = edge_betweenness(&g);
-        // The middle edge has the highest betweenness on a path graph.
-        assert!(bw.values().fold(0.0_f64, |a, b| a.max(*b)) > 0.0);
     }
 
     #[test]
