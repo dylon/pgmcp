@@ -164,6 +164,7 @@ mod oracle_semantic_search;
 mod oracle_session_mandates;
 mod oracle_similarity_tools;
 mod oracle_software_patterns;
+mod oracle_spectral_analysis;
 mod oracle_suggest_merges;
 mod oracle_suggest_splits;
 mod oracle_symbol_resolution;

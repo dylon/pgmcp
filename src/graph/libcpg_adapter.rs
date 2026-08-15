@@ -5,7 +5,7 @@
 //! (CSR) graph kernel. The returned back-map translates every dense projection
 //! identifier to the corresponding petgraph [`NodeIndex`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use libcpg::{
     AnalysisError, CentralityBudget, CentralityScores, NodeId,
@@ -16,6 +16,23 @@ use petgraph::{
     visit::EdgeRef,
 };
 use thiserror::Error;
+
+/// Failure while remapping libcpg structural-clone classes to petgraph nodes.
+#[derive(Debug, Error)]
+pub enum StructuralCloneError {
+    /// Libcpg returned a stable identifier outside the dense adapter domain.
+    #[error("libcpg structural-clone analysis returned unknown dense node {node}")]
+    UnknownNode {
+        /// Unknown dense identifier.
+        node: u32,
+    },
+    /// Libcpg returned one node in more than one class position.
+    #[error("libcpg structural-clone analysis returned duplicate dense node {node}")]
+    DuplicateNode {
+        /// Repeated dense identifier.
+        node: u32,
+    },
+}
 
 /// Failure at the petgraph-to-libcpg dominator-tree boundary.
 #[derive(Debug, Error)]
@@ -188,6 +205,51 @@ pub fn dominator_tree<N, E>(
     remap_dominator_tree(tree.root, &tree.idom, &back_map)
 }
 
+/// Computes libcpg Weisfeiler–Lehman structural-clone classes and remaps them.
+///
+/// Edge weights and payloads are intentionally ignored. Libcpg bounds the
+/// requested refinement rounds, returns members in stable-node order, and
+/// orders classes by descending size then smallest member. `min_class` values
+/// below two retain the mathematical minimum clone size of two.
+pub fn structural_clone_classes<N, E>(
+    graph: &DiGraph<N, E>,
+    iterations: usize,
+    min_class: usize,
+) -> Result<Vec<Vec<NodeIndex>>, StructuralCloneError> {
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let classes = libcpg::structural_clone_classes(&projection, iterations, min_class);
+    remap_structural_clone_classes(&classes, &back_map)
+}
+
+fn remap_structural_clone_classes(
+    classes: &[Vec<NodeId>],
+    back_map: &[NodeIndex],
+) -> Result<Vec<Vec<NodeIndex>>, StructuralCloneError> {
+    let mut seen = HashSet::new();
+    classes
+        .iter()
+        .map(|class| {
+            class
+                .iter()
+                .copied()
+                .map(|node| {
+                    let mapped = back_map.get(node.as_u32() as usize).copied().ok_or(
+                        StructuralCloneError::UnknownNode {
+                            node: node.as_u32(),
+                        },
+                    )?;
+                    if !seen.insert(mapped) {
+                        return Err(StructuralCloneError::DuplicateNode {
+                            node: node.as_u32(),
+                        });
+                    }
+                    Ok(mapped)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn remap_dominator_tree(
     root: NodeId,
     idom: &BTreeMap<NodeId, NodeId>,
@@ -276,7 +338,7 @@ fn remap_distance_scores(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use proptest::{collection::vec, prelude::*};
 
@@ -392,6 +454,40 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn structural_clone_adapter_maps_star_leaves_in_stable_order() {
+        let mut graph = DiGraph::<&str, ()>::new();
+        let center = graph.add_node("center");
+        let leaves: Vec<_> = (0..3).map(|_| graph.add_node("leaf")).collect();
+        for &leaf in &leaves {
+            graph.add_edge(center, leaf, ());
+        }
+
+        assert_eq!(
+            structural_clone_classes(&graph, 1, 2).expect("well-formed projection"),
+            vec![leaves]
+        );
+    }
+
+    #[test]
+    fn structural_clone_remapping_rejects_unknowns_and_cross_class_duplicates() {
+        let back_map = [NodeIndex::new(8), NodeIndex::new(3), NodeIndex::new(5)];
+        assert!(matches!(
+            remap_structural_clone_classes(&[vec![NodeId::new(0), NodeId::new(7)]], &back_map),
+            Err(StructuralCloneError::UnknownNode { node: 7 })
+        ));
+        assert!(matches!(
+            remap_structural_clone_classes(
+                &[
+                    vec![NodeId::new(0), NodeId::new(1)],
+                    vec![NodeId::new(1), NodeId::new(2)],
+                ],
+                &back_map,
+            ),
+            Err(StructuralCloneError::DuplicateNode { node: 1 })
+        ));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
 
@@ -464,7 +560,6 @@ mod tests {
             }
         }
 
-
         #[test]
         fn dominator_adapter_matches_libcpg_for_generated_graphs_and_edge_orders(
             node_count in 1usize..32,
@@ -511,6 +606,60 @@ mod tests {
             .expect("generated projection has a valid root");
             let expected = remap_dominator_tree(direct.root, &direct.idom, &back_map)
                 .expect("libcpg returns in-domain identifiers");
+            prop_assert_eq!(actual, expected);
+        }
+
+
+        #[test]
+        fn structural_clone_adapter_matches_libcpg_and_ignores_edge_order(
+            node_count in 0usize..32,
+            iterations in 0usize..24,
+            min_class in 0usize..10,
+            edge_specs in vec((0usize..32, 0usize..32), 0..128),
+        ) {
+            let canonical: BTreeSet<_> = if node_count == 0 {
+                BTreeSet::new()
+            } else {
+                edge_specs
+                    .into_iter()
+                    .map(|(source, target)| (source % node_count, target % node_count))
+                    .collect()
+            };
+            let build = |reverse: bool| {
+                let mut graph = DiGraph::<usize, ()>::new();
+                let nodes: Vec<_> =
+                    (0..node_count).map(|node| graph.add_node(node)).collect();
+                let edges: Vec<_> = canonical.iter().copied().collect();
+                let ordered: Box<dyn Iterator<Item = _>> = if reverse {
+                    Box::new(edges.into_iter().rev())
+                } else {
+                    Box::new(edges.into_iter())
+                };
+                for (source, target) in ordered {
+                    graph.add_edge(nodes[source], nodes[target], ());
+                }
+                graph
+            };
+            let forward = build(false);
+            let permuted = build(true);
+
+            let actual = structural_clone_classes(&forward, iterations, min_class)
+                .expect("generated projection maps completely");
+            let repeated = structural_clone_classes(&forward, iterations, min_class)
+                .expect("repeated generated projection maps completely");
+            let reordered = structural_clone_classes(&permuted, iterations, min_class)
+                .expect("edge-permuted generated projection maps completely");
+            prop_assert_eq!(&actual, &repeated);
+            prop_assert_eq!(&actual, &reordered);
+
+            let (projection, back_map) = to_projection(&forward, |_| 1.0);
+            let direct = libcpg::structural_clone_classes(
+                &projection,
+                iterations,
+                min_class,
+            );
+            let expected = remap_structural_clone_classes(&direct, &back_map)
+                .expect("libcpg returns in-domain unique identifiers");
             prop_assert_eq!(actual, expected);
         }
     }

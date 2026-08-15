@@ -16,8 +16,8 @@ use rmcp::model::CallToolResult;
 use serde_json::json;
 
 use crate::context::SystemContext;
+use crate::graph::libcpg_adapter::structural_clone_classes;
 use crate::graph::spectral::algebraic_connectivity;
-use crate::graph::wl_hash::structural_clone_classes;
 use crate::mcp::server::SpectralAnalysisParams;
 use crate::mcp::tools::graph_scope::load_scoped_graph;
 use crate::mcp::tools::sota_helpers::{json_result, project_id_or_err};
@@ -84,7 +84,12 @@ pub async fn tool_spectral_analysis(
     };
 
     // WL structural clones.
-    let classes = structural_clone_classes(&g, wl_iterations);
+    let classes = structural_clone_classes(&g, wl_iterations, 2).map_err(|error| {
+        McpError::internal_error(
+            format!("libcpg structural-clone analysis failed: {error}"),
+            None,
+        )
+    })?;
     let clone_json: Vec<serde_json::Value> = classes
         .iter()
         .take(limit)
