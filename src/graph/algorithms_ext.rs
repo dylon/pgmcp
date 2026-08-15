@@ -7,8 +7,8 @@
 //! Brandes edge variant), Eigenvector centrality (Bonacich 1987), Katz
 //! centrality (Katz 1953), Harmonic centrality (Marchiori-Latora 2000),
 //! Burt's structural-holes constraint (Burt 1992), Motif / graphlet census
-//! (Milo et al. Science 2002), Degree assortativity (Newman 2003),
-//! Modularity-based attack vulnerability (Holme et al. PRE 2002).
+//! (Milo et al. Science 2002), and modularity-based attack vulnerability
+//! (Holme et al. PRE 2002).
 
 #![allow(dead_code)] // Consumers (cron + MCP tools) wire up incrementally.
 
@@ -820,45 +820,6 @@ fn classify_four_edge(e: &[bool; 6]) -> usize {
 }
 
 // ============================================================================
-// 2.10 Degree assortativity (Newman 2003 — Pearson on (out_deg, in_deg)
-// across directed edges).
-// ============================================================================
-
-pub fn degree_assortativity<N, E>(graph: &DiGraph<N, E>) -> f64 {
-    let m = graph.edge_count() as f64;
-    if m == 0.0 {
-        return 0.0;
-    }
-    let mut sum_x: f64 = 0.0;
-    let mut sum_y: f64 = 0.0;
-    let mut sum_xy: f64 = 0.0;
-    let mut sum_x2: f64 = 0.0;
-    let mut sum_y2: f64 = 0.0;
-    for e in graph.edge_references() {
-        let x = graph
-            .neighbors_directed(e.source(), Direction::Outgoing)
-            .count() as f64;
-        let y = graph
-            .neighbors_directed(e.target(), Direction::Incoming)
-            .count() as f64;
-        sum_x += x;
-        sum_y += y;
-        sum_xy += x * y;
-        sum_x2 += x * x;
-        sum_y2 += y * y;
-    }
-    let num = m * sum_xy - sum_x * sum_y;
-    let den_x = (m * sum_x2 - sum_x * sum_x).max(0.0).sqrt();
-    let den_y = (m * sum_y2 - sum_y * sum_y).max(0.0).sqrt();
-    let den = den_x * den_y;
-    if den.abs() < f64::EPSILON {
-        0.0
-    } else {
-        (num / den).clamp(-1.0, 1.0)
-    }
-}
-
-// ============================================================================
 // 2.11 Modularity-based attack vulnerability (Holme et al. PRE 2002)
 // ============================================================================
 
@@ -1227,13 +1188,6 @@ mod tests {
         let n = g.add_node(fnode(1, "a"));
         let r = burt_constraint(&g);
         assert_eq!(r.get(&n).copied().unwrap_or(-1.0), 0.0);
-    }
-
-    #[test]
-    fn assortativity_is_in_range() {
-        let g = build_chain(5);
-        let r = degree_assortativity(&g);
-        assert!((-1.0..=1.0).contains(&r));
     }
 
     #[test]

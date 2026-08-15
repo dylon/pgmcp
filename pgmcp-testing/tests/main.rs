@@ -110,6 +110,7 @@ mod oracle_architecture_dsm;
 mod oracle_architecture_quality;
 mod oracle_architecture_violations;
 mod oracle_articulation_points;
+mod oracle_attack_vulnerability;
 mod oracle_bug_prediction;
 mod oracle_centrality_analysis;
 mod oracle_change_impact_analysis;
