@@ -580,8 +580,10 @@ pub(crate) fn embedding_column_for_dim(dim: usize) -> Result<&'static str, sqlx:
 
 /// Seed files for code-PPR retrieval (Phase 3.3): the distinct files of the top
 /// `limit` chunks nearest to `embedding` within the project, each with its best
-/// (max) chunk cosine similarity. HNSW-accelerated via the top-`limit` chunk
-/// scan; aggregated to files in SQL. Returns `(file_id, similarity)` desc.
+/// (maximum) chunk cosine similarity. The hierarchical navigable small-world
+/// (HNSW) index accelerates the top-`limit` chunk scan before SQL aggregates by
+/// file. Chunk-distance ties use ascending chunk identifier; returned rows use
+/// descending similarity and then ascending file identifier.
 pub async fn ppr_seed_files(
     pool: &PgPool,
     embedding: &[f32],
@@ -604,11 +606,11 @@ pub async fn ppr_seed_files(
             FROM file_chunks c
             JOIN indexed_files f ON f.id = c.file_id
             WHERE f.project_id = $2 AND c.{col} IS NOT NULL
-            ORDER BY c.{col} <=> $1
+            ORDER BY c.{col} <=> $1, c.id
             LIMIT $3
          ) t
          GROUP BY file_id
-         ORDER BY sim DESC"
+         ORDER BY sim DESC, file_id ASC"
     )))
     .bind(embedding_vec)
     .bind(project_id)

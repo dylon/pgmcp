@@ -1,6 +1,8 @@
 //! `tool_code_ppr_search` — graph-aware code retrieval via Personalized
-//! PageRank (HippoRAG; Gutiérrez et al. 2024), ported from the memory server's
-//! `memory_ppr_search` to the **code** graph. (graph-roadmap Phase 3.3)
+//! PageRank ([HippoRAG](https://doi.org/10.48550/arXiv.2405.14831); Gutiérrez
+//! et al. 2024), ported from the memory server's `memory_ppr_search` to the
+//! **code** graph. The restart walk follows [Tong, Faloutsos, and
+//! Pan](https://doi.org/10.1109/ICDM.2006.70). (graph-roadmap Phase 3.3)
 //!
 //! Flat cosine retrieval returns the chunks most textually similar to the
 //! query but misses code that is *structurally* related — the caller, the
@@ -28,12 +30,13 @@ use serde_json::json;
 
 use crate::context::SystemContext;
 use crate::db::queries;
-use crate::graph::algorithms_ext::personalized_pagerank;
+use crate::graph::libcpg_adapter::personalized_pagerank;
 use crate::mcp::server::CodePprSearchParams;
 use crate::mcp::tools::fix_helpers::load_code_graph_all_edges;
 use crate::mcp::tools::sota_helpers::{json_result, project_id_or_err};
 
-/// PPR power-iteration budget (matches the memory server's HippoRAG impl).
+/// Personalized PageRank power-iteration budget, matching the memory server's
+/// HippoRAG implementation.
 const PPR_MAX_ITERS: usize = 25;
 const PPR_TOLERANCE: f64 = 1e-6;
 
@@ -47,8 +50,8 @@ pub async fn tool_code_ppr_search(
 
     let project_id = project_id_or_err(ctx, &params.project).await?;
     let alpha = params.alpha.unwrap_or(0.85);
-    if !(0.0..=1.0).contains(&alpha) {
-        return Err(McpError::invalid_params("alpha must be in [0,1]", None));
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+        return Err(McpError::invalid_params("alpha must be in [0, 1]", None));
     }
     let max_seeds = params.max_seeds.unwrap_or(10).clamp(1, 100);
     let k = params.k.unwrap_or(10).clamp(1, 100);
@@ -88,26 +91,32 @@ pub async fn tool_code_ppr_search(
         }
     }
 
-    // 3. PPR walk (when seeds landed in the graph); else fall back to dense order
-    //    so the tool still helps projects whose graph crons haven't run.
+    // 3. Run the walk when seeds landed and the graph has at least one edge;
+    //    otherwise retain dense order so projects without graph-cron output
+    //    still receive useful results.
     let (ranked, ppr_iterations, ppr_converged, used_graph): (Vec<(i64, f64)>, usize, bool, bool) =
-        if seeds.is_empty() {
+        if seeds.is_empty() || cg.graph.edge_count() == 0 {
             let mut r: Vec<(i64, f64)> = seed_files.clone();
             r.truncate(k as usize);
             (r, 0, true, false)
         } else {
-            let ppr = personalized_pagerank(&cg.graph, &seeds, alpha, PPR_MAX_ITERS, PPR_TOLERANCE);
+            let ppr = personalized_pagerank(
+                &cg.graph,
+                &seeds,
+                libcpg::PageRankOptions {
+                    damping: alpha,
+                    max_iterations: PPR_MAX_ITERS,
+                    tolerance: PPR_TOLERANCE,
+                },
+            )
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
             let mut scored: Vec<(i64, f64)> = ppr
                 .scores
                 .iter()
-                .filter_map(|(ni, score)| cg.node_to_file_id.get(ni).map(|fid| (*fid, *score)))
+                .filter_map(|&(ni, score)| cg.node_to_file_id.get(&ni).map(|fid| (*fid, score)))
                 .filter(|(_, s)| *s > 0.0)
                 .collect();
-            scored.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.0.cmp(&b.0))
-            });
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             scored.truncate(k as usize);
             (scored, ppr.iterations, ppr.converged, true)
         };
@@ -177,7 +186,8 @@ pub async fn tool_code_ppr_search(
         "guidance": "Personalized PageRank over the code graph (import/call/co_change/semantic), \
             restarted on the query's dense-similar files. Ranks files by relational proximity to the \
             lexical hits — surfacing callers, callees, and config a flat cosine search would miss. \
-            `used_graph=false` means no seed file had graph edges (graph crons may not have run); the \
+            `used_graph=false` means the graph had no edges or no seed file matched a graph node \
+            (graph crons may not have run); the \
             tool then falls back to dense order. `cross_project_dependencies` are projects this one \
             depends on — their code is not in these results; search them separately (e.g. \
             code_raptor_search with no project). Pair with `find_callers_by_signature` / `read_file` \

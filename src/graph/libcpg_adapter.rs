@@ -1562,22 +1562,6 @@ mod tests {
             prop_assert_eq!(&actual, &repeated);
             prop_assert_eq!(&actual, &reordered);
 
-            let legacy = crate::graph::algorithms_ext::personalized_pagerank(
-                &forward,
-                &seeds,
-                options.damping,
-                options.max_iterations,
-                options.tolerance,
-            );
-            for &(node, score) in &actual.scores {
-                let prior = legacy.scores[&node];
-                prop_assert!(
-                    (score - prior).abs() <= 1.0e-9,
-                    "node {} differs from the prior kernel: libcpg={score}, prior={prior}",
-                    node.index(),
-                );
-            }
-
             let (projection, back_map) = to_projection(&forward, |_| 1.0);
             let projected_seeds: Vec<_> = seed_weights
                 .iter()

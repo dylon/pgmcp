@@ -191,7 +191,9 @@ pub struct CodePprSearchParams {
     pub k: Option<i32>,
     #[schemars(description = "Dense seed files to restart PageRank on (default: 10, max 100)")]
     pub max_seeds: Option<i32>,
-    #[schemars(description = "PageRank damping/restart factor alpha in [0,1] (default: 0.85)")]
+    #[schemars(
+        description = "Finite PageRank damping factor alpha in [0, 1]; restart probability is 1 - alpha (default: 0.85)"
+    )]
     pub alpha: Option<f64>,
 }
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

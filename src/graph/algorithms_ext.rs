@@ -3,8 +3,7 @@
 //! These complement the existing PageRank / Brandes / Louvain / Tarjan SCC in
 //! `algorithms.rs`. K-core, distance centrality, and dominator trees have moved
 //! to libcpg, as has Brandes edge betweenness. The remaining local kernels are
-//! K-truss decomposition; [personalized PageRank](https://doi.org/10.1109/ICDM.2006.70);
-//! [eigenvector centrality](https://doi.org/10.1086/228631);
+//! K-truss decomposition; [eigenvector centrality](https://doi.org/10.1086/228631);
 //! [Katz centrality](https://doi.org/10.1007/BF02289026); Burt's
 //! structural-holes constraint; [motif and graphlet census](https://doi.org/10.1126/science.298.5594.824);
 //! and [modularity-based attack vulnerability](https://doi.org/10.1103/PhysRevE.65.056109).
@@ -111,103 +110,6 @@ fn canonical_pair(a: NodeIndex, b: NodeIndex) -> (NodeIndex, NodeIndex) {
         (a, b)
     } else {
         (b, a)
-    }
-}
-
-// ============================================================================
-// 2.3 Personalized PageRank with restart (Tong-Faloutsos-Pan ICDM 2006)
-// ============================================================================
-
-#[derive(Debug, Clone)]
-pub struct PersonalizedPageRank {
-    pub scores: HashMap<NodeIndex, f64>,
-    pub iterations: usize,
-    pub converged: bool,
-}
-
-/// Power-iteration personalized PageRank. `seeds` must be L1-positive; the
-/// function L1-normalises internally. Nodes not in `seeds` get teleport
-/// mass = 0 (vs uniform 1/n in vanilla PageRank).
-pub fn personalized_pagerank<N, E>(
-    graph: &DiGraph<N, E>,
-    seeds: &HashMap<NodeIndex, f64>,
-    damping: f64,
-    max_iter: usize,
-    tolerance: f64,
-) -> PersonalizedPageRank {
-    let n = graph.node_count();
-    if n == 0 || seeds.is_empty() {
-        return PersonalizedPageRank {
-            scores: HashMap::new(),
-            iterations: 0,
-            converged: true,
-        };
-    }
-    // L1-normalize the seed vector.
-    let seed_sum: f64 = seeds.values().copied().filter(|v| v.is_finite()).sum();
-    let mut seed_vec: HashMap<NodeIndex, f64> = HashMap::with_capacity(seeds.len());
-    if seed_sum > 0.0 {
-        for (k, v) in seeds.iter() {
-            seed_vec.insert(*k, *v / seed_sum);
-        }
-    } else {
-        // All-zero seeds → uniform restart over the seed set.
-        let uniform = 1.0 / seeds.len() as f64;
-        for k in seeds.keys() {
-            seed_vec.insert(*k, uniform);
-        }
-    }
-
-    let nodes: Vec<NodeIndex> = graph.node_indices().collect();
-    let mut scores: HashMap<NodeIndex, f64> = nodes
-        .iter()
-        .map(|&ni| (ni, seed_vec.get(&ni).copied().unwrap_or(0.0)))
-        .collect();
-
-    let mut iterations = 0usize;
-    let mut converged = false;
-    for it in 0..max_iter {
-        iterations = it + 1;
-        let mut new_scores: HashMap<NodeIndex, f64> = HashMap::with_capacity(n);
-
-        // Dangling mass: nodes with no out-edges keep their score in the
-        // teleport vector to preserve total mass.
-        let mut dangling_sum = 0.0;
-        for &node in &nodes {
-            let od = graph.neighbors_directed(node, Direction::Outgoing).count();
-            if od == 0 {
-                dangling_sum += scores[&node];
-            }
-        }
-
-        for &node in &nodes {
-            let teleport = (1.0 - damping) * seed_vec.get(&node).copied().unwrap_or(0.0);
-            let mut incoming = 0.0;
-            for nb in graph.neighbors_directed(node, Direction::Incoming) {
-                let od = graph.neighbors_directed(nb, Direction::Outgoing).count();
-                if od > 0 {
-                    incoming += scores[&nb] / od as f64;
-                }
-            }
-            let dangling_contrib =
-                damping * dangling_sum * seed_vec.get(&node).copied().unwrap_or(0.0);
-            new_scores.insert(node, teleport + damping * incoming + dangling_contrib);
-        }
-        let diff = nodes
-            .iter()
-            .map(|ni| (new_scores[ni] - scores[ni]).abs())
-            .fold(0.0_f64, f64::max);
-        scores = new_scores;
-        if diff < tolerance {
-            converged = true;
-            break;
-        }
-    }
-
-    PersonalizedPageRank {
-        scores,
-        iterations,
-        converged,
     }
 }
 
@@ -774,17 +676,6 @@ mod tests {
             g.add_edge(nodes[i], nodes[i + 1], ew());
         }
         g
-    }
-
-    #[test]
-    fn personalized_pagerank_concentrates_on_seed() {
-        let g = build_chain(5);
-        let seed_node = g.node_indices().next().expect("first");
-        let mut seeds = HashMap::new();
-        seeds.insert(seed_node, 1.0);
-        let r = personalized_pagerank(&g, &seeds, 0.85, 100, 1e-6);
-        assert!(r.converged);
-        assert!(r.scores[&seed_node] > 0.0);
     }
 
     #[test]
