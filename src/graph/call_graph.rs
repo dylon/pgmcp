@@ -5,10 +5,13 @@
 //! (target_symbol_id present) or an unresolved external call (target_symbol_id
 //! NULL, `target_raw` carries the unresolved identifier).
 //!
-//! Persisted via `code_graph_edges` rows with `edge_type = 'call'` (Phase 1
-//! migration in `src/db/migrations.rs`). Existing PageRank / betweenness /
-//! community-detection tools that filter on `edge_type` get call-graph
-//! variants for free once those rows are populated.
+//! Persisted via `code_graph_edges` rows with `edge_type = 'call'`. Checked
+//! adapters delegate [PageRank](https://doi.org/10.1016/S0169-7552(98)00110-X)
+//! and directed [Brandes betweenness](https://doi.org/10.1080/0022250X.2001.9990249)
+//! to libcpg, then remap every dense result to the database symbol identity.
+//! Both kernels are stack-safe with respect to call depth: PageRank uses
+//! bounded array iteration and Brandes uses explicit heap-allocated queues,
+//! predecessor lists, and a preflight modeled-work budget.
 
 #![allow(dead_code)] // Consumers (taint analysis, dead-code reachability,
 // panic-path BFS, feature-envy) land in later phases.
@@ -16,11 +19,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use libcpg::analysis::k_core_decomposition;
+use libcpg::{AnalysisError, BetweennessOptions, PageRankOptions, analysis::k_core_decomposition};
 use petgraph::graph::{DiGraph, NodeIndex};
+use thiserror::Error;
 
 use crate::graph::libcpg_adapter::{
-    DistanceCentrality, DistanceCentralityError, distance_centrality, to_projection,
+    DistanceCentrality, DistanceCentralityError, NodeCentralityError, ProjectedNodeCentrality,
+    betweenness_centrality, distance_centrality, pagerank, to_projection,
 };
 use crate::graph::types::EdgeCost;
 use crate::work_pool::pool::WorkPool;
@@ -73,6 +78,74 @@ pub struct RawCallEdge {
     pub weight: f64,
 }
 
+/// Failure while constructing or analyzing a symbol-resolved call graph.
+#[derive(Debug, Error)]
+pub enum CallGraphError {
+    /// Two function rows claimed the same database symbol identity.
+    #[error("call graph contains duplicate function symbol {symbol_id}")]
+    DuplicateSymbol {
+        /// Repeated `file_symbols.id` value.
+        symbol_id: i64,
+    },
+    /// A call edge's resolution confidence was not a probability.
+    #[error(
+        "call edge {source_symbol_id} -> {target_symbol_id:?} has invalid resolution confidence {confidence}; expected a finite value in [0, 1]"
+    )]
+    InvalidConfidence {
+        /// Calling symbol identity.
+        source_symbol_id: i64,
+        /// Resolved callee identity, when present.
+        target_symbol_id: Option<i64>,
+        /// Invalid confidence value.
+        confidence: f64,
+    },
+    /// A call edge named a source absent from the materialized node set.
+    #[error("call edge source symbol {symbol_id} is absent from the function node set")]
+    UnknownSource {
+        /// Missing source identity.
+        symbol_id: i64,
+    },
+    /// A checked libcpg node-centrality adapter rejected input or output.
+    #[error(transparent)]
+    NodeCentrality(#[from] NodeCentralityError),
+    /// A checked libcpg distance-centrality adapter rejected input or output.
+    #[error(transparent)]
+    DistanceCentrality(#[from] DistanceCentralityError),
+    /// Libcpg rejected the call-graph projection for k-core decomposition.
+    #[error("libcpg k-core analysis failed: {source}")]
+    KCore {
+        /// Structured libcpg failure.
+        #[source]
+        source: AnalysisError,
+    },
+    /// A graph analysis omitted one of the call graph's nodes.
+    #[error("{analysis} omitted call-graph symbol {symbol_id}")]
+    MissingScore {
+        /// Analysis whose output was incomplete.
+        analysis: &'static str,
+        /// Symbol without an output value.
+        symbol_id: i64,
+    },
+    /// A graph analysis returned too many or too few node scores.
+    #[error("{analysis} returned {actual} scores for {expected} call-graph nodes")]
+    MisalignedScores {
+        /// Analysis whose output cardinality was invalid.
+        analysis: &'static str,
+        /// Number of function nodes in the call graph.
+        expected: usize,
+        /// Number of scores returned by the analysis.
+        actual: usize,
+    },
+    /// A fixed-point analysis exhausted its iteration bound.
+    #[error("{analysis} did not converge within {iterations} iterations")]
+    NotConverged {
+        /// Iterative analysis that failed to converge.
+        analysis: &'static str,
+        /// Completed iterations.
+        iterations: usize,
+    },
+}
+
 /// Petgraph wrapper plus a `symbol_id → NodeIndex` lookup table for fast
 /// fan_in / fan_out queries keyed on database id.
 pub struct CallGraph {
@@ -81,37 +154,49 @@ pub struct CallGraph {
 }
 
 impl CallGraph {
-    /// Construct from the materialized node list (one per `file_symbols` of
-    /// kind='function') and raw edge tuples. Edges whose source isn't in the
-    /// node list are skipped (defensive — should not happen given the CHECK).
-    pub fn build(nodes: Vec<FunctionNode>, edges: Vec<RawCallEdge>) -> Self {
+    /// Construct from the materialized function nodes and raw call edges.
+    ///
+    /// Unresolved calls, cross-project callees, and resolved non-function
+    /// targets have no node in this per-project function projection and remain
+    /// outside its structural edges. Source identities and confidence values
+    /// are checked; duplicate nodes and query drift fail explicitly.
+    pub fn build(
+        nodes: Vec<FunctionNode>,
+        edges: Vec<RawCallEdge>,
+    ) -> Result<Self, CallGraphError> {
         let mut graph: DiGraph<FunctionNode, CallEdge> = DiGraph::new();
         let mut symbol_to_node: HashMap<i64, NodeIndex> = HashMap::with_capacity(nodes.len());
         for node in nodes {
             let id = node.symbol_id;
+            if symbol_to_node.contains_key(&id) {
+                return Err(CallGraphError::DuplicateSymbol { symbol_id: id });
+            }
             let idx = graph.add_node(node);
             symbol_to_node.insert(id, idx);
         }
         for edge in edges {
-            if edge.weight < MIN_STRUCTURAL_CALL_CONFIDENCE {
-                continue;
+            if !edge.weight.is_finite() || !(0.0..=1.0).contains(&edge.weight) {
+                return Err(CallGraphError::InvalidConfidence {
+                    source_symbol_id: edge.source_symbol_id,
+                    target_symbol_id: edge.target_symbol_id,
+                    confidence: edge.weight,
+                });
             }
-            let Some(&src) = symbol_to_node.get(&edge.source_symbol_id) else {
+            let &source = symbol_to_node.get(&edge.source_symbol_id).ok_or(
+                CallGraphError::UnknownSource {
+                    symbol_id: edge.source_symbol_id,
+                },
+            )?;
+            let Some(target_symbol_id) = edge.target_symbol_id else {
                 continue;
             };
-            // Unresolved edges land on a synthetic sink-per-source so fan_out
-            // is correctly counted; we represent unresolved targets by a
-            // self-loop with `resolved=false` only if no real target exists.
-            // Better: just record the edge with no destination — petgraph
-            // requires both endpoints, so unresolved edges are dropped from
-            // the in-process graph but the database row remains for raw
-            // queries. fan_out is computed below from the raw count.
-            if let Some(tgt_id) = edge.target_symbol_id
-                && let Some(&dst) = symbol_to_node.get(&tgt_id)
-            {
+            let Some(&target) = symbol_to_node.get(&target_symbol_id) else {
+                continue;
+            };
+            if edge.weight >= MIN_STRUCTURAL_CALL_CONFIDENCE {
                 graph.add_edge(
-                    src,
-                    dst,
+                    source,
+                    target,
                     CallEdge {
                         weight: edge.weight,
                         resolved: true,
@@ -119,10 +204,10 @@ impl CallGraph {
                 );
             }
         }
-        CallGraph {
+        Ok(CallGraph {
             graph,
             symbol_to_node,
-        }
+        })
     }
 
     /// Number of outgoing resolved edges per function (by symbol_id).
@@ -169,76 +254,107 @@ impl CallGraph {
 
     /// Remap a `NodeIndex`-keyed result onto `symbol_id` — the database id the
     /// rest of the system speaks. Built by inverting `symbol_to_node`; O(n).
-    fn remap<V: Copy>(&self, scores: &HashMap<NodeIndex, V>) -> HashMap<i64, V> {
+    fn remap<V: Copy>(
+        &self,
+        analysis: &'static str,
+        scores: &HashMap<NodeIndex, V>,
+    ) -> Result<HashMap<i64, V>, CallGraphError> {
+        if scores.len() != self.graph.node_count() {
+            return Err(CallGraphError::MisalignedScores {
+                analysis,
+                expected: self.graph.node_count(),
+                actual: scores.len(),
+            });
+        }
         let mut out: HashMap<i64, V> = HashMap::with_capacity(self.symbol_to_node.len());
         for (&sym_id, &node_idx) in &self.symbol_to_node {
-            if let Some(&v) = scores.get(&node_idx) {
-                out.insert(sym_id, v);
-            }
+            let &value = scores.get(&node_idx).ok_or(CallGraphError::MissingScore {
+                analysis,
+                symbol_id: sym_id,
+            })?;
+            out.insert(sym_id, value);
         }
-        out
+        Ok(out)
+    }
+
+    fn remap_projected(
+        &self,
+        centrality: ProjectedNodeCentrality,
+    ) -> Result<HashMap<i64, f64>, CallGraphError> {
+        let scores = centrality.scores.into_iter().collect();
+        self.remap("libcpg centrality", &scores)
     }
 
     /// PageRank over the resolved call graph, keyed by `symbol_id`. Identifies
     /// the load-bearing *functions* of execution (distinct from file PageRank:
     /// a hub file may hold many trivial functions).
-    pub fn pagerank(&self, damping: f64, max_iter: usize, tolerance: f64) -> HashMap<i64, f64> {
-        let pr = crate::graph::algorithms::pagerank(&self.graph, damping, max_iter, tolerance);
-        self.remap(&pr.scores)
+    pub fn pagerank(&self, options: PageRankOptions) -> Result<HashMap<i64, f64>, CallGraphError> {
+        let centrality = pagerank(&self.graph, options)?;
+        if !centrality.converged {
+            return Err(CallGraphError::NotConverged {
+                analysis: "pagerank",
+                iterations: centrality.iterations,
+            });
+        }
+        self.remap_projected(centrality)
     }
 
     /// Brandes betweenness centrality over the call graph, keyed by `symbol_id`.
     /// Uses the parallel WorkPool path when `work_pool` is supplied (O(V·E), so
     /// callers gate by node count on large graphs).
-    pub fn betweenness(&self, work_pool: Option<&Arc<WorkPool>>) -> HashMap<i64, f64> {
-        let bc = match work_pool {
+    pub fn betweenness(
+        &self,
+        work_pool: Option<&Arc<WorkPool>>,
+    ) -> Result<HashMap<i64, f64>, CallGraphError> {
+        match work_pool {
             Some(wp) => {
-                crate::graph::algorithms::betweenness_centrality_parallel(&self.graph, wp, None)
+                let scores = crate::graph::algorithms::betweenness_centrality_parallel(
+                    &self.graph,
+                    wp,
+                    None,
+                );
+                self.remap("parallel betweenness", &scores)
             }
-            None => crate::graph::algorithms::betweenness_centrality(&self.graph),
-        };
-        self.remap(&bc)
+            None => {
+                let centrality =
+                    betweenness_centrality(&self.graph, BetweennessOptions::default())?;
+                self.remap_projected(centrality)
+            }
+        }
     }
 
     /// Louvain community assignment over the call graph. Returns
     /// `(symbol_id -> community_id, modularity Q)` — the natural functional
     /// clusters, independent of file/module boundaries.
-    pub fn louvain(&self, resolution: f64) -> (HashMap<i64, usize>, f64) {
+    pub fn louvain(&self, resolution: f64) -> Result<(HashMap<i64, usize>, f64), CallGraphError> {
         let lr = crate::graph::algorithms::louvain_communities(&self.graph, resolution);
-        (self.remap(&lr.communities), lr.modularity)
+        Ok((self.remap("louvain", &lr.communities)?, lr.modularity))
     }
 
     /// K-core coreness over the call graph, keyed by `symbol_id` — functions in
     /// the densely interconnected execution core (hard to remove/refactor).
-    pub fn kcore(&self) -> HashMap<i64, u32> {
+    pub fn kcore(&self) -> Result<HashMap<i64, u32>, CallGraphError> {
         let (projection, back_map) = to_projection(&self.graph, |_| 1.0);
-        let decomposition = k_core_decomposition(&projection)
-            .expect("the adapter always constructs a well-formed libcpg projection");
-        back_map
+        let decomposition =
+            k_core_decomposition(&projection).map_err(|source| CallGraphError::KCore { source })?;
+        let scores = back_map
             .into_iter()
             .zip(decomposition.coreness)
-            .map(|(node, coreness)| {
-                let symbol_id = self
-                    .graph
-                    .node_weight(node)
-                    .expect("the adapter back-map contains only graph nodes")
-                    .symbol_id;
-                (symbol_id, coreness)
-            })
-            .collect()
+            .collect::<HashMap<_, _>>();
+        self.remap("k-core", &scores)
     }
 
     /// Harmonic centrality over the call graph, keyed by `symbol_id`.
     ///
     /// Returns an explicit error if libcpg's default all-sources traversal
     /// budget is exceeded.
-    pub fn harmonic(&self) -> Result<HashMap<i64, f64>, DistanceCentralityError> {
+    pub fn harmonic(&self) -> Result<HashMap<i64, f64>, CallGraphError> {
         let scores = distance_centrality(
             &self.graph,
             DistanceCentrality::Harmonic,
             libcpg::CentralityBudget::default(),
         )?;
-        Ok(self.remap(&scores))
+        self.remap("harmonic", &scores)
     }
 }
 
@@ -266,16 +382,20 @@ mod tests {
         }
     }
 
+    fn graph(nodes: Vec<FunctionNode>, edges: Vec<RawCallEdge>) -> CallGraph {
+        CallGraph::build(nodes, edges).expect("valid call-graph fixture")
+    }
+
     #[test]
     fn build_empty_graph() {
-        let g = CallGraph::build(vec![], vec![]);
+        let g = graph(vec![], vec![]);
         assert_eq!(g.node_count(), 0);
         assert_eq!(g.edge_count(), 0);
     }
 
     #[test]
     fn build_assigns_node_indices() {
-        let g = CallGraph::build(vec![node(1, "a"), node(2, "b")], vec![edge(1, Some(2))]);
+        let g = graph(vec![node(1, "a"), node(2, "b")], vec![edge(1, Some(2))]);
         assert_eq!(g.node_count(), 2);
         assert_eq!(g.edge_count(), 1);
         assert!(g.symbol_to_node.contains_key(&1));
@@ -284,7 +404,7 @@ mod tests {
 
     #[test]
     fn unresolved_edges_are_skipped() {
-        let g = CallGraph::build(vec![node(1, "a"), node(2, "b")], vec![edge(1, None)]);
+        let g = graph(vec![node(1, "a"), node(2, "b")], vec![edge(1, None)]);
         assert_eq!(g.node_count(), 2);
         assert_eq!(g.edge_count(), 0);
     }
@@ -293,19 +413,39 @@ mod tests {
     fn ambiguous_name_edges_do_not_change_graph_topology() {
         let mut ambiguous = edge(1, Some(2));
         ambiguous.weight = 0.3;
-        let g = CallGraph::build(vec![node(1, "get"), node(2, "get")], vec![ambiguous]);
+        let g = graph(vec![node(1, "get"), node(2, "get")], vec![ambiguous]);
         assert_eq!(g.edge_count(), 0);
     }
 
     #[test]
-    fn edge_with_unknown_source_skipped() {
-        let g = CallGraph::build(vec![node(2, "b")], vec![edge(99, Some(2))]);
-        assert_eq!(g.edge_count(), 0);
+    fn construction_rejects_unknown_sources_duplicate_nodes_and_nonfinite_confidence() {
+        assert!(matches!(
+            CallGraph::build(vec![node(2, "b")], vec![edge(99, Some(2))]),
+            Err(CallGraphError::UnknownSource { symbol_id: 99 })
+        ));
+        assert!(matches!(
+            CallGraph::build(vec![node(1, "a"), node(1, "duplicate")], vec![]),
+            Err(CallGraphError::DuplicateSymbol { symbol_id: 1 })
+        ));
+        let mut nonfinite = edge(1, None);
+        nonfinite.weight = f64::NAN;
+        assert!(matches!(
+            CallGraph::build(vec![node(1, "a")], vec![nonfinite]),
+            Err(CallGraphError::InvalidConfidence { .. })
+        ));
+    }
+
+    #[test]
+    fn resolved_external_targets_remain_outside_the_project_projection() {
+        let graph = CallGraph::build(vec![node(1, "local")], vec![edge(1, Some(99))])
+            .expect("cross-project target is valid non-structural evidence");
+        assert_eq!(graph.node_count(), 1);
+        assert_eq!(graph.edge_count(), 0);
     }
 
     #[test]
     fn fan_out_counts_resolved_edges() {
-        let g = CallGraph::build(
+        let g = graph(
             vec![node(1, "a"), node(2, "b"), node(3, "c")],
             vec![edge(1, Some(2)), edge(1, Some(3))],
         );
@@ -316,7 +456,7 @@ mod tests {
 
     #[test]
     fn fan_in_counts_incoming() {
-        let g = CallGraph::build(
+        let g = graph(
             vec![node(1, "a"), node(2, "b"), node(3, "c")],
             vec![edge(1, Some(3)), edge(2, Some(3))],
         );
@@ -328,7 +468,7 @@ mod tests {
     #[test]
     fn sccs_detect_mutual_recursion() {
         // a → b → a
-        let g = CallGraph::build(
+        let g = graph(
             vec![node(1, "a"), node(2, "b")],
             vec![edge(1, Some(2)), edge(2, Some(1))],
         );
@@ -339,7 +479,7 @@ mod tests {
     #[test]
     fn sccs_separate_acyclic_chain() {
         // a → b → c (no cycles)
-        let g = CallGraph::build(
+        let g = graph(
             vec![node(1, "a"), node(2, "b"), node(3, "c")],
             vec![edge(1, Some(2)), edge(2, Some(3))],
         );
@@ -354,7 +494,7 @@ mod tests {
         // The first three functions form a triangle (2-core); the fourth is a
         // leaf (1-core). Non-contiguous symbol identifiers ensure the wrapper
         // is exercising the adapter back-map rather than dense identifiers.
-        let graph = CallGraph::build(
+        let graph = graph(
             vec![
                 node(41, "parse"),
                 node(7, "analyze"),
@@ -370,7 +510,7 @@ mod tests {
         );
 
         assert_eq!(
-            graph.kcore(),
+            graph.kcore().expect("valid k-core projection"),
             HashMap::from([(41, 2), (7, 2), (103, 2), (9001, 1)])
         );
     }
@@ -379,7 +519,7 @@ mod tests {
     fn generic_algorithms_run_on_call_graph() {
         // a → b → c → a (3-cycle) plus a → c. Exercises the genericized
         // algorithm library (Phase 1.1) on DiGraph<FunctionNode, CallEdge>.
-        let g = CallGraph::build(
+        let g = graph(
             vec![node(1, "a"), node(2, "b"), node(3, "c")],
             vec![
                 edge(1, Some(2)),
@@ -390,23 +530,28 @@ mod tests {
         );
 
         // PageRank: symbol_id-keyed, covers every node, conserves probability.
-        let pr = g.pagerank(0.85, 100, 1e-8);
+        let pr = g
+            .pagerank(PageRankOptions::default())
+            .expect("convergent call-graph PageRank");
         assert_eq!(pr.len(), 3);
         assert!(pr.contains_key(&1) && pr.contains_key(&2) && pr.contains_key(&3));
         let total: f64 = pr.values().sum();
         assert!((total - 1.0).abs() < 1e-4, "pagerank sum = {}", total);
 
         // Louvain: every node assigned a community, modularity finite.
-        let (comm, q) = g.louvain(1.0);
+        let (comm, q) = g.louvain(1.0).expect("complete Louvain partition");
         assert_eq!(comm.len(), 3);
         assert!(q.is_finite());
 
         // k-core + harmonic: symbol_id-keyed, cover every node.
-        assert_eq!(g.kcore().len(), 3);
+        assert_eq!(g.kcore().expect("valid k-core projection").len(), 3);
         assert_eq!(g.harmonic().expect("small call graph").len(), 3);
 
         // Sequential Brandes betweenness: non-negative for every node.
-        for (&sym, &v) in &g.betweenness(None) {
+        for (&sym, &v) in &g
+            .betweenness(None)
+            .expect("call graph fits the default Brandes budget")
+        {
             assert!(v >= 0.0, "negative betweenness for symbol {}", sym);
         }
     }

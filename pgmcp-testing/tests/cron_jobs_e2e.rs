@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use pgmcp::config::{CronConfig, VectorConfig};
+use pgmcp::cron::call_graph::run_call_graph;
 use pgmcp::cron::graph_analysis::run_graph_analysis;
 use pgmcp::cron::similarity::run_similarity_scan;
 use pgmcp::cron::topic_clustering::{run_global_topic_scan, topics_effective_signature};
@@ -316,18 +317,19 @@ async fn store_topics_does_not_stamp_signature() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn graph_analysis_writes_file_metrics_rows() {
+async fn graph_analysis_persists_exact_libcpg_file_centralities_deterministically() {
     let testdb = require_test_db!();
     let backend: Arc<dyn EmbeddingBackend> = Arc::new(DeterministicEmbeddingBackend::new(1024));
 
-    // Seed two files in the same project with at least one "use crate::"
-    // statement so the import extractor picks up an edge.
-    seed_chunks(
+    // Directed reference graph: A→B, A→C, B→C, C→A, D→C. Its PageRank
+    // values are the analytic four-node oracle in `oracle_graph_algorithms`;
+    // directed normalized Brandes scores are A=2/6 and C=3/6.
+    let (project_id, _) = seed_chunks(
         testdb.pool(),
         "delta",
         "/ws/delta",
-        "src/main.rs",
-        vec!["use crate::db::queries;\nfn main() {}"],
+        "src/a.rs",
+        vec!["use crate::b;\nuse crate::c;\npub fn a() {}"],
         &backend,
     )
     .await;
@@ -335,8 +337,26 @@ async fn graph_analysis_writes_file_metrics_rows() {
         testdb.pool(),
         "delta",
         "/ws/delta",
-        "src/db/queries.rs",
-        vec!["pub fn query() {}"],
+        "src/b.rs",
+        vec!["use crate::c;\npub fn b() {}"],
+        &backend,
+    )
+    .await;
+    seed_chunks(
+        testdb.pool(),
+        "delta",
+        "/ws/delta",
+        "src/c.rs",
+        vec!["use crate::a;\npub fn c() {}"],
+        &backend,
+    )
+    .await;
+    seed_chunks(
+        testdb.pool(),
+        "delta",
+        "/ws/delta",
+        "src/d.rs",
+        vec!["use crate::c;\npub fn d() {}"],
         &backend,
     )
     .await;
@@ -345,23 +365,184 @@ async fn graph_analysis_writes_file_metrics_rows() {
     let stats = Arc::new(StatsTracker::new());
     run_graph_analysis(db.as_ref(), &stats, None).await;
 
-    // Either file_metrics rows exist, or the analysis completed without rows
-    // (small graphs may produce no metrics). Either way, no panic is a win.
-    let (file_metrics_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM file_metrics")
-        .fetch_one(testdb.pool())
+    let read = || async {
+        sqlx::query_as::<_, (String, f64, f64)>(
+            "SELECT f.relative_path, fm.pagerank, fm.betweenness
+             FROM file_metrics fm
+             JOIN indexed_files f ON f.id = fm.file_id
+             WHERE fm.project_id = $1
+             ORDER BY f.relative_path",
+        )
+        .bind(project_id)
+        .fetch_all(testdb.pool())
         .await
-        .expect("count");
-    // Small corpus — zero rows is acceptable. Primary assertion is no panic.
-    let _ = file_metrics_count;
+        .expect("persisted file centralities")
+    };
+    let first = read().await;
+    assert_eq!(first.len(), 4);
+    let expected = [
+        ("src/a.rs", 0.372_526_851_328_434_16, 1.0 / 3.0),
+        ("src/b.rs", 0.195_823_911_814_584_5, 0.0),
+        ("src/c.rs", 0.394_149_236_856_981_33, 0.5),
+        ("src/d.rs", 0.037_5, 0.0),
+    ];
+    for ((path, pagerank, betweenness), (expected_path, expected_pr, expected_bt)) in
+        first.iter().zip(expected)
+    {
+        assert_eq!(path, expected_path);
+        assert!((pagerank - expected_pr).abs() <= 1.0e-6);
+        assert!((betweenness - expected_bt).abs() <= 1.0e-12);
+    }
 
-    // Graph build counter must have been incremented (proves the cron ran).
+    run_graph_analysis(db.as_ref(), &stats, None).await;
+    assert_eq!(read().await, first, "cron rerun must be bit-deterministic");
+
     let runs = stats
         .graph_build_runs
         .load(std::sync::atomic::Ordering::Relaxed);
-    assert!(
-        runs >= 1,
-        "graph_build_runs counter should have incremented"
+    assert_eq!(runs, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn call_graph_cron_persists_exact_libcpg_function_centralities_deterministically() {
+    let testdb = require_test_db!();
+    let backend: Arc<dyn EmbeddingBackend> = Arc::new(DeterministicEmbeddingBackend::new(1024));
+    let mut project_id = 0;
+    let mut functions = std::collections::BTreeMap::<&str, (i64, i64)>::new();
+
+    for name in ["a", "b", "c", "d"] {
+        let relative_path = format!("src/{name}.rs");
+        let content = format!("pub fn {name}() {{}}");
+        let (seeded_project_id, file_id) = seed_chunks(
+            testdb.pool(),
+            "call-delta",
+            "/ws/call-delta",
+            &relative_path,
+            vec![&content],
+            &backend,
+        )
+        .await;
+        project_id = seeded_project_id;
+        let symbol_id: i64 = sqlx::query_scalar(
+            "INSERT INTO file_symbols (file_id, name, kind, start_line, end_line)
+             VALUES ($1, $2, 'function', 1, 1)
+             RETURNING id",
+        )
+        .bind(file_id)
+        .bind(name)
+        .fetch_one(testdb.pool())
+        .await
+        .expect("function symbol");
+        sqlx::query(
+            "INSERT INTO function_metrics (function_id, file_id, project_id)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(symbol_id)
+        .bind(file_id)
+        .bind(project_id)
+        .execute(testdb.pool())
+        .await
+        .expect("function metrics seed");
+        functions.insert(name, (file_id, symbol_id));
+    }
+
+    for (source, target, source_line) in [
+        ("a", "b", 1),
+        ("a", "c", 2),
+        ("b", "c", 1),
+        ("c", "a", 1),
+        ("d", "c", 1),
+    ] {
+        let (source_file, source_symbol) = functions[source];
+        let (target_file, target_symbol) = functions[target];
+        sqlx::query(
+            "INSERT INTO symbol_references
+                (source_file_id, source_symbol_id, target_file_id, target_symbol_id,
+                 target_raw, ref_kind, source_line, resolution_confidence)
+             VALUES ($1, $2, $3, $4, $5, 'call', $6, 1.0)",
+        )
+        .bind(source_file)
+        .bind(source_symbol)
+        .bind(target_file)
+        .bind(target_symbol)
+        .bind(target)
+        .bind(source_line)
+        .execute(testdb.pool())
+        .await
+        .expect("resolved call reference");
+    }
+
+    let db: Arc<dyn DbClient> = Arc::new(testdb.pool().clone());
+    let stats = Arc::new(StatsTracker::new());
+    let read = || async {
+        sqlx::query_as::<_, (String, f64, f64)>(
+            "SELECT fs.name, fm.pagerank, fm.betweenness
+             FROM function_metrics fm
+             JOIN file_symbols fs ON fs.id = fm.function_id
+             WHERE fm.project_id = $1
+             ORDER BY fs.name",
+        )
+        .bind(project_id)
+        .fetch_all(testdb.pool())
+        .await
+        .expect("persisted function centralities")
+    };
+
+    run_call_graph(db.as_ref(), &stats, None).await;
+    let first = read().await;
+    let expected = [
+        ("a", 0.372_526_851_328_434_16, 1.0 / 3.0),
+        ("b", 0.195_823_911_814_584_5, 0.0),
+        ("c", 0.394_149_236_856_981_33, 0.5),
+        ("d", 0.037_5, 0.0),
+    ];
+    assert_eq!(first.len(), expected.len());
+    for ((name, pagerank, betweenness), (expected_name, expected_pr, expected_bt)) in
+        first.iter().zip(expected)
+    {
+        assert_eq!(name, expected_name);
+        assert!((pagerank - expected_pr).abs() <= 1.0e-6);
+        assert!((betweenness - expected_bt).abs() <= 1.0e-12);
+    }
+
+    run_call_graph(db.as_ref(), &stats, None).await;
+    assert_eq!(read().await, first, "cron rerun must be bit-deterministic");
+    assert_eq!(
+        stats
+            .call_graph_runs
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
     );
+
+    let (_, a_symbol) = functions["a"];
+    let before: (f64, f64) =
+        sqlx::query_as("SELECT betweenness, harmonic FROM function_metrics WHERE function_id = $1")
+            .bind(a_symbol)
+            .fetch_one(testdb.pool())
+            .await
+            .expect("bounded metrics before partial update");
+    queries::update_function_centralities(
+        testdb.pool(),
+        &[queries::FunctionCentralityUpdate {
+            function_id: a_symbol,
+            pagerank: 0.25,
+            betweenness: None,
+            community_id: 7,
+            coreness: 8,
+            harmonic: None,
+        }],
+    )
+    .await
+    .expect("partial bounded-centrality update");
+    let after: (f64, f64, i32, i32, f64) = sqlx::query_as(
+        "SELECT pagerank, betweenness, community_id, coreness, harmonic
+         FROM function_metrics WHERE function_id = $1",
+    )
+    .bind(a_symbol)
+    .fetch_one(testdb.pool())
+    .await
+    .expect("bounded metrics after partial update");
+    assert_eq!(after, (0.25, before.0, 7, 8, before.1));
 }
 
 #[tokio::test(flavor = "multi_thread")]

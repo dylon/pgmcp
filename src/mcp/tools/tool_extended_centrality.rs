@@ -233,7 +233,7 @@ pub async fn tool_extended_centrality(
                             source_symbol_id,
                             target_symbol_id: row.target_symbol_id,
                             target_raw: row.target_raw.clone(),
-                            weight: row.resolution_confidence.unwrap_or(0.5).max(0.05),
+                            weight: row.resolution_confidence.unwrap_or(0.0),
                         })
                         .ok_or_else(|| {
                             McpError::internal_error(
@@ -246,7 +246,8 @@ pub async fn tool_extended_centrality(
                         })
                 })
                 .collect::<Result<_, _>>()?;
-            let cg = CallGraph::build(nodes, edges);
+            let cg = CallGraph::build(nodes, edges)
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?;
             let scores = compute_metric(&cg.graph, metric, alpha, beta)?;
             scores
                 .into_iter()

@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use libcpg::{
     AnalysisError, CentralityBudget, CentralityKind, CentralityScores, EdgeCentralityScores,
-    IterationOptions, KatzOptions, NodeId, PageRankOptions, Spectral as LibcpgSpectral,
-    SpectralOptions,
+    IterationOptions, KatzOptions, NodeId, Spectral as LibcpgSpectral, SpectralOptions,
     analysis::{GraphProjection, ProjectionKind},
 };
+pub use libcpg::{BetweennessOptions, PageRankOptions};
 use petgraph::{
     graph::{DiGraph, NodeIndex},
     visit::EdgeRef,
@@ -492,6 +492,33 @@ pub fn pagerank<N, E>(
     let (projection, back_map) = to_projection(graph, |_| 1.0);
     let centrality = libcpg::pagerank(&projection, options);
     remap_node_centrality(ANALYSIS, CentralityKind::PageRank, &centrality, &back_map)
+}
+
+/// Computes directed vertex betweenness with libcpg and remaps every node.
+///
+/// [Brandes' algorithm](https://doi.org/10.1080/0022250X.2001.9990249)
+/// accumulates shortest-path dependency ratios for every source. Libcpg uses
+/// explicit heap-allocated queues and vectors, rescales deep path counts before
+/// they can overflow, and rejects requests whose modeled edge visits exceed
+/// `options.max_work` before traversal begins.
+pub fn betweenness_centrality<N, E>(
+    graph: &DiGraph<N, E>,
+    options: BetweennessOptions,
+) -> Result<ProjectedNodeCentrality, NodeCentralityError> {
+    const ANALYSIS: &str = "betweenness";
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let centrality = libcpg::betweenness_centrality(&projection, options).map_err(|source| {
+        NodeCentralityError::Analysis {
+            analysis: ANALYSIS,
+            source,
+        }
+    })?;
+    remap_node_centrality(
+        ANALYSIS,
+        CentralityKind::Betweenness,
+        &centrality,
+        &back_map,
+    )
 }
 
 /// Computes reverse PageRank with libcpg and remaps every node score.
@@ -1373,6 +1400,77 @@ mod tests {
     }
 
     #[test]
+    fn betweenness_adapter_preserves_directed_path_closed_form_and_budget_failure() {
+        let mut path = DiGraph::<&str, ()>::new();
+        let nodes: Vec<_> = ["source", "left", "right", "sink"]
+            .into_iter()
+            .map(|name| path.add_node(name))
+            .collect();
+        for edge in nodes.windows(2) {
+            path.add_edge(edge[0], edge[1], ());
+        }
+
+        let result = betweenness_centrality(&path, BetweennessOptions::default())
+            .expect("four-node path fits the default Brandes budget");
+        assert!(result.converged);
+        assert_eq!(result.iterations, nodes.len());
+        assert_eq!(
+            result.scores,
+            vec![
+                (nodes[0], 0.0),
+                (nodes[1], 1.0 / 3.0),
+                (nodes[2], 1.0 / 3.0),
+                (nodes[3], 0.0),
+            ]
+        );
+
+        let error = betweenness_centrality(
+            &path,
+            BetweennessOptions {
+                normalized: true,
+                max_work: 0,
+            },
+        )
+        .expect_err("non-empty traversal must respect a zero work budget");
+        assert!(matches!(
+            error,
+            NodeCentralityError::Analysis {
+                source: AnalysisError::BudgetExceeded {
+                    analysis: "betweenness",
+                    unit: "edge visits",
+                    cap: 0,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn betweenness_adapter_is_stack_safe_on_a_deep_directed_path() {
+        std::thread::Builder::new()
+            .name("deep-libcpg-brandes-adapter".into())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                const NODE_COUNT: usize = 2_048;
+                let mut graph = DiGraph::<(), ()>::new();
+                let nodes: Vec<_> = (0..NODE_COUNT).map(|_| graph.add_node(())).collect();
+                for edge in nodes.windows(2) {
+                    graph.add_edge(edge[0], edge[1], ());
+                }
+                let result = betweenness_centrality(&graph, BetweennessOptions::default())
+                    .expect("deep path fits the default Brandes budget");
+                assert_eq!(result.scores.len(), NODE_COUNT);
+                assert_eq!(result.iterations, NODE_COUNT);
+                assert!(result.converged);
+                assert!(result.scores.iter().all(|(_, score)| score.is_finite()));
+            })
+            .expect("small-stack Brandes test thread")
+            .join()
+            .expect("adapter and libcpg Brandes remain stack safe");
+    }
+
+    #[test]
     fn node_centrality_remapping_rejects_every_malformed_result_shape() {
         const ANALYSIS: &str = "personalized_pagerank";
         let kind = CentralityKind::PersonalizedPageRank;
@@ -1707,6 +1805,59 @@ mod tests {
         }
 
         #[test]
+        fn node_betweenness_adapter_matches_libcpg_and_is_edge_order_deterministic(
+            node_count in 1usize..24,
+            normalized in any::<bool>(),
+            edge_specs in vec((0usize..24, 0usize..24), 0..96),
+        ) {
+            let canonical: BTreeSet<_> = edge_specs
+                .into_iter()
+                .map(|(source, target)| (source % node_count, target % node_count))
+                .collect();
+            let build = |reverse: bool| {
+                let mut graph = DiGraph::<usize, ()>::new();
+                let nodes: Vec<_> =
+                    (0..node_count).map(|node| graph.add_node(node)).collect();
+                let edges: Vec<_> = canonical.iter().copied().collect();
+                let ordered: Box<dyn Iterator<Item = _>> = if reverse {
+                    Box::new(edges.into_iter().rev())
+                } else {
+                    Box::new(edges.into_iter())
+                };
+                for (source, target) in ordered {
+                    graph.add_edge(nodes[source], nodes[target], ());
+                }
+                graph
+            };
+            let forward = build(false);
+            let permuted = build(true);
+            let options = BetweennessOptions {
+                normalized,
+                max_work: u64::MAX,
+            };
+
+            let actual = betweenness_centrality(&forward, options)
+                .expect("generated Brandes projection");
+            let repeated = betweenness_centrality(&forward, options)
+                .expect("repeated generated Brandes projection");
+            let reordered = betweenness_centrality(&permuted, options)
+                .expect("edge-permuted generated Brandes projection");
+            prop_assert_eq!(&actual, &repeated);
+            prop_assert_eq!(&actual, &reordered);
+
+            let (projection, back_map) = to_projection(&forward, |_| 1.0);
+            let direct = remap_node_centrality(
+                "betweenness",
+                CentralityKind::Betweenness,
+                &libcpg::betweenness_centrality(&projection, options)
+                    .expect("generated direct libcpg Brandes projection"),
+                &back_map,
+            )
+            .expect("direct libcpg Brandes result remains aligned");
+            prop_assert_eq!(actual, direct);
+        }
+
+        #[test]
         fn personalized_pagerank_adapter_matches_libcpg_and_is_edge_order_deterministic(
             node_count in 1usize..24,
             primary_seed in 0usize..24,
@@ -1787,7 +1938,7 @@ mod tests {
         }
 
         #[test]
-        fn pagerank_adapter_matches_libcpg_and_legacy_with_edge_order_determinism(
+        fn pagerank_adapter_matches_libcpg_with_edge_order_determinism(
             node_count in 1usize..24,
             damping_millis in 0u16..=1_000,
             max_iterations in 0usize..40,
@@ -1828,21 +1979,6 @@ mod tests {
                 .expect("edge-permuted generated PageRank projection is valid");
             prop_assert_eq!(&actual, &repeated);
             prop_assert_eq!(&actual, &reordered);
-
-            let legacy = crate::graph::algorithms::pagerank(
-                &forward,
-                options.damping,
-                options.max_iterations,
-                options.tolerance,
-            );
-            for &(node, score) in &actual.scores {
-                let prior = legacy.scores[&node];
-                prop_assert!(
-                    (score - prior).abs() <= 1.0e-9,
-                    "node {} differs from the prior kernel: libcpg={score}, prior={prior}",
-                    node.index(),
-                );
-            }
 
             let (projection, back_map) = to_projection(&forward, |_| 1.0);
             let direct = libcpg::pagerank(&projection, options);

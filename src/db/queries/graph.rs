@@ -765,28 +765,46 @@ pub async fn update_function_fan_io(
 /// Owned by the call-graph cron; `upsert_function_metrics_batch` deliberately
 /// omits these columns from its ON CONFLICT clause so a metrics pass never
 /// resets them. Mirrors `update_function_fan_io`'s UNNEST shape.
-#[allow(clippy::type_complexity)]
+/// One checked function-centrality persistence update.
+///
+/// `None` for a bounded analysis means that the cron intentionally skipped
+/// that analysis and the existing database value must be preserved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FunctionCentralityUpdate {
+    /// Database identity from `file_symbols.id`.
+    pub function_id: i64,
+    /// PageRank probability.
+    pub pagerank: f64,
+    /// Directed normalized vertex betweenness, when evaluated.
+    pub betweenness: Option<f64>,
+    /// Louvain community identity.
+    pub community_id: i32,
+    /// K-core coreness.
+    pub coreness: i32,
+    /// Harmonic centrality, when evaluated.
+    pub harmonic: Option<f64>,
+}
+
 pub async fn update_function_centralities(
     pool: &PgPool,
-    // (function_id, pagerank, betweenness, community_id, coreness, harmonic)
-    rows: &[(i64, f64, f64, i32, i32, f64)],
+    rows: &[FunctionCentralityUpdate],
 ) -> Result<u64, sqlx::Error> {
     if rows.is_empty() {
         return Ok(0);
     }
-    let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
-    let pr: Vec<f64> = rows.iter().map(|r| r.1).collect();
-    let btw: Vec<f64> = rows.iter().map(|r| r.2).collect();
-    let comm: Vec<i32> = rows.iter().map(|r| r.3).collect();
-    let core: Vec<i32> = rows.iter().map(|r| r.4).collect();
-    let harm: Vec<f64> = rows.iter().map(|r| r.5).collect();
+    let ids: Vec<i64> = rows.iter().map(|r| r.function_id).collect();
+    let pr: Vec<f64> = rows.iter().map(|r| r.pagerank).collect();
+    let btw: Vec<Option<f64>> = rows.iter().map(|r| r.betweenness).collect();
+    let comm: Vec<i32> = rows.iter().map(|r| r.community_id).collect();
+    let core: Vec<i32> = rows.iter().map(|r| r.coreness).collect();
+    let harm: Vec<Option<f64>> = rows.iter().map(|r| r.harmonic).collect();
     let res = sqlx::query(
         "UPDATE function_metrics
          SET pagerank = u.pagerank,
-             betweenness = u.betweenness,
+             betweenness = COALESCE(u.betweenness, function_metrics.betweenness),
              community_id = u.community_id,
              coreness = u.coreness,
-             harmonic = u.harmonic
+             harmonic = COALESCE(u.harmonic, function_metrics.harmonic)
          FROM UNNEST($1::int8[], $2::float8[], $3::float8[], $4::int4[], $5::int4[], $6::float8[])
               AS u(function_id, pagerank, betweenness, community_id, coreness, harmonic)
          WHERE function_metrics.function_id = u.function_id",

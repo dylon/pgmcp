@@ -1,14 +1,21 @@
 //! Cron job: Graph analysis — import extraction, graph construction, metric computation.
 //!
-//! Extracts import dependencies from indexed file content, builds a petgraph DiGraph,
-//! computes PageRank, betweenness centrality, degree metrics, coupling/instability,
-//! and stores results in `code_graph_edges` and `file_metrics` tables.
+//! Extracts import dependencies from indexed file content, builds a directed
+//! graph, and stores graph and coupling metrics in `code_graph_edges` and
+//! `file_metrics`. Checked adapters delegate
+//! [PageRank](https://doi.org/10.1016/S0169-7552(98)00110-X) and sequential
+//! [Brandes betweenness](https://doi.org/10.1080/0022250X.2001.9990249) to
+//! libcpg. Non-convergence, budget exhaustion, or identity misalignment aborts
+//! the affected project before any partial metric rows are persisted.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use libcpg::{BetweennessOptions, PageRankOptions};
+use petgraph::graph::NodeIndex;
 use sqlx::PgPool;
+use thiserror::Error;
 use tracing::{error, info};
 
 use crate::db::DbClient;
@@ -17,6 +24,7 @@ use crate::graph::algorithms;
 use crate::graph::builder::{FileMetaRow, GraphEdgeRow};
 use crate::graph::cargo_layout::CrateLayout;
 use crate::graph::import_extractor::{self, RawImport};
+use crate::graph::libcpg_adapter::{NodeCentralityError, betweenness_centrality, pagerank};
 use crate::graph::metrics::{self, ModuleBucketer};
 use crate::graph::workspace_crate_map::WorkspaceCrateMap;
 use crate::stats::tracker::StatsTracker;
@@ -27,6 +35,23 @@ struct FileMetaLite {
     file_id: i64,
     relative_path: String,
     language: String,
+}
+
+#[derive(Debug, Error)]
+enum GraphAnalysisError {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Centrality(#[from] NodeCentralityError),
+    #[error("{analysis} did not converge within {iterations} iterations")]
+    NotConverged {
+        analysis: &'static str,
+        iterations: usize,
+    },
+    #[error("graph node {node} has no file identity")]
+    MissingFileIdentity { node: usize },
+    #[error("{analysis} omitted graph node {node}")]
+    MissingNodeScore { analysis: &'static str, node: usize },
 }
 
 /// Size of each content-fetch batch. Peak content RAM per project ≈
@@ -145,7 +170,7 @@ async fn analyze_project(
     project_name: &str,
     crate_map: &WorkspaceCrateMap,
     work_pool: Option<&Arc<crate::work_pool::pool::WorkPool>>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), GraphAnalysisError> {
     // This project's Cargo crate layout (intra-project cross-crate resolution +
     // crate-aware module bucketing) and worktree group key (worktree-safe
     // cross-project resolution).
@@ -342,13 +367,24 @@ async fn analyze_project(
         return Ok(());
     }
 
-    // Compute PageRank
-    let pr = algorithms::pagerank(&code_graph.graph, 0.85, 100, 1e-8);
+    // Compute deterministic unweighted PageRank through the checked libcpg
+    // projection boundary. A non-converged result is not persisted.
+    let pr = pagerank(&code_graph.graph, PageRankOptions::default())?;
+    if !pr.converged {
+        return Err(GraphAnalysisError::NotConverged {
+            analysis: "pagerank",
+            iterations: pr.iterations,
+        });
+    }
+    let pagerank: HashMap<NodeIndex, f64> = pr.scores.into_iter().collect();
 
     // Compute betweenness centrality (parallel when a WorkPool is provided).
     let betweenness = match work_pool {
         Some(wp) => algorithms::betweenness_centrality_parallel(&code_graph.graph, wp, None),
-        None => algorithms::betweenness_centrality(&code_graph.graph),
+        None => betweenness_centrality(&code_graph.graph, BetweennessOptions::default())?
+            .scores
+            .into_iter()
+            .collect(),
     };
 
     // Compute degrees
@@ -369,8 +405,7 @@ async fn analyze_project(
     // trait/interface. Files with no type symbols default to concrete (0,0).
     let abs_by_id: HashMap<i64, (i32, i32)> =
         crate::db::queries::file_abstract_type_counts(pool, project_id)
-            .await
-            .unwrap_or_default()
+            .await?
             .into_iter()
             .map(|(fid, a, c)| (fid, (a as i32, c as i32)))
             .collect();
@@ -417,15 +452,37 @@ async fn analyze_project(
     // Step 6: Upsert file_metrics
     let mut metrics_rows: Vec<FileMetricsRow> = Vec::new();
 
-    for &node_idx in code_graph.graph.node_indices().collect::<Vec<_>>().iter() {
-        let file_id = match code_graph.node_to_file_id.get(&node_idx) {
-            Some(&id) => id,
-            None => continue,
-        };
+    for node_idx in code_graph.graph.node_indices() {
+        let file_id = code_graph.node_to_file_id.get(&node_idx).copied().ok_or(
+            GraphAnalysisError::MissingFileIdentity {
+                node: node_idx.index(),
+            },
+        )?;
 
-        let (in_deg, out_deg) = degrees.get(&node_idx).copied().unwrap_or((0, 0));
-        let pr_score = pr.scores.get(&node_idx).copied().unwrap_or(0.0);
-        let between = betweenness.get(&node_idx).copied().unwrap_or(0.0);
+        let (in_deg, out_deg) =
+            degrees
+                .get(&node_idx)
+                .copied()
+                .ok_or(GraphAnalysisError::MissingNodeScore {
+                    analysis: "degree",
+                    node: node_idx.index(),
+                })?;
+        let pr_score =
+            pagerank
+                .get(&node_idx)
+                .copied()
+                .ok_or(GraphAnalysisError::MissingNodeScore {
+                    analysis: "pagerank",
+                    node: node_idx.index(),
+                })?;
+        let between =
+            betweenness
+                .get(&node_idx)
+                .copied()
+                .ok_or(GraphAnalysisError::MissingNodeScore {
+                    analysis: "betweenness",
+                    node: node_idx.index(),
+                })?;
         let (ca, ce) = file_coupling.get(&file_id).copied().unwrap_or((0, 0));
         let instability = if ca + ce > 0 {
             ce as f64 / (ca + ce) as f64

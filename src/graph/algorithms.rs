@@ -1,8 +1,9 @@
-//! Graph algorithms: PageRank, betweenness centrality, Louvain community detection, SCC.
+//! Remaining pgmcp-native graph algorithms.
 //!
 //! Louvain lives in `algorithms/louvain.rs` (extracted as part of the D.2
-//! god-file split); the rest stays here. Future extracts follow the same
-//! pattern: declare a sibling `mod` and `pub use` what was previously inline.
+//! god-file split). Deterministic PageRank and sequential Brandes centrality
+//! are owned by libcpg; the parallel Brandes worker remains here until its
+//! ordered libcpg source-partition migration.
 
 mod louvain;
 pub use louvain::*;
@@ -13,100 +14,6 @@ use std::sync::Arc;
 use petgraph::Direction;
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
-
-/// PageRank scores per node.
-pub struct PageRankResult {
-    pub scores: HashMap<NodeIndex, f64>,
-}
-
-/// Compute PageRank using power iteration.
-/// - `damping`: damping factor (default 0.85)
-/// - `max_iter`: maximum iterations (default 100)
-/// - `tolerance`: convergence threshold (default 1e-8)
-pub fn pagerank<N, E>(
-    graph: &DiGraph<N, E>,
-    damping: f64,
-    max_iter: usize,
-    tolerance: f64,
-) -> PageRankResult {
-    let n = graph.node_count();
-    if n == 0 {
-        return PageRankResult {
-            scores: HashMap::new(),
-        };
-    }
-
-    let nodes: Vec<NodeIndex> = graph.node_indices().collect();
-    let mut scores: HashMap<NodeIndex, f64> =
-        nodes.iter().map(|&ni| (ni, 1.0 / n as f64)).collect();
-
-    for _ in 0..max_iter {
-        let mut new_scores: HashMap<NodeIndex, f64> = HashMap::with_capacity(n);
-        let base = (1.0 - damping) / n as f64;
-
-        // Collect dangling node mass (nodes with no outgoing edges)
-        let mut dangling_sum = 0.0;
-        for &node in &nodes {
-            let out_deg = graph.neighbors_directed(node, Direction::Outgoing).count();
-            if out_deg == 0 {
-                dangling_sum += scores[&node];
-            }
-        }
-
-        let dangling_contrib = damping * dangling_sum / n as f64;
-
-        for &node in &nodes {
-            let mut incoming_sum = 0.0;
-            for neighbor in graph.neighbors_directed(node, Direction::Incoming) {
-                let out_deg = graph
-                    .neighbors_directed(neighbor, Direction::Outgoing)
-                    .count();
-                if out_deg > 0 {
-                    incoming_sum += scores[&neighbor] / out_deg as f64;
-                }
-            }
-            new_scores.insert(node, base + damping * incoming_sum + dangling_contrib);
-        }
-
-        // Check convergence
-        let max_diff = nodes
-            .iter()
-            .map(|ni| (new_scores[ni] - scores[ni]).abs())
-            .fold(0.0_f64, f64::max);
-
-        scores = new_scores;
-        if max_diff < tolerance {
-            break;
-        }
-    }
-
-    PageRankResult { scores }
-}
-
-/// Betweenness centrality per node using Brandes' algorithm.
-///
-/// Backward-compatible wrapper: runs the sequential single-threaded path.
-/// For parallel evaluation, see `betweenness_centrality_parallel`.
-pub fn betweenness_centrality<N, E>(graph: &DiGraph<N, E>) -> HashMap<NodeIndex, f64> {
-    let nodes: Vec<NodeIndex> = graph.node_indices().collect();
-    let n = nodes.len();
-    let mut centrality_vec = vec![0.0_f64; max_node_idx(&nodes) + 1];
-
-    if n <= 2 {
-        return centrality_map_from_vec(&nodes, &centrality_vec);
-    }
-
-    // Accumulate over all source nodes sequentially.
-    accumulate_brandes_for_sources(graph, &nodes, &nodes, &mut centrality_vec, None);
-
-    // Normalize for directed graph: divide by (n-1)(n-2)
-    let norm = ((n - 1) * (n - 2)) as f64;
-    for v in centrality_vec.iter_mut() {
-        *v /= norm;
-    }
-
-    centrality_map_from_vec(&nodes, &centrality_vec)
-}
 
 /// Parallelized Brandes betweenness centrality via the WorkPool.
 ///
@@ -202,91 +109,6 @@ pub fn betweenness_centrality_parallel<N, E>(
     }
 
     centrality_map_from_vec(&nodes, &centrality_vec)
-}
-
-/// Sequential Brandes accumulation — writes partial centrality contributions
-/// from `sources` into `centrality_vec` (indexed by node.index()).
-///
-/// Moved out of `betweenness_centrality` so both the sequential and parallel
-/// paths call identical code per-source. `should_cancel` is checked per source
-/// to allow fine-grained cancellation during long runs.
-fn accumulate_brandes_for_sources<N, E>(
-    graph: &DiGraph<N, E>,
-    all_nodes: &[NodeIndex],
-    sources: &[NodeIndex],
-    centrality_vec: &mut [f64],
-    should_cancel: Option<&dyn Fn() -> bool>,
-) {
-    let n_vec = centrality_vec.len();
-    let mut pred: Vec<Vec<NodeIndex>> = (0..n_vec).map(|_| Vec::new()).collect();
-    let mut sigma: Vec<f64> = vec![0.0; n_vec];
-    let mut dist: Vec<i64> = vec![-1; n_vec];
-    let mut delta: Vec<f64> = vec![0.0; n_vec];
-    let mut stack: Vec<NodeIndex> = Vec::with_capacity(n_vec);
-    let mut queue: std::collections::VecDeque<NodeIndex> =
-        std::collections::VecDeque::with_capacity(n_vec);
-
-    for &s in sources {
-        if let Some(cancel) = should_cancel
-            && cancel()
-        {
-            return;
-        }
-        // Reset per-source state (indices touched since last reset).
-        // Since we don't track "touched" nodes, just reset all (O(n_vec) —
-        // fine: it's linear in the graph size, which the algorithm itself is
-        // O(nm) anyway).
-        for p in pred.iter_mut() {
-            p.clear();
-        }
-        for v in sigma.iter_mut() {
-            *v = 0.0;
-        }
-        for v in dist.iter_mut() {
-            *v = -1;
-        }
-        for v in delta.iter_mut() {
-            *v = 0.0;
-        }
-        stack.clear();
-        queue.clear();
-
-        sigma[s.index()] = 1.0;
-        dist[s.index()] = 0;
-        queue.push_back(s);
-
-        while let Some(v) = queue.pop_front() {
-            stack.push(v);
-            let d_v = dist[v.index()];
-            for w in graph.neighbors_directed(v, Direction::Outgoing) {
-                if dist[w.index()] < 0 {
-                    dist[w.index()] = d_v + 1;
-                    queue.push_back(w);
-                }
-                if dist[w.index()] == d_v + 1 {
-                    sigma[w.index()] += sigma[v.index()];
-                    pred[w.index()].push(v);
-                }
-            }
-        }
-
-        while let Some(w) = stack.pop() {
-            let sigma_w = sigma[w.index()];
-            if sigma_w > 0.0 {
-                let delta_w = delta[w.index()];
-                let preds = &pred[w.index()];
-                for &p in preds {
-                    let contrib = (sigma[p.index()] / sigma_w) * (1.0 + delta_w);
-                    delta[p.index()] += contrib;
-                }
-            }
-            if w != s {
-                centrality_vec[w.index()] += delta[w.index()];
-            }
-        }
-    }
-
-    let _ = all_nodes; // retained param for API symmetry; currently unused here.
 }
 
 /// Compact representation of the graph for parallel Brandes workers.
@@ -500,8 +322,12 @@ pub fn compute_degrees<N, E>(graph: &DiGraph<N, E>) -> HashMap<NodeIndex, (usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::libcpg_adapter::{
+        betweenness_centrality as libcpg_betweenness, pagerank as libcpg_pagerank,
+    };
     use crate::graph::{CodeGraph, EdgeType, EdgeWeight, FileNode};
     use crate::work_pool::pool::WorkPool;
+    use libcpg::{BetweennessOptions, PageRankOptions};
     use std::sync::atomic::AtomicBool;
 
     fn make_test_graph(n: usize) -> DiGraph<FileNode, EdgeWeight> {
@@ -538,11 +364,35 @@ mod tests {
         g
     }
 
+    fn pagerank_scores<N, E>(
+        graph: &DiGraph<N, E>,
+        max_iterations: usize,
+    ) -> HashMap<NodeIndex, f64> {
+        let result = libcpg_pagerank(
+            graph,
+            PageRankOptions {
+                max_iterations,
+                ..PageRankOptions::default()
+            },
+        )
+        .expect("well-formed test projection");
+        assert!(result.converged, "test PageRank must converge");
+        result.scores.into_iter().collect()
+    }
+
+    fn betweenness_scores<N, E>(graph: &DiGraph<N, E>) -> HashMap<NodeIndex, f64> {
+        libcpg_betweenness(graph, BetweennessOptions::default())
+            .expect("test projection fits the default Brandes budget")
+            .scores
+            .into_iter()
+            .collect()
+    }
+
     #[test]
     fn test_betweenness_parallel_matches_sequential() {
         let graph = make_test_graph(50);
 
-        let seq = betweenness_centrality(&graph);
+        let seq = betweenness_scores(&graph);
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let pool = Arc::new(WorkPool::new(2, 4, 4, Arc::clone(&shutdown)));
@@ -568,7 +418,7 @@ mod tests {
     #[test]
     fn test_betweenness_small_graph_returns_zeros() {
         let graph = make_test_graph(2);
-        let result = betweenness_centrality(&graph);
+        let result = betweenness_scores(&graph);
         for &v in result.values() {
             assert_eq!(v, 0.0);
         }
@@ -617,8 +467,8 @@ mod tests {
         #[test]
         fn prop_pagerank_scores_sum_to_one(n in 2usize..30) {
             let graph = make_test_graph(n);
-            let result = pagerank(&graph, 0.85, 100, 1e-8);
-            let total: f64 = result.scores.values().sum();
+            let scores = pagerank_scores(&graph, 100);
+            let total: f64 = scores.values().sum();
             prop_assert!((total - 1.0).abs() < 1e-4,
                 "PageRank sum = {} (expected ≈ 1)", total);
         }
@@ -627,8 +477,8 @@ mod tests {
         #[test]
         fn prop_pagerank_scores_nonnegative(n in 1usize..30) {
             let graph = make_test_graph(n);
-            let result = pagerank(&graph, 0.85, 100, 1e-8);
-            for (&node, &score) in &result.scores {
+            let scores = pagerank_scores(&graph, 100);
+            for (&node, &score) in &scores {
                 prop_assert!(score >= 0.0,
                     "node {:?} has negative PageRank {}", node, score);
             }
@@ -638,8 +488,8 @@ mod tests {
         #[test]
         fn prop_pagerank_covers_every_node(n in 1usize..30) {
             let graph = make_test_graph(n);
-            let result = pagerank(&graph, 0.85, 50, 1e-8);
-            prop_assert_eq!(result.scores.len(), graph.node_count());
+            let scores = pagerank_scores(&graph, 50);
+            prop_assert_eq!(scores.len(), graph.node_count());
         }
 
         /// Tarjan SCC partitions every node into exactly one component.
@@ -663,7 +513,7 @@ mod tests {
         #[test]
         fn prop_brandes_parallel_matches_sequential(n in 4usize..20) {
             let graph = make_test_graph(n);
-            let seq = betweenness_centrality(&graph);
+            let seq = betweenness_scores(&graph);
             let shutdown = Arc::new(AtomicBool::new(false));
             let pool = Arc::new(WorkPool::new(2, 4, 4, Arc::clone(&shutdown)));
             let par = betweenness_centrality_parallel(&graph, &pool, None);
@@ -680,7 +530,7 @@ mod tests {
         #[test]
         fn prop_betweenness_zero_for_tiny_graph(n in 0usize..=2) {
             let graph = make_test_graph(n);
-            let result = betweenness_centrality(&graph);
+            let result = betweenness_scores(&graph);
             for &v in result.values() {
                 prop_assert_eq!(v, 0.0);
             }
@@ -712,7 +562,7 @@ mod tests {
         #[test]
         fn prop_betweenness_in_unit_interval(n in 3usize..30) {
             let graph = make_test_graph(n);
-            let bc = betweenness_centrality(&graph);
+            let bc = betweenness_scores(&graph);
             for (&node, &v) in &bc {
                 prop_assert!((0.0..=1.0 + 1e-6).contains(&v),
                     "node {:?} has betweenness {} outside [0, 1]", node, v);
@@ -725,16 +575,16 @@ mod tests {
         #[test]
         fn prop_pagerank_invariant_score_multiset_under_relabel(n in 3usize..12) {
             let graph = make_test_graph(n);
-            let pr = pagerank(&graph, 0.85, 100, 1e-8);
-            let mut scores: Vec<f64> = pr.scores.values().copied().collect();
-            scores.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let pr = pagerank_scores(&graph, 100);
+            let mut scores: Vec<f64> = pr.values().copied().collect();
+            scores.sort_by(f64::total_cmp);
             // Make a second isomorphic graph with same edges and same node
             // count — same `make_test_graph(n)` call produces identical
             // structure. The multiset of scores must match.
             let graph2 = make_test_graph(n);
-            let pr2 = pagerank(&graph2, 0.85, 100, 1e-8);
-            let mut scores2: Vec<f64> = pr2.scores.values().copied().collect();
-            scores2.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let pr2 = pagerank_scores(&graph2, 100);
+            let mut scores2: Vec<f64> = pr2.values().copied().collect();
+            scores2.sort_by(f64::total_cmp);
             prop_assert_eq!(scores.len(), scores2.len());
             for (a, b) in scores.iter().zip(scores2.iter()) {
                 prop_assert!((a - b).abs() < 1e-6);
@@ -775,7 +625,7 @@ mod tests {
         #[test]
         fn prop_betweenness_zero_for_dead_end_nodes(n in 5usize..15) {
             let graph = make_test_graph(n);
-            let bc = betweenness_centrality(&graph);
+            let bc = betweenness_scores(&graph);
             for node in graph.node_indices() {
                 let out_deg = graph
                     .neighbors_directed(node, Direction::Outgoing)

@@ -1,16 +1,17 @@
 //! Regression test for Phase 6 (parallelized Brandes betweenness).
 //!
 //! Asserts that `betweenness_centrality_parallel` returns numerically-
-//! equivalent results to the sequential `betweenness_centrality` on a
-//! synthetic directed graph. Because both paths accumulate identical
-//! contributions per source, the result must be bit-exact up to the
-//! summation-order tolerance (we use 1e-9 max-absolute-error).
+//! equivalent results to libcpg's sequential `betweenness_centrality` on a
+//! synthetic directed graph. The implementations use independent reduction
+//! paths, so equality is checked with a `1e-9` maximum absolute tolerance.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use libcpg::BetweennessOptions;
 use petgraph::graph::DiGraph;
-use pgmcp::graph::algorithms::{betweenness_centrality, betweenness_centrality_parallel};
+use pgmcp::graph::algorithms::betweenness_centrality_parallel;
+use pgmcp::graph::libcpg_adapter::betweenness_centrality;
 use pgmcp::graph::{EdgeType, EdgeWeight, FileNode};
 use pgmcp::work_pool::pool::WorkPool;
 
@@ -78,7 +79,12 @@ fn parallel_matches_sequential_on_small_ring() {
     let shutdown = Arc::new(AtomicBool::new(false));
     let pool = Arc::new(WorkPool::new(2, 4, 4, Arc::clone(&shutdown)));
 
-    let seq = betweenness_centrality(&graph);
+    let seq: std::collections::HashMap<_, _> =
+        betweenness_centrality(&graph, BetweennessOptions::default())
+            .expect("small ring fits libcpg's default Brandes budget")
+            .scores
+            .into_iter()
+            .collect();
     let par = betweenness_centrality_parallel(&graph, &pool, None);
 
     assert_eq!(

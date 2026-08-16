@@ -1,7 +1,7 @@
 //! Numerical oracle tests for graph algorithms.
 //!
 //! Each test builds a small canonical graph (textbook / paper / hand-
-//! computed), runs pgmcp's algorithm, and asserts against constants
+//! computed), runs pgmcp's checked libcpg adapter, and asserts against constants
 //! that were derived from a published source — not from a re-run of
 //! pgmcp itself. The constants and their derivations are documented
 //! inline so they can be independently verified.
@@ -17,8 +17,9 @@ use std::collections::{HashMap, HashSet};
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 
-use pgmcp::graph::algorithms::{
-    betweenness_centrality, find_cycles, louvain_communities, pagerank,
+use pgmcp::graph::algorithms::{find_cycles, louvain_communities};
+use pgmcp::graph::libcpg_adapter::{
+    BetweennessOptions, PageRankOptions, betweenness_centrality, pagerank,
 };
 use pgmcp::graph::metrics::{compute_module_metrics, update_abstractness};
 use pgmcp::graph::{CodeGraph, EdgeType, EdgeWeight, FileNode};
@@ -71,6 +72,32 @@ fn into_code_graph(g: DiGraph<FileNode, EdgeWeight>) -> CodeGraph {
     }
 }
 
+fn pagerank_scores(
+    graph: &DiGraph<FileNode, EdgeWeight>,
+    max_iterations: usize,
+    tolerance: f64,
+) -> HashMap<NodeIndex, f64> {
+    let result = pagerank(
+        graph,
+        PageRankOptions {
+            damping: 0.85,
+            max_iterations,
+            tolerance,
+        },
+    )
+    .expect("well-formed PageRank oracle projection");
+    assert!(result.converged, "PageRank oracle must converge");
+    result.scores.into_iter().collect()
+}
+
+fn betweenness_scores(graph: &DiGraph<FileNode, EdgeWeight>) -> HashMap<NodeIndex, f64> {
+    betweenness_centrality(graph, BetweennessOptions::default())
+        .expect("Brandes oracle projection fits the default work budget")
+        .scores
+        .into_iter()
+        .collect()
+}
+
 // ============================================================================
 // 1. PageRank — 4-node Wikipedia-style graph
 // ============================================================================
@@ -99,7 +126,7 @@ fn pagerank_wikipedia_4node_matches_paper() {
     add_import(&mut g, c, a);
     add_import(&mut g, d, c);
 
-    let result = pagerank(&g, 0.85, 200, 1e-10);
+    let result = pagerank_scores(&g, 200, 1e-10);
 
     // Derivation (with d = 0.85, n = 4, base = (1-d)/n = 0.0375):
     //   PR(D) = 0.0375
@@ -129,10 +156,10 @@ fn pagerank_wikipedia_4node_matches_paper() {
     let expected_c: f64 = 0.39414982;
     let expected_d: f64 = 0.0375;
 
-    let pr_a = result.scores[&a];
-    let pr_b = result.scores[&b];
-    let pr_c = result.scores[&c];
-    let pr_d = result.scores[&d];
+    let pr_a = result[&a];
+    let pr_b = result[&b];
+    let pr_c = result[&c];
+    let pr_d = result[&d];
 
     assert!(
         (pr_a - expected_a).abs() < PR_TOL,
@@ -174,9 +201,9 @@ fn pagerank_two_node_mutual_is_uniform() {
     let b = add_node(&mut g, 2, "B.rs");
     add_import(&mut g, a, b);
     add_import(&mut g, b, a);
-    let result = pagerank(&g, 0.85, 100, 1e-10);
-    let pr_a = result.scores[&a];
-    let pr_b = result.scores[&b];
+    let result = pagerank_scores(&g, 100, 1e-10);
+    let pr_a = result[&a];
+    let pr_b = result[&b];
     assert!((pr_a - 0.5).abs() < 1e-9, "PR(A) = {pr_a}, expected 0.5");
     assert!((pr_b - 0.5).abs() < 1e-9, "PR(B) = {pr_b}, expected 0.5");
 }
@@ -200,15 +227,15 @@ fn pagerank_dangling_nodes_redistribute_symmetrically() {
     let c = add_node(&mut g, 3, "C.rs");
     add_import(&mut g, a, b);
     add_import(&mut g, a, c);
-    let result = pagerank(&g, 0.85, 200, 1e-10);
-    let pr_b = result.scores[&b];
-    let pr_c = result.scores[&c];
+    let result = pagerank_scores(&g, 200, 1e-10);
+    let pr_b = result[&b];
+    let pr_c = result[&c];
     assert!(
         (pr_b - pr_c).abs() < 1e-9,
         "B/C symmetric, got PR(B)={pr_b}, PR(C)={pr_c}"
     );
     // Sum to 1.
-    let pr_a = result.scores[&a];
+    let pr_a = result[&a];
     let sum = pr_a + pr_b + pr_c;
     assert!((sum - 1.0).abs() < 1e-6, "scores must sum to 1, got {sum}");
 }
@@ -246,7 +273,7 @@ fn betweenness_5node_bidirectional_path_matches_hand_computed() {
     add_undirected_pair(&mut g, n2, n3);
     add_undirected_pair(&mut g, n3, n4);
 
-    let bc = betweenness_centrality(&g);
+    let bc = betweenness_scores(&g);
     // BC values live in [0, 1] after normalization.
     let tol = 1e-9;
     assert!((bc[&n0] - 0.0).abs() < tol, "BC(n0) = {}", bc[&n0]);
@@ -272,7 +299,7 @@ fn betweenness_3node_star_centre_is_one() {
     let leaf_b = add_node(&mut g, 3, "leaf_b.rs");
     add_undirected_pair(&mut g, leaf_a, centre);
     add_undirected_pair(&mut g, leaf_b, centre);
-    let bc = betweenness_centrality(&g);
+    let bc = betweenness_scores(&g);
     let tol = 1e-9;
     assert!(
         (bc[&centre] - 1.0).abs() < tol,
@@ -320,7 +347,7 @@ fn betweenness_bowtie_bridge_node_has_highest_centrality() {
     add_undirected_pair(&mut g, bridge, n4);
     add_undirected_pair(&mut g, n3, n4);
 
-    let bc = betweenness_centrality(&g);
+    let bc = betweenness_scores(&g);
     let tol = 1e-9;
     // Bridge carries all 8 ordered cross-triangle paths.
     assert!(

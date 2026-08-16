@@ -2,8 +2,11 @@
 //!
 //! For each project, reads `symbol_references` rows with `ref_kind='call'`,
 //! materializes them into `code_graph_edges` rows with `edge_type='call'`,
-//! then builds an in-process `CallGraph` to compute `fan_in` / `fan_out`
-//! per function which is upserted back into `function_metrics`.
+//! then builds an in-process `CallGraph` to compute fan-in, fan-out, PageRank,
+//! directed vertex betweenness, communities, coreness, and harmonic centrality
+//! per function. Every centrality result is checked for identity, convergence,
+//! and work-budget failures before the centrality write; failures therefore do
+//! not manufacture or persist zero-valued substitutes.
 //!
 //! Sequenced after `function-metrics` (which guarantees `function_metrics`
 //! rows exist for the symbols whose fan-in/fan-out we update) and after
@@ -13,19 +16,22 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use chrono::Utc;
+use libcpg::PageRankOptions;
 use sqlx::PgPool;
+use thiserror::Error;
 use tracing::{error, info, warn};
 
 use crate::db::DbClient;
 use crate::db::queries;
-use crate::graph::call_graph::{CallGraph, FunctionNode, RawCallEdge};
+use crate::graph::call_graph::{CallGraph, CallGraphError, FunctionNode, RawCallEdge};
 use crate::stats::tracker::StatsTracker;
 
-/// Brandes betweenness is parallelized via the WorkPool, but harmonic
+/// Brandes betweenness is parallelized via the work pool, but harmonic
 /// centrality (and the sequential betweenness fallback when no pool is
-/// available) is O(V·E) with no parallel variant. Skip those two on call
+/// available) scales with the product of vertex and edge counts and has no
+/// parallel variant. Skip those two on call
 /// graphs larger than this to keep the Low-priority cron bounded; skipped
-/// functions keep the 0.0 column default.
+/// functions retain their prior persisted bounded-analysis values.
 const DENSE_CENTRALITY_MAX_NODES: usize = 8000;
 
 pub async fn run_call_graph(
@@ -149,12 +155,24 @@ struct CallGraphStats {
     functions_updated: u64,
 }
 
+#[derive(Debug, Error)]
+enum CallGraphCronError {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Graph(#[from] CallGraphError),
+    #[error(
+        "call-edge query returned a row without a source symbol for target {target_symbol_id:?}"
+    )]
+    MissingSourceSymbol { target_symbol_id: Option<i64> },
+}
+
 async fn analyze_project(
     pool: &PgPool,
     project_id: i32,
     project_name: &str,
     work_pool: Option<&Arc<crate::work_pool::pool::WorkPool>>,
-) -> Result<CallGraphStats, sqlx::Error> {
+) -> Result<CallGraphStats, CallGraphCronError> {
     let start = std::time::Instant::now();
 
     // Step 1: delete prior call edges so re-runs are idempotent.
@@ -189,33 +207,47 @@ async fn analyze_project(
             is_method: n.parent_id.is_some(),
         })
         .collect();
-
     let edges: Vec<RawCallEdge> = raws
         .iter()
-        .filter_map(|r| {
-            r.source_symbol_id.map(|src| RawCallEdge {
-                source_symbol_id: src,
-                target_symbol_id: r.target_symbol_id,
-                target_raw: r.target_raw.clone(),
-                // Phase 4.1: weight the edge by its resolution confidence (with a
-                // small floor so low-confidence edges still participate) — so
-                // PageRank / betweenness / Louvain over the call graph discount
-                // ambiguous bare-name guesses instead of treating every edge as
-                // certain.
-                weight: r.resolution_confidence.unwrap_or(0.5).max(0.05),
+        .map(|row| {
+            let source_symbol_id =
+                row.source_symbol_id
+                    .ok_or(CallGraphCronError::MissingSourceSymbol {
+                        target_symbol_id: row.target_symbol_id,
+                    })?;
+            Ok(RawCallEdge {
+                source_symbol_id,
+                target_symbol_id: row.target_symbol_id,
+                target_raw: row.target_raw.clone(),
+                // Missing confidence is not structural evidence; this matches
+                // `bulk_insert_call_edges` rather than promoting legacy NULLs
+                // to the inclusion threshold.
+                weight: row.resolution_confidence.unwrap_or(0.0),
             })
         })
-        .collect();
+        .collect::<Result<_, CallGraphCronError>>()?;
 
-    let graph = CallGraph::build(nodes, edges);
+    let graph = CallGraph::build(nodes, edges)?;
 
     // Step 5: compute fan_in/fan_out per symbol_id and persist into function_metrics.
     let fan_in = graph.fan_in_per_function();
     let fan_out = graph.fan_out_per_function();
     let mut triples: Vec<(i64, i32, i32)> = Vec::with_capacity(graph.node_count());
     for sym_id in graph.symbol_to_node.keys() {
-        let fi = fan_in.get(sym_id).copied().unwrap_or(0) as i32;
-        let fo = fan_out.get(sym_id).copied().unwrap_or(0) as i32;
+        let fi = fan_in
+            .get(sym_id)
+            .copied()
+            .ok_or(CallGraphError::MissingScore {
+                analysis: "fan-in",
+                symbol_id: *sym_id,
+            })? as i32;
+        let fo = fan_out
+            .get(sym_id)
+            .copied()
+            .ok_or(CallGraphError::MissingScore {
+                analysis: "fan-out",
+                symbol_id: *sym_id,
+            })? as i32;
         triples.push((*sym_id, fi, fo));
     }
     let updated = queries::update_function_fan_io(pool, &triples).await?;
@@ -226,29 +258,18 @@ async fn analyze_project(
     // the WorkPool; harmonic centrality (no parallel variant) and the
     // sequential betweenness fallback are gated by DENSE_CENTRALITY_MAX_NODES.
     let n_nodes = graph.node_count();
-    let pagerank = graph.pagerank(0.85, 100, 1e-8);
-    let (communities, modularity) = graph.louvain(1.0);
-    let coreness = graph.kcore();
+    let pagerank = graph.pagerank(PageRankOptions::default())?;
+    let (communities, modularity) = graph.louvain(1.0)?;
+    let coreness = graph.kcore()?;
     let betweenness = if work_pool.is_some() || n_nodes <= DENSE_CENTRALITY_MAX_NODES {
-        graph.betweenness(work_pool)
+        Some(graph.betweenness(work_pool)?)
     } else {
-        std::collections::HashMap::new()
+        None
     };
     let harmonic = if n_nodes <= DENSE_CENTRALITY_MAX_NODES {
-        match graph.harmonic() {
-            Ok(scores) => scores,
-            Err(error) => {
-                warn!(
-                    project = %project_name,
-                    nodes = n_nodes,
-                    %error,
-                    "Call-graph: libcpg harmonic centrality unavailable"
-                );
-                std::collections::HashMap::new()
-            }
-        }
+        Some(graph.harmonic()?)
     } else {
-        std::collections::HashMap::new()
+        None
     };
     if n_nodes > DENSE_CENTRALITY_MAX_NODES {
         info!(
@@ -261,14 +282,48 @@ async fn analyze_project(
         );
     }
 
-    let mut centrality_rows: Vec<(i64, f64, f64, i32, i32, f64)> = Vec::with_capacity(n_nodes);
+    let mut centrality_rows = Vec::with_capacity(n_nodes);
     for sym_id in graph.symbol_to_node.keys() {
-        let pr = pagerank.get(sym_id).copied().unwrap_or(0.0);
-        let bt = betweenness.get(sym_id).copied().unwrap_or(0.0);
-        let comm = communities.get(sym_id).map(|&c| c as i32).unwrap_or(-1);
-        let core = coreness.get(sym_id).copied().unwrap_or(0) as i32;
-        let harm = harmonic.get(sym_id).copied().unwrap_or(0.0);
-        centrality_rows.push((*sym_id, pr, bt, comm, core, harm));
+        let required = |analysis: &'static str, scores: &std::collections::HashMap<i64, f64>| {
+            scores
+                .get(sym_id)
+                .copied()
+                .ok_or(CallGraphError::MissingScore {
+                    analysis,
+                    symbol_id: *sym_id,
+                })
+        };
+        let pr = required("pagerank", &pagerank)?;
+        let bt = betweenness
+            .as_ref()
+            .map(|scores| required("betweenness", scores))
+            .transpose()?;
+        let comm = communities
+            .get(sym_id)
+            .copied()
+            .ok_or(CallGraphError::MissingScore {
+                analysis: "louvain",
+                symbol_id: *sym_id,
+            })? as i32;
+        let core = coreness
+            .get(sym_id)
+            .copied()
+            .ok_or(CallGraphError::MissingScore {
+                analysis: "k-core",
+                symbol_id: *sym_id,
+            })? as i32;
+        let harm = harmonic
+            .as_ref()
+            .map(|scores| required("harmonic", scores))
+            .transpose()?;
+        centrality_rows.push(queries::FunctionCentralityUpdate {
+            function_id: *sym_id,
+            pagerank: pr,
+            betweenness: bt,
+            community_id: comm,
+            coreness: core,
+            harmonic: harm,
+        });
     }
     let centralities_updated =
         queries::update_function_centralities(pool, &centrality_rows).await?;
