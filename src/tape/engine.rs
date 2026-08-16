@@ -35,11 +35,11 @@
 //!
 //! - if it is **dirty**, `data_plane.put` writes it back (a supersession — see
 //!   [`crate::tape::data_plane`]) — exactly once;
+//! - `store::evict_page` records the [`EvictReason`], after which the page is
+//!   removed from the in-memory working set;
 //! - then the **demotion ladder** asks `data_plane.summary_of([victim])` for a
 //!   compact `SummaryNode`; if one exists, is smaller than the victim, and is
 //!   not already resident, it is paged in to stand in for the evicted leaf;
-//! - finally the page is removed from the working set and `store::evict_page`
-//!   records the [`EvictReason`].
 //!
 //! Pinned pages are never evicted.
 //!
@@ -725,14 +725,18 @@ impl<'a, D: TapeDataPlane> PagingEngine<'a, D> {
             })?;
         }
 
-        // Remove the victim FIRST (free its tokens), then page in any demotion
-        // summary into the freed space. This ordering keeps `resident_tokens`
+        // Record the durable transition before mutating memory. `evict_page`
+        // requires exactly one existing row, so a missing audit record leaves the
+        // caller's working set intact and fails closed instead of losing history.
+        store::evict_page(self.pool, &ws.session_key, ws.state_cursor, addr, reason).await?;
+
+        // Remove the victim (free its tokens), then page in any demotion summary
+        // into the freed space. This ordering keeps `resident_tokens`
         // monotonically within budget at every step — the summary is admitted
         // into headroom the eviction just created, never transiently over-budget.
         if let Some(removed) = ws.pages.remove(addr) {
             ws.resident_tokens = ws.resident_tokens.saturating_sub(removed.est_tokens);
         }
-        store::evict_page(self.pool, &ws.session_key, ws.state_cursor, addr, reason).await?;
         outcome.evicted.push(addr.clone());
 
         // Demotion ladder: try to page in a compact summary standing in for the
@@ -947,38 +951,16 @@ mod tests {
     // ----------------------------------------------------------------------
     // DB-backed engine tests (TTL eviction + admit_scratch). These exercise the
     // persisted residency paths (bump_clock / evict_page / save_working_set), so
-    // they need a pool; they SKIP when no DB is reachable (self-contained — see
-    // the same rationale in `crate::tape::store`'s test module). The data plane is
-    // the in-memory `MockTapeDataPlane` (a full contract impl, not a stub).
+    // they need a pool; they SKIP only when no test-DB URL is configured. A
+    // configured database that cannot connect or migrate is a test failure, not a
+    // reason to hide the test. The data plane is the in-memory
+    // `MockTapeDataPlane` (a full contract impl, not a stub).
     // ----------------------------------------------------------------------
 
     use crate::tape::data_plane::{MockTapeDataPlane, TreePath};
 
     async fn engine_test_pool() -> Option<PgPool> {
-        use sqlx::postgres::PgPoolOptions;
-        // ONLY an isolated test DB (`PGMCP_TEST_DATABASE_URL`) — NEVER the live
-        // default DB: these tests mutate working-set rows and run migrations, which
-        // must not touch a production corpus (and the live DB may carry a 765k-row
-        // memory_unified matview whose rebuild would be ruinous here). Skip cleanly
-        // when unset.
-        let url = std::env::var("PGMCP_TEST_DATABASE_URL").ok()?;
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&url)
-            .await
-            .ok()?;
-        // Ensure the schema matches the code (idempotent; brings v51/v52/v53 — the
-        // working_set tables, the `content` column, and the relaxed session FK — up
-        // to date) so these DB-backed tests are self-contained against any reachable
-        // isolated test DB rather than depending on its prior migration state.
-        crate::db::migrations::run_migrations(
-            &pool,
-            &crate::config::VectorConfig::default(),
-            false,
-        )
-        .await
-        .ok()?;
-        Some(pool)
+        crate::tape::test_pool().await
     }
 
     async fn purge(pool: &PgPool, session_key: &str) {
@@ -1024,13 +1006,12 @@ mod tests {
         ws.pages.insert(b);
         ws.pages.insert(c);
         ws.resident_tokens = ws.recompute_resident_tokens();
-        // Seed the durable config (initial INSERT seeds logical_clock from
-        // ws.clock = 10). `evict_expired` computes ages against the in-memory
-        // `ws.clock`, not the durable value, and does NOT advance the clock (TTL
-        // expiry is not an access), so this single seed is sufficient.
-        store::save_config(&pool, &ws, 1000, Some(3))
+        // Seed the complete durable working set. `evict_expired` requires the
+        // resident-history row it transitions, while ages are still computed
+        // from the in-memory clock and expiry does not advance that clock.
+        store::save_working_set(&pool, &ws, tree.as_str(), 1000, Some(3))
             .await
-            .expect("seed config");
+            .expect("seed persisted working set");
 
         let mut outcome = PageInOutcome::default();
         engine
@@ -1071,6 +1052,46 @@ mod tests {
             .await
             .expect("evict_expired none");
         assert!(outcome2.evicted.is_empty(), "ttl=None expires nothing");
+
+        purge(&pool, &session_key).await;
+    }
+
+    /// A missing durable page row is an invariant violation: eviction fails
+    /// closed without changing the in-memory working set or reported outcome.
+    #[tokio::test]
+    async fn evict_expired_preserves_memory_when_durable_page_is_missing() {
+        let Some(pool) = engine_test_pool().await else {
+            eprintln!("[tape::engine] SKIPPED missing durable page: no test DB");
+            return;
+        };
+        let session_key = fresh_key();
+        purge(&pool, &session_key).await;
+        let dp = MockTapeDataPlane::new();
+        let engine = PagingEngine::new(&pool, &dp);
+        let tree = TreePath(session_key.clone());
+
+        let mut ws = WorkingSet::new(session_key.clone(), 0, 1000, EvictionPolicy::Lru);
+        ws.ttl = Some(3);
+        ws.clock = 10;
+        ws.pages.insert(page("scratch/a", 10, 1.0, 1, 2));
+        ws.resident_tokens = ws.recompute_resident_tokens();
+        store::save_config(&pool, &ws, 1000, Some(3))
+            .await
+            .expect("seed config without a durable page row");
+
+        let mut outcome = PageInOutcome::default();
+        let error = engine
+            .evict_expired(&mut ws, &tree, &mut outcome)
+            .await
+            .expect_err("missing durable page row must fail closed");
+
+        assert!(
+            matches!(error, EngineError::Db(sqlx::Error::RowNotFound)),
+            "unexpected missing-row error: {error}"
+        );
+        assert!(ws.pages.contains(&PageAddr("scratch/a".into())));
+        assert_eq!(ws.resident_tokens, 10);
+        assert!(outcome.evicted.is_empty());
 
         purge(&pool, &session_key).await;
     }

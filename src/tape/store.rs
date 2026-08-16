@@ -143,6 +143,10 @@ pub async fn mark_dirty(
 /// scratch page evicted mid-run (e.g. while a session is paused) is still
 /// byte-rehydratable by [`rehydrate_store_from_pages`] — eviction frees a page
 /// from the *resident* set, it does not destroy the scratch payload.
+///
+/// Returns [`sqlx::Error::RowNotFound`] unless exactly one resident-history row
+/// is transitioned. Silently accepting a missing row would lose the eviction
+/// audit record while allowing the caller to remove the in-memory page.
 pub async fn evict_page(
     pool: &PgPool,
     session_key: &str,
@@ -150,7 +154,7 @@ pub async fn evict_page(
     addr: &PageAddr,
     reason: EvictReason,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    let result = sqlx::query(
         "UPDATE working_set_pages
             SET state = 'evicted', dirty = false, evict_reason = $4
           WHERE session_key = $1 AND state_cursor = $2 AND page_addr = $3",
@@ -161,7 +165,10 @@ pub async fn evict_page(
     .bind(reason.as_str())
     .execute(pool)
     .await?;
-    Ok(())
+    match result.rows_affected() {
+        1 => Ok(()),
+        _ => Err(sqlx::Error::RowNotFound),
+    }
 }
 
 /// List the addresses of currently-dirty pages for a working set (write-back
@@ -552,35 +559,18 @@ mod tests {
     // -----------------------------------------------------------------------
     // DB-backed tests. These run against the configured pgmcp Postgres (whose
     // schema is at v53+, carrying `working_set_pages.content` and the relaxed
-    // session FK). When no DB is reachable they SKIP (benign no-op) rather than
-    // fail — the same posture as `pgmcp_testing::require_test_db`, but
-    // self-contained because `pgmcp-testing` depends on this crate (a cycle
-    // forbids reusing it here). Each test namespaces its rows by a fresh UUID
-    // `session_key` (the v53-relaxed FK admits a synthetic `rlm:{uuid}` key) and
-    // cleans up after itself, so concurrent runs never collide.
+    // session FK). They skip only when the isolated test URL is absent; a
+    // configured database failure is surfaced. This stays self-contained because
+    // `pgmcp-testing` depends on this crate (a cycle forbids reusing its fixture).
+    // Each test namespaces rows by a fresh UUID `session_key` (the v53-relaxed FK
+    // admits a synthetic `rlm:{uuid}` key) and cleans up afterward.
     // -----------------------------------------------------------------------
 
-    /// Acquire a pool to an ISOLATED test DB (`PGMCP_TEST_DATABASE_URL`), or `None`
-    /// to skip. NEVER the live default DB: these tests mutate working-set rows, and
-    /// the live schema may lag the code (e.g. before the daemon is restarted with a
-    /// new migration). Runs migrations (idempotent) so the schema matches the code.
-    /// A connect/migrate failure is a skip, not a panic.
+    /// Acquire a runtime-local pool to the isolated test database, or `None` only
+    /// when `PGMCP_TEST_DATABASE_URL` is absent. The tape module owns process-wide,
+    /// exactly-once migration so concurrent store and engine tests cannot race.
     async fn test_pool() -> Option<PgPool> {
-        use sqlx::postgres::PgPoolOptions;
-        let url = std::env::var("PGMCP_TEST_DATABASE_URL").ok()?;
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&url)
-            .await
-            .ok()?;
-        crate::db::migrations::run_migrations(
-            &pool,
-            &crate::config::VectorConfig::default(),
-            false,
-        )
-        .await
-        .ok()?;
-        Some(pool)
+        crate::tape::test_pool().await
     }
 
     /// Delete every working-set row for a session_key (test cleanup).
