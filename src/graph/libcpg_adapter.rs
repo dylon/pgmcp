@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use libcpg::{
     AnalysisError, CentralityBudget, CentralityKind, CentralityScores, EdgeCentralityScores,
-    NodeId, PageRankOptions, Spectral as LibcpgSpectral, SpectralOptions,
+    IterationOptions, KatzOptions, NodeId, PageRankOptions, Spectral as LibcpgSpectral,
+    SpectralOptions,
     analysis::{GraphProjection, ProjectionKind},
 };
 use petgraph::{
@@ -491,6 +492,64 @@ pub fn pagerank<N, E>(
     let (projection, back_map) = to_projection(graph, |_| 1.0);
     let centrality = libcpg::pagerank(&projection, options);
     remap_node_centrality(ANALYSIS, CentralityKind::PageRank, &centrality, &back_map)
+}
+
+/// Computes reverse PageRank with libcpg and remaps every node score.
+///
+/// The projection reverses edge direction inside libcpg while retaining
+/// uniform teleportation and dangling-node redistribution. Edge weights are
+/// intentionally ignored, matching ordinary PageRank.
+pub fn reverse_pagerank<N, E>(
+    graph: &DiGraph<N, E>,
+    options: PageRankOptions,
+) -> Result<ProjectedNodeCentrality, NodeCentralityError> {
+    const ANALYSIS: &str = "reverse_pagerank";
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let centrality = libcpg::reverse_pagerank(&projection, options);
+    remap_node_centrality(
+        ANALYSIS,
+        CentralityKind::ReversePageRank,
+        &centrality,
+        &back_map,
+    )
+}
+
+/// Computes weighted undirected eigenvector centrality with libcpg.
+///
+/// `weight` supplies each projected edge's nonnegative influence. Libcpg uses
+/// bounded shifted power iteration, which preserves the principal eigenvector
+/// while avoiding the two-cycle oscillation of an unshifted bipartite graph.
+pub fn eigenvector_centrality<N, E>(
+    graph: &DiGraph<N, E>,
+    weight: impl Fn(&E) -> f64,
+    options: IterationOptions,
+) -> Result<ProjectedNodeCentrality, NodeCentralityError> {
+    const ANALYSIS: &str = "eigenvector";
+    let (projection, back_map) = to_projection(graph, weight);
+    let centrality = libcpg::eigenvector_centrality(&projection, options);
+    remap_node_centrality(
+        ANALYSIS,
+        CentralityKind::Eigenvector,
+        &centrality,
+        &back_map,
+    )
+}
+
+/// Computes weighted undirected Katz centrality with libcpg.
+///
+/// Libcpg bounds fixed-point iteration and reports non-convergence explicitly
+/// when the attenuation is outside its documented sufficient convergence
+/// region. This adapter validates alignment and finiteness without discarding
+/// that convergence signal.
+pub fn katz_centrality<N, E>(
+    graph: &DiGraph<N, E>,
+    weight: impl Fn(&E) -> f64,
+    options: KatzOptions,
+) -> Result<ProjectedNodeCentrality, NodeCentralityError> {
+    const ANALYSIS: &str = "katz";
+    let (projection, back_map) = to_projection(graph, weight);
+    let centrality = libcpg::katz_centrality(&projection, options);
+    remap_node_centrality(ANALYSIS, CentralityKind::Katz, &centrality, &back_map)
 }
 
 /// Computes personalized PageRank with libcpg and remaps every node score.
@@ -1242,6 +1301,78 @@ mod tests {
     }
 
     #[test]
+    fn iterative_centrality_adapters_preserve_identity_symmetry_and_convergence() {
+        let mut path = DiGraph::<&str, f64>::new();
+        let left = path.add_node("left");
+        let middle = path.add_node("middle");
+        let right = path.add_node("right");
+        path.add_edge(left, middle, 1.0);
+        path.add_edge(middle, right, 1.0);
+        let iterations = IterationOptions {
+            max_iterations: 1_000,
+            tolerance: 1.0e-12,
+        };
+
+        let eigen = eigenvector_centrality(&path, |weight| *weight, iterations)
+            .expect("finite path projection");
+        assert!(eigen.converged);
+        assert_eq!(eigen.scores[0].0, left);
+        assert_eq!(eigen.scores[1].0, middle);
+        assert_eq!(eigen.scores[2].0, right);
+        assert!((eigen.scores[0].1 - 0.5).abs() <= 1.0e-10);
+        assert!((eigen.scores[1].1 - 2.0_f64.sqrt().recip()).abs() <= 1.0e-10);
+        assert!((eigen.scores[2].1 - 0.5).abs() <= 1.0e-10);
+
+        let katz = katz_centrality(
+            &path,
+            |weight| *weight,
+            KatzOptions {
+                alpha: 0.1,
+                beta: 1.0,
+                max_iterations: 1_000,
+                tolerance: 1.0e-12,
+            },
+        )
+        .expect("convergent Katz path");
+        assert!(katz.converged);
+        assert!((katz.scores[0].1 - katz.scores[2].1).abs() <= f64::EPSILON);
+        assert!(katz.scores[1].1 > katz.scores[0].1);
+
+        let divergent = katz_centrality(
+            &path,
+            |weight| *weight,
+            KatzOptions {
+                alpha: 1.0,
+                ..KatzOptions::default()
+            },
+        )
+        .expect("invalid numerical options remain an aligned result");
+        assert!(!divergent.converged);
+        assert_eq!(divergent.iterations, 0);
+
+        let mut cycle = DiGraph::<(), ()>::new();
+        let cycle_nodes: Vec<_> = (0..4).map(|_| cycle.add_node(())).collect();
+        for index in 0..cycle_nodes.len() {
+            cycle.add_edge(
+                cycle_nodes[index],
+                cycle_nodes[(index + 1) % cycle_nodes.len()],
+                (),
+            );
+        }
+        let reverse = reverse_pagerank(&cycle, PageRankOptions::default())
+            .expect("uniform reverse PageRank cycle");
+        assert!(reverse.converged);
+        assert_eq!(reverse.iterations, 1);
+        assert_eq!(
+            reverse.scores,
+            cycle_nodes
+                .into_iter()
+                .map(|node| (node, 0.25))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn node_centrality_remapping_rejects_every_malformed_result_shape() {
         const ANALYSIS: &str = "personalized_pagerank";
         let kind = CentralityKind::PersonalizedPageRank;
@@ -1723,6 +1854,109 @@ mod tests {
             )
             .expect("libcpg returns finite in-domain PageRank scores");
             prop_assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn iterative_node_adapters_match_libcpg_and_are_edge_order_deterministic(
+            node_count in 1usize..24,
+            max_iterations in 0usize..40,
+            alpha_millis in 0u16..=100,
+            beta_millis in 0u16..=2_000,
+            edge_specs in vec((0usize..24, 0usize..24, 0u16..=1_000), 0..96),
+        ) {
+            let canonical: BTreeMap<_, _> = edge_specs
+                .into_iter()
+                .map(|(source, target, weight)| {
+                    ((source % node_count, target % node_count), f64::from(weight) / 1_000.0)
+                })
+                .collect();
+            let build = |reverse: bool| {
+                let mut graph = DiGraph::<usize, f64>::new();
+                let nodes: Vec<_> =
+                    (0..node_count).map(|node| graph.add_node(node)).collect();
+                let edges: Vec<_> = canonical.iter().map(|(&edge, &weight)| (edge, weight)).collect();
+                let ordered: Box<dyn Iterator<Item = _>> = if reverse {
+                    Box::new(edges.into_iter().rev())
+                } else {
+                    Box::new(edges.into_iter())
+                };
+                for ((source, target), weight) in ordered {
+                    graph.add_edge(nodes[source], nodes[target], weight);
+                }
+                graph
+            };
+            let forward = build(false);
+            let permuted = build(true);
+            let iteration_options = IterationOptions {
+                max_iterations,
+                tolerance: 1.0e-9,
+            };
+            let page_options = PageRankOptions {
+                damping: 0.85,
+                max_iterations,
+                tolerance: 1.0e-9,
+            };
+            let katz_options = KatzOptions {
+                alpha: f64::from(alpha_millis) / 1_000.0,
+                beta: f64::from(beta_millis) / 1_000.0,
+                max_iterations,
+                tolerance: 1.0e-9,
+            };
+
+            let actual_reverse = reverse_pagerank(&forward, page_options)
+                .expect("generated reverse PageRank projection");
+            let repeated_reverse = reverse_pagerank(&forward, page_options)
+                .expect("repeated reverse PageRank projection");
+            let reordered_reverse = reverse_pagerank(&permuted, page_options)
+                .expect("edge-permuted reverse PageRank projection");
+            prop_assert_eq!(&actual_reverse, &repeated_reverse);
+            prop_assert_eq!(&actual_reverse, &reordered_reverse);
+
+            let actual_eigen = eigenvector_centrality(&forward, |weight| *weight, iteration_options)
+                .expect("generated eigenvector projection");
+            let repeated_eigen = eigenvector_centrality(&forward, |weight| *weight, iteration_options)
+                .expect("repeated eigenvector projection");
+            let reordered_eigen = eigenvector_centrality(&permuted, |weight| *weight, iteration_options)
+                .expect("edge-permuted eigenvector projection");
+            prop_assert_eq!(&actual_eigen, &repeated_eigen);
+            prop_assert_eq!(&actual_eigen, &reordered_eigen);
+
+            let actual_katz = katz_centrality(&forward, |weight| *weight, katz_options)
+                .expect("generated Katz projection");
+            let repeated_katz = katz_centrality(&forward, |weight| *weight, katz_options)
+                .expect("repeated Katz projection");
+            let reordered_katz = katz_centrality(&permuted, |weight| *weight, katz_options)
+                .expect("edge-permuted Katz projection");
+            prop_assert_eq!(&actual_katz, &repeated_katz);
+            prop_assert_eq!(&actual_katz, &reordered_katz);
+
+            let (weighted_projection, back_map) = to_projection(&forward, |weight| *weight);
+            let expected_eigen = remap_node_centrality(
+                "eigenvector",
+                CentralityKind::Eigenvector,
+                &libcpg::eigenvector_centrality(&weighted_projection, iteration_options),
+                &back_map,
+            )
+            .expect("libcpg returns aligned eigenvector scores");
+            let expected_katz = remap_node_centrality(
+                "katz",
+                CentralityKind::Katz,
+                &libcpg::katz_centrality(&weighted_projection, katz_options),
+                &back_map,
+            )
+            .expect("libcpg returns aligned Katz scores");
+            prop_assert_eq!(actual_eigen, expected_eigen);
+            prop_assert_eq!(actual_katz, expected_katz);
+
+            let (unweighted_projection, back_map) = to_projection(&forward, |_| 1.0);
+            let expected_reverse = remap_node_centrality(
+                "reverse_pagerank",
+                CentralityKind::ReversePageRank,
+                &libcpg::reverse_pagerank(&unweighted_projection, page_options),
+                &back_map,
+            )
+            .expect("libcpg returns aligned reverse PageRank scores");
+            prop_assert_eq!(actual_reverse, expected_reverse);
         }
     }
 }
