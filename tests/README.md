@@ -74,6 +74,40 @@ detached cleanup thread that `DROP DATABASE`s the test DB. Databases leaked
 by `SIGKILL` / `OOM` are swept on the next test-binary run — the sweep runs
 once per process before any database is created.
 
+### Database concurrency admission
+
+The consolidated integration binary contains more tests than many PostgreSQL
+installations can serve simultaneously. The harness therefore uses a
+process-wide counting semaphore—a gate with a fixed number of permits—to admit
+at most eight real-database tests at once by default. A permit is held for the
+complete transaction lifetime or, for an isolated database, until its pool is
+closed and the database has been dropped. This leaves connection headroom for
+indexers, daemon subprocesses, and cleanup connections while pure and
+mock-backed tests remain fully parallel.
+
+The admission algorithm is:
+
+```text
+acquire one process-wide database permit
+create or borrow the test database resource
+run the test and every child worker
+roll back the transaction or close and drop the database
+release the permit
+```
+
+Set `PGMCP_TEST_DB_CONCURRENCY` to an integer from 1 through 256 only when the
+PostgreSQL installation has been deliberately sized for a different limit. For
+example, this serializes real-database tests while diagnosing cluster resource
+pressure:
+
+```bash
+export PGMCP_TEST_DB_CONCURRENCY=1
+cargo test --release -p pgmcp-testing
+```
+
+Invalid, zero, or out-of-range values fail test-database setup explicitly;
+they never silently disable integration coverage.
+
 ### Subprocess harness
 
 `cli_harness::PgmcpProcess` spawns `target/release/pgmcp serve` or `daemon`
@@ -89,9 +123,10 @@ or rely on the default `target/{release,debug}/pgmcp` lookup.
 # Just the pgmcp-testing crate's tests:
 cargo test --release -p pgmcp-testing
 
-# A single real-DB test:
-cargo test --release -p pgmcp-testing --test db_sql_surface_integration \
-    project_upsert_increments_count_and_returns_id
+# A single real-DB test in the consolidated target:
+cargo test --release -p pgmcp-testing --test all \
+    db_sql_surface_integration::project_upsert_increments_count_and_returns_id \
+    -- --exact
 ```
 
 When `PGMCP_TEST_DATABASE_URL` is unset, real-DB tests print

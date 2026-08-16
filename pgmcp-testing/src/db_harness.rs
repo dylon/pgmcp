@@ -31,14 +31,17 @@
 //!   * `~/.config/pgmcp/config.toml`; used only when no test-specific config
 //!     exists, and still only as the connection authority for `pgmcp_test_*`
 //!     databases.
+//! * Optional `PGMCP_TEST_DB_CONCURRENCY=1..256` controls how many real-
+//!   database tests may hold resources concurrently. The default is eight,
+//!   leaving connection headroom for each test's workers and subprocesses.
 //!
 //! See `tests/README.md` in the repo root for a walk-through.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
-use tokio::sync::OnceCell;
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use pgmcp::config::{Config, DatabaseConfig, VectorConfig};
@@ -172,12 +175,52 @@ fn per_test_db_name() -> String {
 // ---------------------------------------------------------------------------
 
 static TEST_DB_CONFIG: OnceLock<Result<TestDbConfig, TestDbUnavailable>> = OnceLock::new();
+static TEST_DB_CONCURRENCY: OnceLock<Result<usize, TestDbUnavailable>> = OnceLock::new();
+static TEST_DB_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static SHARED_POOL: OnceCell<PgPool> = OnceCell::const_new();
 static ORPHAN_SWEEP: OnceCell<()> = OnceCell::const_new();
+
+const DEFAULT_TEST_DB_CONCURRENCY: usize = 8;
+const MAX_TEST_DB_CONCURRENCY: usize = 256;
 
 fn test_db_config() -> Result<&'static TestDbConfig, TestDbUnavailable> {
     let slot = TEST_DB_CONFIG.get_or_init(TestDbConfig::discover);
     slot.as_ref().map_err(|e| e.clone())
+}
+
+fn parse_test_db_concurrency(raw: Option<&str>) -> Result<usize, TestDbUnavailable> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_TEST_DB_CONCURRENCY);
+    };
+    let trimmed = raw.trim();
+    let parsed = trimmed.parse::<usize>().map_err(|_| {
+        TestDbUnavailable::BadConfig(format!(
+            "PGMCP_TEST_DB_CONCURRENCY must be an integer in 1..={MAX_TEST_DB_CONCURRENCY}, got {raw:?}"
+        ))
+    })?;
+    if !(1..=MAX_TEST_DB_CONCURRENCY).contains(&parsed) {
+        return Err(TestDbUnavailable::BadConfig(format!(
+            "PGMCP_TEST_DB_CONCURRENCY must be in 1..={MAX_TEST_DB_CONCURRENCY}, got {parsed}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn test_db_concurrency() -> Result<usize, TestDbUnavailable> {
+    TEST_DB_CONCURRENCY
+        .get_or_init(|| {
+            parse_test_db_concurrency(std::env::var("PGMCP_TEST_DB_CONCURRENCY").ok().as_deref())
+        })
+        .clone()
+}
+
+async fn acquire_test_db_permit() -> Result<OwnedSemaphorePermit, TestDbUnavailable> {
+    let concurrency = test_db_concurrency()?;
+    let semaphore =
+        Arc::clone(TEST_DB_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(concurrency))));
+    semaphore.acquire_owned().await.map_err(|error| {
+        TestDbUnavailable::SetupFailed(format!("database-test admission closed: {error}"))
+    })
 }
 
 /// Sweep orphan `pgmcp_test_*` databases left behind by prior crashed
@@ -319,7 +362,9 @@ async fn shared_pool() -> Result<&'static PgPool, TestDbUnavailable> {
             })?;
             drop(maint);
 
-            PgPool::connect(&cfg.url_for(&cfg.transaction_db))
+            PgPoolOptions::new()
+                .max_connections(test_db_concurrency()? as u32)
+                .connect(&cfg.url_for(&cfg.transaction_db))
                 .await
                 .map_err(|e| TestDbUnavailable::ConnectFailed(e.to_string()))
         })
@@ -338,16 +383,22 @@ async fn shared_pool() -> Result<&'static PgPool, TestDbUnavailable> {
 pub struct TestTransaction {
     /// `None` only during the move out in `Drop`; callers never observe it.
     inner: Option<Transaction<'static, Postgres>>,
+    /// Admission slot held until the transaction schedules its rollback.
+    _permit: OwnedSemaphorePermit,
 }
 
 impl TestTransaction {
     pub async fn begin() -> Result<Self, TestDbUnavailable> {
+        let permit = acquire_test_db_permit().await?;
         let pool = shared_pool().await?;
         let txn = pool
             .begin()
             .await
             .map_err(|e| TestDbUnavailable::SetupFailed(format!("BEGIN: {}", e)))?;
-        Ok(Self { inner: Some(txn) })
+        Ok(Self {
+            inner: Some(txn),
+            _permit: permit,
+        })
     }
 
     /// The connection bound to this transaction. All queries must use it —
@@ -378,10 +429,14 @@ pub struct TestDatabase {
     /// URL to the maintenance (`postgres`) DB — needed in `Drop` to issue
     /// the `DROP DATABASE` once our own pool is closed.
     maintenance_url: String,
+    /// Admission slot moved into cleanup so replacement tests cannot race the
+    /// retiring pool and database.
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl TestDatabase {
     pub async fn new() -> Result<Self, TestDbUnavailable> {
+        let permit = acquire_test_db_permit().await?;
         // Ensures the shared template exists and the orphan sweep ran.
         let _ = shared_pool().await?;
         let cfg = test_db_config()?.clone();
@@ -410,6 +465,7 @@ impl TestDatabase {
             db_name,
             pool: Some(pool),
             maintenance_url: cfg.maintenance_url(),
+            permit: Some(permit),
         })
     }
 
@@ -437,6 +493,7 @@ impl TestDatabase {
 impl Drop for TestDatabase {
     fn drop(&mut self) {
         let pool = self.pool.take();
+        let permit = self.permit.take();
         let db_name = std::mem::take(&mut self.db_name);
         let maint_url = self.maintenance_url.clone();
         // Detached cleanup — a fresh current-thread runtime on a fresh OS
@@ -460,6 +517,7 @@ impl Drop for TestDatabase {
                     };
                     drop_database_force(&mut maint, &db_name).await;
                 });
+                drop(permit);
             })
             .ok();
     }
@@ -472,6 +530,7 @@ impl Drop for TestDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn from_url_splits_base_and_dbname() {
@@ -560,5 +619,34 @@ password = "pw"
         assert!(a.starts_with("pgmcp_test_"));
         assert!(b.starts_with("pgmcp_test_"));
         assert_ne!(a, b, "uuid should make two calls distinct");
+    }
+
+    #[test]
+    fn database_concurrency_defaults_and_rejects_invalid_caps() {
+        assert_eq!(
+            parse_test_db_concurrency(None).expect("default database-test concurrency"),
+            DEFAULT_TEST_DB_CONCURRENCY
+        );
+        assert_eq!(
+            parse_test_db_concurrency(Some(" 4 ")).expect("trimmed positive concurrency"),
+            4
+        );
+        for invalid in ["", "0", "257", "many"] {
+            assert!(matches!(
+                parse_test_db_concurrency(Some(invalid)),
+                Err(TestDbUnavailable::BadConfig(_))
+            ));
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn positive_database_concurrency_round_trips(value in 1usize..=MAX_TEST_DB_CONCURRENCY) {
+            prop_assert_eq!(
+                parse_test_db_concurrency(Some(&value.to_string()))
+                    .expect("generated in-range concurrency"),
+                value
+            );
+        }
     }
 }
