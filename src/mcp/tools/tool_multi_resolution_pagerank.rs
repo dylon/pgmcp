@@ -1,22 +1,42 @@
-//! `tool_multi_resolution_pagerank` — PageRank within communities + on the
-//! community-supernode graph (SOTA Phase 8.4).
+//! Multi-resolution PageRank over a project's import graph.
+//!
+//! The tool separates file importance into three views: a global PageRank over
+//! every indexed file, an intra-community PageRank within each community found
+//! by [Louvain modularity maximization], and an inter-community PageRank over a
+//! graph whose nodes represent whole communities ("supernodes"). Its combined
+//! score is the intra-community score multiplied by one plus the
+//! inter-community score, so locally important files in globally important
+//! communities rise together.
+//!
+//! PageRank follows the random-surfer construction described by
+//! [Brin and Page](https://doi.org/10.1016/S0169-7552(98)00110-X). All three
+//! PageRank evaluations use libcpg's deterministic compressed-sparse-row graph
+//! kernel; pgmcp retains petgraph node identities for response construction.
+//!
+//! [Louvain modularity maximization]: https://doi.org/10.1088/1742-5468/2008/10/P10008
 
-#![allow(unused_imports)]
-
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 
 use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::visit::EdgeRef;
 use rmcp::ErrorData as McpError;
 use rmcp::model::CallToolResult;
 use serde_json::json;
 
 use crate::context::SystemContext;
-use crate::graph::algorithms::{louvain_communities, pagerank};
+use crate::graph::algorithms::louvain_communities;
+use crate::graph::libcpg_adapter::pagerank;
 use crate::graph::types::{EdgeWeight, FileNode};
 use crate::mcp::server::MultiResolutionPagerankParams;
 use crate::mcp::tools::fix_helpers::load_import_graph;
 use crate::mcp::tools::sota_helpers::{json_result, project_id_or_err};
+
+const PAGERANK_OPTIONS: libcpg::PageRankOptions = libcpg::PageRankOptions {
+    damping: 0.85,
+    max_iterations: 100,
+    tolerance: 1.0e-6,
+};
 
 pub async fn tool_multi_resolution_pagerank(
     ctx: &SystemContext,
@@ -28,120 +48,146 @@ pub async fn tool_multi_resolution_pagerank(
     let bundle = load_import_graph(ctx, project_id).await?;
     let limit = params.limit.unwrap_or(50);
 
-    let louv = louvain_communities(&bundle.graph.graph, 1.0);
-    let global_pr = pagerank(&bundle.graph.graph, 0.85, 100, 1e-6);
+    let graph = &bundle.graph.graph;
+    let louv = louvain_communities(graph, 1.0);
+    let global_pr: HashMap<_, _> = pagerank(graph, PAGERANK_OPTIONS)
+        .map_err(|error| {
+            McpError::internal_error(
+                format!("libcpg global PageRank analysis failed: {error}"),
+                None,
+            )
+        })?
+        .scores
+        .into_iter()
+        .collect();
 
-    // Build per-community induced subgraphs and run PageRank within each.
-    let mut intra: HashMap<NodeIndex, f64> = HashMap::new();
+    // Invert node-to-community assignments in graph order, then build each
+    // induced subgraph in stable NodeIndex order.
     let comm_for_node: HashMap<NodeIndex, usize> = louv.communities.clone();
-    // Invert node->community map into community->members.
-    let mut members_by_cid: HashMap<usize, Vec<NodeIndex>> = HashMap::new();
-    for (&ni, &cid) in &louv.communities {
-        members_by_cid.entry(cid).or_default().push(ni);
+    let mut members_by_cid: BTreeMap<usize, Vec<NodeIndex>> = BTreeMap::new();
+    for node in graph.node_indices() {
+        let cid = comm_for_node.get(&node).copied().ok_or_else(|| {
+            McpError::internal_error(
+                format!(
+                    "Louvain analysis omitted graph node {} from its community assignment",
+                    node.index()
+                ),
+                None,
+            )
+        })?;
+        members_by_cid.entry(cid).or_default().push(node);
     }
-    let total_communities = members_by_cid.len();
-    for (cid, members) in &members_by_cid {
-        let member_set: std::collections::HashSet<NodeIndex> = members.iter().copied().collect();
-        // Build induced subgraph copy.
-        let mut sub: DiGraph<FileNode, EdgeWeight> = DiGraph::new();
-        let mut idx_map: HashMap<NodeIndex, NodeIndex> = HashMap::new();
-        for &m in &member_set {
-            if let Some(node) = bundle.graph.graph.node_weight(m).cloned() {
-                let new_ni = sub.add_node(node);
-                idx_map.insert(m, new_ni);
-            }
-        }
-        for e in bundle.graph.graph.edge_indices() {
-            if let Some((s, t)) = bundle.graph.graph.edge_endpoints(e)
-                && let (Some(&ns), Some(&nt)) = (idx_map.get(&s), idx_map.get(&t))
-                && let Some(w) = bundle.graph.graph.edge_weight(e).cloned()
-            {
-                sub.add_edge(ns, nt, w);
-            }
-        }
-        let sub_pr = pagerank(&sub, 0.85, 100, 1e-6);
-        for (orig, sub_ni) in idx_map.iter() {
-            let s = sub_pr.scores.get(sub_ni).copied().unwrap_or(0.0);
-            intra.insert(*orig, s);
-        }
-        let _ = cid;
+    for members in members_by_cid.values_mut() {
+        members.sort_by_key(|node| node.index());
     }
 
-    // Inter-community: supernode PageRank.
-    let mut super_g: DiGraph<usize, f64> = DiGraph::new();
-    let mut super_idx: HashMap<usize, NodeIndex> = HashMap::new();
-    for cid in 0..total_communities {
-        let ni = super_g.add_node(cid);
-        super_idx.insert(cid, ni);
-    }
-    let mut edge_sum: HashMap<(usize, usize), f64> = HashMap::new();
-    for e in bundle.graph.graph.edge_indices() {
-        if let (Some((s, t)), Some(w)) = (
-            bundle.graph.graph.edge_endpoints(e),
-            bundle.graph.graph.edge_weight(e),
-        ) && let (Some(&cs), Some(&ct)) = (comm_for_node.get(&s), comm_for_node.get(&t))
-            && cs != ct
-        {
-            *edge_sum.entry((cs, ct)).or_insert(0.0) += w.weight;
+    let total_communities = members_by_cid.len();
+    let mut intra: HashMap<NodeIndex, f64> = HashMap::new();
+    for members in members_by_cid.values() {
+        let mut sub: DiGraph<FileNode, EdgeWeight> = DiGraph::new();
+        let mut projected_by_original: HashMap<NodeIndex, NodeIndex> = HashMap::new();
+        for &member in members {
+            let file = graph.node_weight(member).cloned().ok_or_else(|| {
+                McpError::internal_error(
+                    format!("community contains absent graph node {}", member.index()),
+                    None,
+                )
+            })?;
+            projected_by_original.insert(member, sub.add_node(file));
         }
-    }
-    for ((cs, ct), w) in &edge_sum {
-        if let (Some(&ns), Some(&nt)) = (super_idx.get(cs), super_idx.get(ct)) {
-            super_g.add_edge(ns, nt, *w);
-        }
-    }
-    // PageRank on the supernode graph using a simpler scheme since weight types differ.
-    let n_super = super_g.node_count();
-    let inter_pr: HashMap<usize, f64> = if n_super == 0 {
-        HashMap::new()
-    } else {
-        // Adapt: convert super_g into a temporary FileNode/EdgeWeight DiGraph.
-        let mut tmp: DiGraph<FileNode, EdgeWeight> = DiGraph::new();
-        let mut tmap: HashMap<usize, NodeIndex> = HashMap::new();
-        for cid in 0..n_super {
-            let ni = tmp.add_node(FileNode {
-                file_id: cid as i64,
-                relative_path: format!("community_{}", cid),
-                language: "community".into(),
-                module: "community".into(),
-            });
-            tmap.insert(cid, ni);
-        }
-        for ((s, t), w) in &edge_sum {
-            if let (Some(&ns), Some(&nt)) = (tmap.get(s), tmap.get(t)) {
-                tmp.add_edge(
-                    ns,
-                    nt,
-                    EdgeWeight {
-                        edge_type: crate::graph::types::EdgeType::Import,
-                        weight: *w,
-                    },
-                );
+        for edge in graph.edge_references() {
+            if let (Some(&source), Some(&target)) = (
+                projected_by_original.get(&edge.source()),
+                projected_by_original.get(&edge.target()),
+            ) {
+                sub.add_edge(source, target, edge.weight().clone());
             }
         }
-        let r = pagerank(&tmp, 0.85, 100, 1e-6);
-        r.scores
-            .iter()
-            .filter_map(|(ni, v)| tmp.node_weight(*ni).map(|n| (n.file_id as usize, *v)))
-            .collect()
-    };
+        let sub_pr: HashMap<_, _> = pagerank(&sub, PAGERANK_OPTIONS)
+            .map_err(|error| {
+                McpError::internal_error(
+                    format!("libcpg intra-community PageRank analysis failed: {error}"),
+                    None,
+                )
+            })?
+            .scores
+            .into_iter()
+            .collect();
+        for (&original, &projected) in &projected_by_original {
+            let score = sub_pr.get(&projected).copied().ok_or_else(|| {
+                McpError::internal_error(
+                    format!(
+                        "libcpg intra-community PageRank omitted projected node {}",
+                        projected.index()
+                    ),
+                    None,
+                )
+            })?;
+            intra.insert(original, score);
+        }
+    }
+
+    // Collapse cross-community topology into a deterministic simple graph.
+    // PageRank is unweighted, so duplicate cross-community edges carry no
+    // additional transition mass.
+    let mut super_graph: DiGraph<usize, ()> = DiGraph::new();
+    let mut super_node_by_cid: HashMap<usize, NodeIndex> = HashMap::new();
+    for &cid in members_by_cid.keys() {
+        super_node_by_cid.insert(cid, super_graph.add_node(cid));
+    }
+    let mut inter_edges = BTreeSet::new();
+    for edge in graph.edge_references() {
+        if let (Some(&source_cid), Some(&target_cid)) = (
+            comm_for_node.get(&edge.source()),
+            comm_for_node.get(&edge.target()),
+        ) && source_cid != target_cid
+        {
+            inter_edges.insert((source_cid, target_cid));
+        }
+    }
+    for (source_cid, target_cid) in inter_edges {
+        super_graph.add_edge(
+            super_node_by_cid[&source_cid],
+            super_node_by_cid[&target_cid],
+            (),
+        );
+    }
+    let inter_pr: HashMap<_, _> = pagerank(&super_graph, PAGERANK_OPTIONS)
+        .map_err(|error| {
+            McpError::internal_error(
+                format!("libcpg inter-community PageRank analysis failed: {error}"),
+                None,
+            )
+        })?
+        .scores
+        .into_iter()
+        .map(|(node, score)| (super_graph[node], score))
+        .collect();
 
     let mut rows: Vec<(String, f64, f64, f64, f64)> = Vec::new();
-    for ni in bundle.graph.graph.node_indices() {
-        let path = bundle
-            .graph
-            .graph
-            .node_weight(ni)
-            .map(|n| n.relative_path.clone())
-            .unwrap_or_default();
-        let cid = comm_for_node.get(&ni).copied().unwrap_or(0);
-        let g = global_pr.scores.get(&ni).copied().unwrap_or(0.0);
-        let i = intra.get(&ni).copied().unwrap_or(0.0);
-        let inter = inter_pr.get(&cid).copied().unwrap_or(0.0);
-        let combined = i * (1.0 + inter);
-        rows.push((path, g, i, inter, combined));
+    for node in graph.node_indices() {
+        let path = graph
+            .node_weight(node)
+            .map(|file| file.relative_path.clone())
+            .ok_or_else(|| {
+                McpError::internal_error(
+                    format!("graph node {} has no file payload", node.index()),
+                    None,
+                )
+            })?;
+        let cid = comm_for_node[&node];
+        let global = global_pr[&node];
+        let local = intra[&node];
+        let inter = inter_pr[&cid];
+        let combined = local * (1.0 + inter);
+        rows.push((path, global, local, inter, combined));
     }
-    rows.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
+    rows.sort_by(|left, right| {
+        right
+            .4
+            .total_cmp(&left.4)
+            .then_with(|| left.0.cmp(&right.0))
+    });
     rows.truncate(limit.max(0) as usize);
     let files: Vec<_> = rows
         .iter()

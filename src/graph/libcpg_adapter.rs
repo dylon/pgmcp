@@ -477,6 +477,22 @@ pub fn edge_betweenness<N, E>(
     remap_edge_centrality(&centrality, &back_map)
 }
 
+/// Computes [PageRank](https://doi.org/10.1016/S0169-7552(98)00110-X) with
+/// uniform teleportation and remaps every libcpg score to its petgraph node.
+///
+/// Edge weights are ignored, while edge direction and uniform dangling-node
+/// redistribution are retained. Returned scores are ordered by ascending
+/// [`NodeIndex`] rather than by rank.
+pub fn pagerank<N, E>(
+    graph: &DiGraph<N, E>,
+    options: PageRankOptions,
+) -> Result<ProjectedNodeCentrality, NodeCentralityError> {
+    const ANALYSIS: &str = "pagerank";
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let centrality = libcpg::pagerank(&projection, options);
+    remap_node_centrality(ANALYSIS, CentralityKind::PageRank, &centrality, &back_map)
+}
+
 /// Computes personalized PageRank with libcpg and remaps every node score.
 ///
 /// The restart weights are sorted by projected identifier before entering
@@ -1171,6 +1187,61 @@ mod tests {
     }
 
     #[test]
+    fn pagerank_adapter_preserves_uniform_cycle_empty_and_invalid_option_boundaries() {
+        let mut cycle = DiGraph::<&str, ()>::new();
+        let nodes: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| cycle.add_node(name))
+            .collect();
+        cycle.add_edge(nodes[0], nodes[1], ());
+        cycle.add_edge(nodes[1], nodes[2], ());
+        cycle.add_edge(nodes[2], nodes[0], ());
+
+        let result = pagerank(
+            &cycle,
+            PageRankOptions {
+                damping: 0.85,
+                max_iterations: 100,
+                tolerance: 1.0e-12,
+            },
+        )
+        .expect("cycle projection is valid");
+        assert!(result.converged);
+        assert_eq!(result.iterations, 1);
+        assert_eq!(result.scores.len(), 3);
+        for (position, &(node, score)) in result.scores.iter().enumerate() {
+            assert_eq!(node, nodes[position]);
+            assert!((score - 1.0 / 3.0).abs() <= f64::EPSILON);
+        }
+
+        let empty = DiGraph::<(), ()>::new();
+        let empty_result = pagerank(&empty, PageRankOptions::default())
+            .expect("empty projection has a defined PageRank");
+        assert!(empty_result.scores.is_empty());
+        assert_eq!(empty_result.iterations, 0);
+        assert!(empty_result.converged);
+
+        let invalid = pagerank(
+            &cycle,
+            PageRankOptions {
+                damping: 1.01,
+                ..PageRankOptions::default()
+            },
+        )
+        .expect("invalid numerical options produce an explicit non-converged result");
+        assert_eq!(invalid.iterations, 0);
+        assert!(!invalid.converged);
+        assert_eq!(
+            invalid.scores,
+            vec![
+                (nodes[0], 1.0 / 3.0),
+                (nodes[1], 1.0 / 3.0),
+                (nodes[2], 1.0 / 3.0)
+            ]
+        );
+    }
+
+    #[test]
     fn node_centrality_remapping_rejects_every_malformed_result_shape() {
         const ANALYSIS: &str = "personalized_pagerank";
         let kind = CentralityKind::PersonalizedPageRank;
@@ -1581,6 +1652,76 @@ mod tests {
                 &back_map,
             )
             .expect("libcpg returns finite in-domain node scores");
+            prop_assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn pagerank_adapter_matches_libcpg_and_legacy_with_edge_order_determinism(
+            node_count in 1usize..24,
+            damping_millis in 0u16..=1_000,
+            max_iterations in 0usize..40,
+            edge_specs in vec((0usize..24, 0usize..24), 0..96),
+        ) {
+            let canonical: BTreeSet<_> = edge_specs
+                .into_iter()
+                .map(|(source, target)| (source % node_count, target % node_count))
+                .collect();
+            let build = |reverse: bool| {
+                let mut graph = DiGraph::<usize, ()>::new();
+                let nodes: Vec<_> =
+                    (0..node_count).map(|node| graph.add_node(node)).collect();
+                let edges: Vec<_> = canonical.iter().copied().collect();
+                let ordered: Box<dyn Iterator<Item = _>> = if reverse {
+                    Box::new(edges.into_iter().rev())
+                } else {
+                    Box::new(edges.into_iter())
+                };
+                for (source, target) in ordered {
+                    graph.add_edge(nodes[source], nodes[target], ());
+                }
+                graph
+            };
+            let forward = build(false);
+            let permuted = build(true);
+            let options = PageRankOptions {
+                damping: f64::from(damping_millis) / 1_000.0,
+                max_iterations,
+                tolerance: 1.0e-9,
+            };
+
+            let actual = pagerank(&forward, options)
+                .expect("generated PageRank projection is valid");
+            let repeated = pagerank(&forward, options)
+                .expect("repeated generated PageRank projection is valid");
+            let reordered = pagerank(&permuted, options)
+                .expect("edge-permuted generated PageRank projection is valid");
+            prop_assert_eq!(&actual, &repeated);
+            prop_assert_eq!(&actual, &reordered);
+
+            let legacy = crate::graph::algorithms::pagerank(
+                &forward,
+                options.damping,
+                options.max_iterations,
+                options.tolerance,
+            );
+            for &(node, score) in &actual.scores {
+                let prior = legacy.scores[&node];
+                prop_assert!(
+                    (score - prior).abs() <= 1.0e-9,
+                    "node {} differs from the prior kernel: libcpg={score}, prior={prior}",
+                    node.index(),
+                );
+            }
+
+            let (projection, back_map) = to_projection(&forward, |_| 1.0);
+            let direct = libcpg::pagerank(&projection, options);
+            let expected = remap_node_centrality(
+                "pagerank",
+                CentralityKind::PageRank,
+                &direct,
+                &back_map,
+            )
+            .expect("libcpg returns finite in-domain PageRank scores");
             prop_assert_eq!(actual, expected);
         }
     }
