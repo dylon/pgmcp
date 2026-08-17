@@ -2,8 +2,9 @@
 //!
 //! These complement the existing PageRank / Brandes / Louvain / Tarjan SCC in
 //! `algorithms.rs`. K-core, distance centrality, and dominator trees have moved
-//! to libcpg, as has Brandes edge betweenness. The remaining local kernels are
-//! K-truss decomposition; [eigenvector centrality](https://doi.org/10.1086/228631);
+//! to libcpg, as have k-truss decomposition and Brandes edge betweenness. The
+//! remaining local kernels are
+//! [eigenvector centrality](https://doi.org/10.1086/228631);
 //! [Katz centrality](https://doi.org/10.1007/BF02289026); Burt's
 //! structural-holes constraint; [motif and graphlet census](https://doi.org/10.1126/science.298.5594.824);
 //! and [modularity-based attack vulnerability](https://doi.org/10.1103/PhysRevE.65.056109).
@@ -18,99 +19,14 @@ use petgraph::visit::EdgeRef;
 
 use super::types::EdgeCost;
 
-// ============================================================================
-// 2.2 K-truss decomposition (Cohen 2008; edge-trussness via triangle support)
-// ============================================================================
+/// Compatibility name for the checked libcpg-backed k-truss result.
+pub type KTrussResult = crate::graph::libcpg_adapter::ProjectedKTrussDecomposition;
 
-#[derive(Debug, Clone)]
-pub struct KTrussResult {
-    /// edge → trussness (k such that the edge is in a k-truss but not a (k+1)-truss).
-    /// Edges keyed by (lo, hi) with lo.index() < hi.index() for canonical ordering.
-    pub edge_trussness: HashMap<(NodeIndex, NodeIndex), u32>,
-    pub max_truss: u32,
-}
-
-pub fn k_truss_decomposition<N, E>(graph: &DiGraph<N, E>) -> KTrussResult {
-    // Build undirected edge set + adjacency
-    let mut adj: HashMap<NodeIndex, HashSet<NodeIndex>> = HashMap::new();
-    for ni in graph.node_indices() {
-        adj.entry(ni).or_default();
-    }
-    let mut edges: HashSet<(NodeIndex, NodeIndex)> = HashSet::new();
-    for e in graph.edge_references() {
-        let (a, b) = canonical_pair(e.source(), e.target());
-        if a == b {
-            continue;
-        }
-        edges.insert((a, b));
-        adj.entry(a).or_default().insert(b);
-        adj.entry(b).or_default().insert(a);
-    }
-
-    // For each edge, compute initial support = |N(a) ∩ N(b)|
-    let mut support: HashMap<(NodeIndex, NodeIndex), u32> = HashMap::with_capacity(edges.len());
-    for &(a, b) in &edges {
-        let na = adj.get(&a).cloned().unwrap_or_default();
-        let nb = adj.get(&b).cloned().unwrap_or_default();
-        let s = if na.len() <= nb.len() {
-            na.iter().filter(|x| nb.contains(x)).count()
-        } else {
-            nb.iter().filter(|x| na.contains(x)).count()
-        };
-        support.insert((a, b), s as u32);
-    }
-
-    let mut trussness: HashMap<(NodeIndex, NodeIndex), u32> = HashMap::with_capacity(edges.len());
-    let mut max_truss: u32 = 2;
-
-    // Iteratively peel edges with the smallest support; k-truss requires
-    // support >= k-2. Each removed edge's trussness is min_support + 2.
-    while !support.is_empty() {
-        let min_supp = support.values().copied().min().unwrap_or(0);
-        let k = min_supp + 2;
-        max_truss = max_truss.max(k);
-        let to_remove: Vec<(NodeIndex, NodeIndex)> = support
-            .iter()
-            .filter(|(_, s)| **s == min_supp)
-            .map(|(e, _)| *e)
-            .collect();
-
-        for edge in to_remove {
-            let (a, b) = edge;
-            trussness.insert(edge, k);
-            // For every common neighbour c of (a, b), decrement support of
-            // (a, c) and (b, c) by 1 — that triangle is now broken.
-            if let (Some(na), Some(nb)) = (adj.get(&a).cloned(), adj.get(&b).cloned()) {
-                for c in na.intersection(&nb) {
-                    let ac = canonical_pair(a, *c);
-                    let bc = canonical_pair(b, *c);
-                    if let Some(s) = support.get_mut(&ac) {
-                        *s = s.saturating_sub(1);
-                    }
-                    if let Some(s) = support.get_mut(&bc) {
-                        *s = s.saturating_sub(1);
-                    }
-                }
-            }
-            // Remove (a, b)
-            adj.get_mut(&a).expect("adj a").remove(&b);
-            adj.get_mut(&b).expect("adj b").remove(&a);
-            support.remove(&edge);
-        }
-    }
-
-    KTrussResult {
-        edge_trussness: trussness,
-        max_truss,
-    }
-}
-
-fn canonical_pair(a: NodeIndex, b: NodeIndex) -> (NodeIndex, NodeIndex) {
-    if a.index() <= b.index() {
-        (a, b)
-    } else {
-        (b, a)
-    }
+/// Delegates deterministic bounded k-truss decomposition to libcpg.
+pub fn k_truss_decomposition<N, E>(
+    graph: &DiGraph<N, E>,
+) -> Result<KTrussResult, crate::graph::libcpg_adapter::KTrussDecompositionError> {
+    crate::graph::libcpg_adapter::k_truss_decomposition(graph)
 }
 
 // ============================================================================

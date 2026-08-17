@@ -109,7 +109,8 @@ pub async fn load_import_graph(
          JOIN indexed_files sf ON e.source_file_id = sf.id
          LEFT JOIN indexed_files tf ON e.target_file_id = tf.id
          WHERE e.project_id = $1 AND e.edge_type = 'import'
-           AND e.target_project_id IS NULL",
+           AND e.target_project_id IS NULL
+         ORDER BY e.source_file_id, e.target_file_id, e.edge_type, e.weight",
     )
     .bind(project_id)
     .fetch_all(pool)
@@ -118,7 +119,8 @@ pub async fn load_import_graph(
 
     let file_metas: Vec<FileMetaDb> = sqlx::query_as::<_, FileMetaDb>(
         "SELECT id AS file_id, relative_path, language
-         FROM indexed_files WHERE project_id = $1",
+         FROM indexed_files WHERE project_id = $1
+         ORDER BY id",
     )
     .bind(project_id)
     .fetch_all(pool)

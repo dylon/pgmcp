@@ -369,6 +369,62 @@ A high-quality architecture often has communities that align with directory or
 module boundaries. That alignment is evidence, not a verdict: cross-cutting
 concerns can form valid graph communities that deliberately span directories.
 
+### K-truss edge cohesion
+
+A **k-truss** is a nested edge-cohesion structure: every retained edge must
+participate in at least `$`k-2`$` triangles formed entirely by other retained
+edges. For a simple undirected graph `$`G=(V,E)`$`, define the support of edge
+`$`e=(u,v)`$` inside subgraph `$`H`$` as:
+
+```math
+\operatorname{supp}_H(e)=|N_H(u)\cap N_H(v)|.
+```
+
+Here `$`N_H(u)`$` is the neighbor set of vertex `$`u`$` in `$`H`$`. Edge
+trussness `$`t(e)`$` is the largest order whose truss contains `$`e`$`:
+
+```math
+t(e)=\max\{k\mid e\in E(T_k)\},
+\qquad
+T_{k+1}\subseteq T_k.
+```
+
+Thus every non-loop simple edge is at least a 2-truss edge, every edge of an
+isolated triangle has trussness 3, and every edge of a complete graph on
+`$`q`$` vertices has trussness `$`q`$`. The decomposition follows the ordered
+support-peeling family analyzed by Wang and Cheng [DOI:
+10.14778/2311906.2311909](https://doi.org/10.14778/2311906.2311909).
+
+```text
+Canonical k-truss peeling, literate form:
+  Forget direction, deduplicate reciprocal and parallel edges, and drop loops.
+  Reject more than 200,000 resulting simple edges before triangle work.
+  Count each edge's common neighbors without materializing every triangle.
+  Bin-sort edges by (support, canonical dense edge identifier).
+  For each edge in bin order:
+    record support + 2 as its trussness;
+    mark it removed;
+    scan its smaller endpoint neighborhood;
+    decrement each surviving triangle companion whose support is larger.
+  Return every edge in lexicographic endpoint order and the exact maximum.
+```
+
+The smaller-neighborhood scan has `$`O(|E|^{3/2})`$ worst-case simple-graph
+work and `$`O(|V|+|E|)`$ storage. Dense arrays, bins, and iterative loops keep
+the computation stack-safe with respect to graph depth and triangle count. The
+200,000-edge ceiling is a hard typed error, not silent truncation.
+
+#### Semantic re-baseline from 2026-08-16
+
+The previous pgmcp-local implementation selected equal-support edges through
+hash-set and hash-map iteration, exposed a hash map at its public boundary,
+and reported `max_truss = 2` for an edgeless graph. The libcpg-backed tool uses
+canonical dense identifiers and ordered output, validates that the result
+covers the projected simple-edge set exactly, and reports zero when no edge
+exists. The `ktruss_analysis` tool is read-only, so no materialized table or
+cron requires migration; clients comparing serialized responses must adopt
+the canonical edge order and the corrected empty-graph maximum.
+
 ### Strongly connected components and cycles
 
 An SCC is a maximal cycle-capable region of a directed graph. In an import graph,

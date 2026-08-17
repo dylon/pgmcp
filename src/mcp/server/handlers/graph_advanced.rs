@@ -37,8 +37,8 @@ Returns each file's coreness (highest k such that the file is in a k-core)."
     }
 
     #[tool(
-        description = "K-truss decomposition (Cohen 2008): per-edge trussness via triangle support peeling. \
-USE WHEN: finding cohesive dense regions and fragile single-triangle edges."
+        description = "Deterministic libcpg k-truss decomposition: canonical per-edge trussness from bounded ordered triangle-support peeling over a simple undirected view. \
+USE WHEN: finding cohesive dense regions and fragile low-trussness edges. Direction is forgotten; reciprocal/parallel edges are deduplicated and loops ignored."
     )]
     async fn ktruss_analysis(
         &self,

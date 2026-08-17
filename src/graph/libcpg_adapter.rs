@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use libcpg::{
     AnalysisError, CentralityBudget, CentralityKind, CentralityScores,
     CommunityAssignment as LibcpgCommunityAssignment, CommunityKind, EdgeCentralityScores,
-    IterationOptions, KatzOptions, NodeId, Spectral as LibcpgSpectral, SpectralOptions,
+    IterationOptions, KTrussDecomposition as LibcpgKTrussDecomposition, KatzOptions, NodeId,
+    Spectral as LibcpgSpectral, SpectralOptions,
     analysis::{GraphProjection, ProjectionKind},
 };
 pub use libcpg::{BetweennessOptions, LouvainOptions, PageRankOptions};
@@ -137,6 +138,119 @@ pub enum CommunityDetectionError {
     NonFiniteModularity {
         /// Invalid modularity value.
         modularity: f64,
+    },
+}
+
+/// Libcpg k-truss edge assignments remapped to pgmcp's petgraph indices.
+///
+/// Every key is a canonical `(smaller, larger)` simple edge. The ordered map
+/// makes iteration and serialization independent of hash state or source-edge
+/// insertion order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedKTrussDecomposition {
+    /// Canonical simple edge to its largest containing truss order.
+    pub edge_trussness: BTreeMap<(NodeIndex, NodeIndex), u32>,
+    /// Largest edge trussness present, or zero when the graph has no edges.
+    pub max_truss: u32,
+}
+
+/// Failure at the checked petgraph-to-libcpg k-truss boundary.
+#[derive(Debug, Error)]
+pub enum KTrussDecompositionError {
+    /// Libcpg rejected the graph projection or its simple-edge budget.
+    #[error("libcpg k-truss analysis failed: {source}")]
+    Analysis {
+        /// Structured libcpg failure.
+        #[source]
+        source: AnalysisError,
+    },
+    /// Libcpg returned an endpoint outside the dense adapter domain.
+    #[error("libcpg k-truss analysis returned unknown dense {role} endpoint {node}")]
+    UnknownNode {
+        /// Endpoint role used in the diagnostic.
+        role: &'static str,
+        /// Unknown dense identifier.
+        node: u32,
+    },
+    /// Libcpg returned a loop although k-truss uses a simple topology.
+    #[error("libcpg k-truss analysis returned self-loop at dense node {node}")]
+    SelfLoop {
+        /// Dense endpoint of the invalid loop.
+        node: u32,
+    },
+    /// Libcpg returned a simple edge with descending endpoints.
+    #[error(
+        "libcpg k-truss analysis returned non-canonical dense edge ({edge_source}, {edge_target})"
+    )]
+    NonCanonicalEndpoint {
+        /// Returned source identifier.
+        edge_source: u32,
+        /// Returned target identifier.
+        edge_target: u32,
+    },
+    /// Libcpg returned canonical edges outside lexicographic order.
+    #[error(
+        "libcpg k-truss analysis returned dense edge ({edge_source}, {edge_target}) after ({previous_source}, {previous_target})"
+    )]
+    NonCanonicalEdgeOrder {
+        /// Source of the previous edge.
+        previous_source: u32,
+        /// Target of the previous edge.
+        previous_target: u32,
+        /// Source of the out-of-order edge.
+        edge_source: u32,
+        /// Target of the out-of-order edge.
+        edge_target: u32,
+    },
+    /// Libcpg returned one canonical simple edge more than once.
+    #[error("libcpg k-truss analysis returned duplicate dense edge ({edge_source}, {edge_target})")]
+    DuplicateEdge {
+        /// Repeated source identifier.
+        edge_source: u32,
+        /// Repeated target identifier.
+        edge_target: u32,
+    },
+    /// Libcpg returned an edge absent from the projected simple topology.
+    #[error(
+        "libcpg k-truss analysis returned edge ({source_index}, {target_index}) outside the projected graph"
+    )]
+    UnexpectedEdge {
+        /// Petgraph source index of the unexpected edge.
+        source_index: usize,
+        /// Petgraph target index of the unexpected edge.
+        target_index: usize,
+    },
+    /// Libcpg did not return exactly one result for every projected simple edge.
+    #[error(
+        "libcpg k-truss analysis returned {returned} edges for a {projected}-edge simple projection"
+    )]
+    EdgeSetMismatch {
+        /// Number of canonical projected edges.
+        projected: usize,
+        /// Number of distinct returned edges.
+        returned: usize,
+    },
+    /// Edge trussness must be at least two.
+    #[error(
+        "libcpg k-truss analysis assigned invalid trussness {trussness} to dense edge ({edge_source}, {edge_target})"
+    )]
+    InvalidTrussness {
+        /// Returned source identifier.
+        edge_source: u32,
+        /// Returned target identifier.
+        edge_target: u32,
+        /// Invalid trussness.
+        trussness: u32,
+    },
+    /// The envelope maximum disagrees with its edge assignments.
+    #[error(
+        "libcpg k-truss analysis reported max_truss={reported}; edge assignments imply {actual}"
+    )]
+    InconsistentMaxTruss {
+        /// Maximum stored in the libcpg result envelope.
+        reported: u32,
+        /// Maximum recomputed from returned edges.
+        actual: u32,
     },
 }
 
@@ -661,6 +775,135 @@ fn remap_community_assignment(
         num_communities: assignment.num_communities,
         modularity: assignment.modularity,
     })
+}
+
+/// Computes deterministic canonical edge trussness with libcpg.
+///
+/// Direction is forgotten, reciprocal and parallel edges are deduplicated,
+/// and self-loops are ignored. Libcpg rejects more than its documented
+/// 200,000 simple-edge ceiling before triangle work. The kernel discovers
+/// triangles from bounded adjacency storage and peels iteratively, so graph
+/// depth and triangle count do not consume the native call stack.
+pub fn k_truss_decomposition<N, E>(
+    graph: &DiGraph<N, E>,
+) -> Result<ProjectedKTrussDecomposition, KTrussDecompositionError> {
+    let mut expected_edges = BTreeSet::new();
+    for edge in graph.edge_references() {
+        let (source, target) = canonical_node_pair(edge.source(), edge.target());
+        if source != target
+            && expected_edges.insert((source, target))
+            && expected_edges.len() > libcpg::MAX_K_TRUSS_EDGES
+        {
+            return Err(KTrussDecompositionError::Analysis {
+                source: AnalysisError::BudgetExceeded {
+                    analysis: "k_truss_decomposition",
+                    unit: "undirected edges",
+                    needed: expected_edges.len() as u64,
+                    cap: libcpg::MAX_K_TRUSS_EDGES as u64,
+                },
+            });
+        }
+    }
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let decomposition = libcpg::k_truss_decomposition(&projection)
+        .map_err(|source| KTrussDecompositionError::Analysis { source })?;
+    remap_k_truss_decomposition(&decomposition, &back_map, &expected_edges)
+}
+
+fn remap_k_truss_decomposition(
+    decomposition: &LibcpgKTrussDecomposition,
+    back_map: &[NodeIndex],
+    expected_edges: &BTreeSet<(NodeIndex, NodeIndex)>,
+) -> Result<ProjectedKTrussDecomposition, KTrussDecompositionError> {
+    let mut edge_trussness = BTreeMap::new();
+    let mut returned_edges = BTreeSet::new();
+    let mut previous_dense = None;
+
+    for edge in &decomposition.edges {
+        let source_id = edge.source.as_u32();
+        let target_id = edge.target.as_u32();
+        let source = back_map.get(source_id as usize).copied().ok_or(
+            KTrussDecompositionError::UnknownNode {
+                role: "source",
+                node: source_id,
+            },
+        )?;
+        let target = back_map.get(target_id as usize).copied().ok_or(
+            KTrussDecompositionError::UnknownNode {
+                role: "target",
+                node: target_id,
+            },
+        )?;
+        if source_id == target_id {
+            return Err(KTrussDecompositionError::SelfLoop { node: source_id });
+        }
+        if source_id > target_id {
+            return Err(KTrussDecompositionError::NonCanonicalEndpoint {
+                edge_source: source_id,
+                edge_target: target_id,
+            });
+        }
+        let dense_edge = (source_id, target_id);
+        if !returned_edges.insert(dense_edge) {
+            return Err(KTrussDecompositionError::DuplicateEdge {
+                edge_source: source_id,
+                edge_target: target_id,
+            });
+        }
+        if let Some((previous_source, previous_target)) = previous_dense
+            && dense_edge < (previous_source, previous_target)
+        {
+            return Err(KTrussDecompositionError::NonCanonicalEdgeOrder {
+                previous_source,
+                previous_target,
+                edge_source: source_id,
+                edge_target: target_id,
+            });
+        }
+        previous_dense = Some(dense_edge);
+        if edge.trussness < 2 {
+            return Err(KTrussDecompositionError::InvalidTrussness {
+                edge_source: source_id,
+                edge_target: target_id,
+                trussness: edge.trussness,
+            });
+        }
+        let mapped_edge = canonical_node_pair(source, target);
+        if !expected_edges.contains(&mapped_edge) {
+            return Err(KTrussDecompositionError::UnexpectedEdge {
+                source_index: mapped_edge.0.index(),
+                target_index: mapped_edge.1.index(),
+            });
+        }
+        edge_trussness.insert(mapped_edge, edge.trussness);
+    }
+
+    if edge_trussness.len() != expected_edges.len() {
+        return Err(KTrussDecompositionError::EdgeSetMismatch {
+            projected: expected_edges.len(),
+            returned: edge_trussness.len(),
+        });
+    }
+    let actual_max = edge_trussness.values().copied().max().unwrap_or(0);
+    if decomposition.max_truss != actual_max {
+        return Err(KTrussDecompositionError::InconsistentMaxTruss {
+            reported: decomposition.max_truss,
+            actual: actual_max,
+        });
+    }
+
+    Ok(ProjectedKTrussDecomposition {
+        edge_trussness,
+        max_truss: decomposition.max_truss,
+    })
+}
+
+fn canonical_node_pair(a: NodeIndex, b: NodeIndex) -> (NodeIndex, NodeIndex) {
+    if a.index() <= b.index() {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }
 
 /// Computes libcpg immediate dominators and remaps them to petgraph indices.
@@ -1220,6 +1463,18 @@ mod tests {
         }
     }
 
+    fn k_truss_result(edges: Vec<libcpg::TrussEdge>, max_truss: u32) -> LibcpgKTrussDecomposition {
+        LibcpgKTrussDecomposition { edges, max_truss }
+    }
+
+    fn truss_edge(source: u32, target: u32, trussness: u32) -> libcpg::TrussEdge {
+        libcpg::TrussEdge {
+            source: NodeId::new(source),
+            target: NodeId::new(target),
+            trussness,
+        }
+    }
+
     fn node_centrality(
         kind: CentralityKind,
         nodes: Vec<NodeId>,
@@ -1498,6 +1753,200 @@ mod tests {
             .expect("small-stack Louvain test thread")
             .join()
             .expect("adapter and libcpg Louvain remain stack safe");
+    }
+
+    #[test]
+    fn k_truss_adapter_returns_exact_canonical_triangle_and_bridge() {
+        let mut graph = DiGraph::<(), ()>::new();
+        let nodes: Vec<_> = (0..4).map(|_| graph.add_node(())).collect();
+        graph.add_edge(nodes[0], nodes[1], ());
+        graph.add_edge(nodes[1], nodes[0], ());
+        graph.add_edge(nodes[1], nodes[2], ());
+        graph.add_edge(nodes[2], nodes[0], ());
+        graph.add_edge(nodes[2], nodes[3], ());
+        graph.add_edge(nodes[3], nodes[3], ());
+
+        let result = k_truss_decomposition(&graph).expect("small simple projection is bounded");
+        assert_eq!(
+            result.edge_trussness,
+            BTreeMap::from([
+                ((nodes[0], nodes[1]), 3),
+                ((nodes[0], nodes[2]), 3),
+                ((nodes[1], nodes[2]), 3),
+                ((nodes[2], nodes[3]), 2),
+            ])
+        );
+        assert_eq!(result.max_truss, 3);
+
+        let empty = k_truss_decomposition(&DiGraph::<(), ()>::new())
+            .expect("an empty graph has no triangle work");
+        assert!(empty.edge_trussness.is_empty());
+        assert_eq!(empty.max_truss, 0);
+    }
+
+    #[test]
+    fn k_truss_remapping_rejects_every_malformed_result_shape() {
+        let back_map = [NodeIndex::new(3), NodeIndex::new(8), NodeIndex::new(9)];
+        let expected_edges = BTreeSet::from([
+            (NodeIndex::new(3), NodeIndex::new(8)),
+            (NodeIndex::new(8), NodeIndex::new(9)),
+        ]);
+
+        assert!(matches!(
+            remap_k_truss_decomposition(
+                &k_truss_result(vec![truss_edge(7, 1, 2)], 2),
+                &back_map,
+                &expected_edges,
+            ),
+            Err(KTrussDecompositionError::UnknownNode {
+                role: "source",
+                node: 7,
+            })
+        ));
+        assert!(matches!(
+            remap_k_truss_decomposition(
+                &k_truss_result(vec![truss_edge(0, 7, 2)], 2),
+                &back_map,
+                &expected_edges,
+            ),
+            Err(KTrussDecompositionError::UnknownNode {
+                role: "target",
+                node: 7,
+            })
+        ));
+        assert!(matches!(
+            remap_k_truss_decomposition(
+                &k_truss_result(vec![truss_edge(0, 0, 2)], 2),
+                &back_map,
+                &expected_edges,
+            ),
+            Err(KTrussDecompositionError::SelfLoop { node: 0 })
+        ));
+        assert!(matches!(
+            remap_k_truss_decomposition(
+                &k_truss_result(vec![truss_edge(1, 0, 2)], 2),
+                &back_map,
+                &expected_edges,
+            ),
+            Err(KTrussDecompositionError::NonCanonicalEndpoint {
+                edge_source: 1,
+                edge_target: 0,
+            })
+        ));
+        assert!(matches!(
+            remap_k_truss_decomposition(
+                &k_truss_result(vec![truss_edge(0, 1, 2), truss_edge(0, 1, 2)], 2,),
+                &back_map,
+                &expected_edges,
+            ),
+            Err(KTrussDecompositionError::DuplicateEdge {
+                edge_source: 0,
+                edge_target: 1,
+            })
+        ));
+        assert!(matches!(
+            remap_k_truss_decomposition(
+                &k_truss_result(vec![truss_edge(1, 2, 2), truss_edge(0, 1, 2)], 2,),
+                &back_map,
+                &expected_edges,
+            ),
+            Err(KTrussDecompositionError::NonCanonicalEdgeOrder {
+                previous_source: 1,
+                previous_target: 2,
+                edge_source: 0,
+                edge_target: 1,
+            })
+        ));
+        assert!(matches!(
+            remap_k_truss_decomposition(
+                &k_truss_result(vec![truss_edge(0, 1, 1)], 1),
+                &back_map,
+                &expected_edges,
+            ),
+            Err(KTrussDecompositionError::InvalidTrussness {
+                edge_source: 0,
+                edge_target: 1,
+                trussness: 1,
+            })
+        ));
+        assert!(matches!(
+            remap_k_truss_decomposition(
+                &k_truss_result(vec![truss_edge(0, 2, 2)], 2),
+                &back_map,
+                &expected_edges,
+            ),
+            Err(KTrussDecompositionError::UnexpectedEdge {
+                source_index: 3,
+                target_index: 9,
+            })
+        ));
+        assert!(matches!(
+            remap_k_truss_decomposition(
+                &k_truss_result(vec![truss_edge(0, 1, 2)], 2),
+                &back_map,
+                &expected_edges,
+            ),
+            Err(KTrussDecompositionError::EdgeSetMismatch {
+                projected: 2,
+                returned: 1,
+            })
+        ));
+        assert!(matches!(
+            remap_k_truss_decomposition(
+                &k_truss_result(vec![truss_edge(0, 1, 3), truss_edge(1, 2, 2)], 2,),
+                &back_map,
+                &expected_edges,
+            ),
+            Err(KTrussDecompositionError::InconsistentMaxTruss {
+                reported: 2,
+                actual: 3,
+            })
+        ));
+    }
+
+    #[test]
+    fn k_truss_adapter_is_stack_safe_on_a_deep_path() {
+        std::thread::Builder::new()
+            .name("deep-libcpg-k-truss-adapter".into())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                const NODE_COUNT: usize = 4_096;
+                let mut graph = DiGraph::<(), ()>::new();
+                let nodes: Vec<_> = (0..NODE_COUNT).map(|_| graph.add_node(())).collect();
+                for edge in nodes.windows(2) {
+                    graph.add_edge(edge[0], edge[1], ());
+                }
+                let result = k_truss_decomposition(&graph)
+                    .expect("deep path is below libcpg's simple-edge cap");
+                assert_eq!(result.edge_trussness.len(), NODE_COUNT - 1);
+                assert!(result.edge_trussness.values().all(|&value| value == 2));
+                assert_eq!(result.max_truss, 2);
+            })
+            .expect("small-stack k-truss test thread")
+            .join()
+            .expect("adapter and libcpg k-truss remain stack safe");
+    }
+
+    #[test]
+    fn k_truss_adapter_rejects_the_first_edge_beyond_the_libcpg_cap() {
+        let edge_count = libcpg::MAX_K_TRUSS_EDGES + 1;
+        let mut graph = DiGraph::<(), ()>::with_capacity(edge_count + 1, edge_count);
+        let nodes: Vec<_> = (0..=edge_count).map(|_| graph.add_node(())).collect();
+        for edge in nodes.windows(2) {
+            graph.add_edge(edge[0], edge[1], ());
+        }
+
+        assert!(matches!(
+            k_truss_decomposition(&graph),
+            Err(KTrussDecompositionError::Analysis {
+                source: AnalysisError::BudgetExceeded {
+                    analysis: "k_truss_decomposition",
+                    unit: "undirected edges",
+                    needed,
+                    cap,
+                },
+            }) if needed == edge_count as u64 && cap == libcpg::MAX_K_TRUSS_EDGES as u64
+        ));
     }
 
     #[test]
@@ -2104,6 +2553,71 @@ mod tests {
                     assignment.modularity,
                 ))
                 .expect("deterministic projection tuple is serializable")
+            };
+            prop_assert_eq!(bytes(&first), bytes(&repeated));
+            prop_assert_eq!(bytes(&first), bytes(&permuted));
+        }
+
+        #[test]
+        fn k_truss_adapter_is_repeatable_permutation_invariant_and_byte_stable(
+            node_count in 0usize..10,
+            edge_specs in vec((0usize..10, 0usize..10), 0..48),
+        ) {
+            let edges = edge_specs
+                .into_iter()
+                .filter(|&(source, target)| source < node_count && target < node_count)
+                .collect::<Vec<_>>();
+            let build = |ordered: &[(usize, usize)]| {
+                let mut graph = DiGraph::<(), ()>::new();
+                let nodes: Vec<_> = (0..node_count).map(|_| graph.add_node(())).collect();
+                for &(source, target) in ordered {
+                    graph.add_edge(nodes[source], nodes[target], ());
+                }
+                graph
+            };
+            let forward = build(&edges);
+            let mut reversed_edges = edges.clone();
+            reversed_edges.reverse();
+            let reversed = build(&reversed_edges);
+
+            let first = k_truss_decomposition(&forward)
+                .expect("generated graph is below libcpg's simple-edge cap");
+            let repeated = k_truss_decomposition(&forward)
+                .expect("repeated generated graph remains bounded");
+            let permuted = k_truss_decomposition(&reversed)
+                .expect("edge-order permutation remains bounded");
+            prop_assert_eq!(&first, &repeated);
+            prop_assert_eq!(&first, &permuted);
+
+            let expected_edges = edges
+                .iter()
+                .filter(|(source, target)| source != target)
+                .map(|&(source, target)| {
+                    canonical_node_pair(NodeIndex::new(source), NodeIndex::new(target))
+                })
+                .collect::<BTreeSet<_>>();
+            prop_assert_eq!(
+                first.edge_trussness.keys().copied().collect::<BTreeSet<_>>(),
+                expected_edges,
+            );
+            prop_assert!(first.edge_trussness.values().all(|&value| value >= 2));
+            prop_assert_eq!(
+                first.max_truss,
+                first.edge_trussness.values().copied().max().unwrap_or(0),
+            );
+
+            let bytes = |decomposition: &ProjectedKTrussDecomposition| {
+                serde_json::to_vec(&(
+                    decomposition
+                        .edge_trussness
+                        .iter()
+                        .map(|((source, target), trussness)| {
+                            (source.index(), target.index(), *trussness)
+                        })
+                        .collect::<Vec<_>>(),
+                    decomposition.max_truss,
+                ))
+                .expect("deterministic k-truss projection tuple is serializable")
             };
             prop_assert_eq!(bytes(&first), bytes(&repeated));
             prop_assert_eq!(bytes(&first), bytes(&permuted));
