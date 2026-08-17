@@ -27,7 +27,7 @@ use tracing::debug;
 
 use crate::context::SystemContext;
 use crate::graph::CodeGraph;
-use crate::graph::algorithms::louvain_communities;
+use crate::graph::libcpg_adapter::louvain_communities;
 use crate::graph::metrics::{ModuleMetrics, compute_module_metrics};
 use crate::mcp::server::*;
 use crate::mcp::tools::fix_actions::{
@@ -79,7 +79,12 @@ pub async fn tool_recommend_layering(
         )]));
     }
 
-    let louvain = louvain_communities(&bundle.graph.graph, 1.0);
+    let louvain = louvain_communities(&bundle.graph.graph, 1.0).map_err(|error| {
+        McpError::internal_error(
+            format!("libcpg Louvain layering analysis failed: {error}"),
+            None,
+        )
+    })?;
     if louvain.num_communities < num_layers {
         // Not enough communities to bucket distinctly — collapse to actual count
         // and flag as a low-confidence run.

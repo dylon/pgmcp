@@ -8,7 +8,7 @@
 //! - `run_global_topic_scan()`: cron job, stores results in DB
 //! - `run_project_topic_scan()`: on-demand, returns results directly
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -2861,7 +2861,7 @@ async fn run_graph_topic_scan(db: &dyn DbClient, config: &CronConfig, stats: &Ar
             let edges = crate::cron::topic_graph::load_project_graph_edges(db, *pid)
                 .await
                 .unwrap_or_default();
-            crate::cron::topic_graph::cluster_graph(
+            match crate::cron::topic_graph::cluster_graph(
                 &rows,
                 &edges,
                 ew,
@@ -2869,7 +2869,17 @@ async fn run_graph_topic_scan(db: &dyn DbClient, config: &CronConfig, stats: &Ar
                 config.topic_min_cluster_size,
                 config.topic_label_top_k,
                 &scope,
-            )
+            ) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    error!(
+                        project = %name,
+                        error = %error,
+                        "graph topic scan: libcpg Louvain analysis failed; preserving prior topics"
+                    );
+                    continue;
+                }
+            }
         };
         // Wipe-protection + degeneracy gate before the destructive clear.
         if summary.iterations == 0 && summary.topics_found == 0 {
@@ -3018,16 +3028,33 @@ async fn build_global_rollup(db: &dyn DbClient, config: &CronConfig, stats: &Arc
             );
         }
     }
-    let louvain = crate::graph::algorithms::louvain_communities(&g, config.topic_graph_resolution);
+    let louvain = match crate::graph::libcpg_adapter::louvain_communities(
+        &g,
+        config.topic_graph_resolution,
+    ) {
+        Ok(assignment) => assignment,
+        Err(error) => {
+            error!(
+                error = %error,
+                "global rollup: libcpg Louvain analysis failed; preserving prior global scope"
+            );
+            return;
+        }
+    };
 
     // community id → member candidate indices.
-    let mut comm: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut comm: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (node, c) in &louvain.communities {
         comm.entry(*c).or_default().push(node.index());
     }
     let mut communities: Vec<Vec<usize>> = comm.into_values().collect();
-    communities
-        .sort_by_key(|m| std::cmp::Reverse(m.iter().map(|&i| cand[i].chunk_count).sum::<i32>()));
+    communities.sort_by(|left, right| {
+        let left_chunks = left.iter().map(|&i| cand[i].chunk_count).sum::<i32>();
+        let right_chunks = right.iter().map(|&i| cand[i].chunk_count).sum::<i32>();
+        right_chunks
+            .cmp(&left_chunks)
+            .then_with(|| left.first().cmp(&right.first()))
+    });
 
     // Aggregate each community into a GlobalRollupRow.
     let mut rollup: Vec<crate::db::queries::GlobalRollupRow> =
@@ -3372,7 +3399,7 @@ pub async fn run_project_topic_scan(
             min_cluster_size,
             config.topic_label_top_k,
             &scope,
-        )
+        )?
     } else if config.topic_clustering_method == "embedding_hdbscan" {
         cluster_embeddings_hdbscan(&rows, config, min_cluster_size, &scope)
     } else {

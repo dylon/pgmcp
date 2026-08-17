@@ -26,7 +26,7 @@
 //! (Leiden/Louvain over a fused semantic+structural graph); the Leiden
 //! refinement step is a future upgrade over the bundled Louvain.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ndarray::Array2;
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -37,7 +37,7 @@ use crate::cron::topic_clustering::{
 };
 use crate::db::DbClient;
 use crate::db::queries::ChunkEmbeddingRow;
-use crate::graph::algorithms::louvain_communities;
+use crate::graph::libcpg_adapter::{CommunityDetectionError, louvain_communities};
 use crate::graph::types::{EdgeType, EdgeWeight};
 use crate::quality::topic_metrics::{DEFAULT_COHERENCE_TOP_N, TopicMetrics};
 
@@ -82,7 +82,8 @@ pub async fn load_project_graph_edges(
          WHERE project_id = $1
            AND source_file_id IS NOT NULL
            AND target_file_id IS NOT NULL
-           AND target_project_id IS NULL",
+           AND target_project_id IS NULL
+         ORDER BY source_file_id, target_file_id, edge_type, weight",
     )
     .bind(project_id)
     .fetch_all(pool)
@@ -118,10 +119,10 @@ pub fn cluster_graph(
     min_cluster_size: usize,
     label_top_k: usize,
     scope: &str,
-) -> ClusteringSummary {
+) -> Result<ClusteringSummary, CommunityDetectionError> {
     let n = rows.len();
     if n == 0 {
-        return empty_summary(scope);
+        return Ok(empty_summary(scope));
     }
 
     // Build the L2-normalized embedding matrix (for cohesion / centroid /
@@ -143,12 +144,12 @@ pub fn cluster_graph(
     for (i, row) in rows.iter().enumerate() {
         file_chunks.entry(row.file_id).or_default().push(i);
     }
-    let present: HashSet<i64> = file_chunks.keys().copied().collect();
+    let present: BTreeSet<i64> = file_chunks.keys().copied().collect();
 
     // Build the fused file graph. Every file-with-chunks becomes a node (so
     // edgeless files land in singleton communities → dropped to noise below).
     let mut graph: DiGraph<i64, EdgeWeight> = DiGraph::new();
-    let mut node_of: HashMap<i64, NodeIndex> = HashMap::new();
+    let mut node_of: BTreeMap<i64, NodeIndex> = BTreeMap::new();
     for &fid in &present {
         let idx = graph.add_node(fid);
         node_of.insert(fid, idx);
@@ -177,7 +178,7 @@ pub fn cluster_graph(
         edges_added += 1;
     }
 
-    let louvain = louvain_communities(&graph, resolution);
+    let louvain = louvain_communities(&graph, resolution)?;
     info!(
         scope,
         files = present.len(),
@@ -188,7 +189,7 @@ pub fn cluster_graph(
     );
 
     // community id → chunk indices.
-    let mut comm_chunks: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut comm_chunks: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (&fid, chunk_idxs) in &file_chunks {
         if let Some(&node) = node_of.get(&fid)
             && let Some(&comm) = louvain.communities.get(&node)
@@ -202,13 +203,15 @@ pub fn cluster_graph(
         .into_iter()
         .filter(|(_, idxs)| idxs.len() >= min_cluster_size.max(1))
         .collect();
-    // Stable order: largest first.
-    kept.sort_by_key(|(_, idxs)| std::cmp::Reverse(idxs.len()));
+    // Stable order: largest first, then canonical libcpg community id.
+    kept.sort_by(|(left_id, left), (right_id, right)| {
+        right.len().cmp(&left.len()).then(left_id.cmp(right_id))
+    });
     let k = kept.len();
     let noise_chunks = n - kept.iter().map(|(_, v)| v.len()).sum::<usize>();
 
     if k == 0 {
-        return ClusteringSummary {
+        return Ok(ClusteringSummary {
             scope: scope.to_string(),
             chunks_analyzed: n,
             topics_found: 0,
@@ -219,7 +222,7 @@ pub fn cluster_graph(
             iterations: 1,
             topics: Vec::new(),
             metrics: None,
-        };
+        });
     }
 
     // One-hot membership matrix (n × k) for c-TF-IDF (hard partition).
@@ -239,13 +242,13 @@ pub fn cluster_graph(
         let file_ids: Vec<i64> = member_indices
             .iter()
             .map(|&i| rows[i].file_id)
-            .collect::<HashSet<_>>()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         let project_names: Vec<String> = member_indices
             .iter()
             .map(|&i| rows[i].project_name.clone())
-            .collect::<HashSet<_>>()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
 
@@ -264,7 +267,7 @@ pub fn cluster_graph(
             .unwrap_or_default();
 
         // top files (by chunk count in this topic).
-        let mut file_counts: HashMap<(&str, &str), i32> = HashMap::new();
+        let mut file_counts: BTreeMap<(&str, &str), i32> = BTreeMap::new();
         for &i in member_indices {
             *file_counts
                 .entry((rows[i].path.as_str(), rows[i].project_name.as_str()))
@@ -278,7 +281,13 @@ pub fn cluster_graph(
                 chunks_in_topic: c,
             })
             .collect();
-        top_files.sort_by_key(|b| std::cmp::Reverse(b.chunks_in_topic));
+        top_files.sort_by(|left, right| {
+            right
+                .chunks_in_topic
+                .cmp(&left.chunks_in_topic)
+                .then(left.project.cmp(&right.project))
+                .then(left.path.cmp(&right.path))
+        });
 
         // 1024-d centroid (mean of member embeddings, L2-normalized) so it stays
         // compatible with the hierarchy + warm-start, which expect embedding-dim.
@@ -321,7 +330,7 @@ pub fn cluster_graph(
     metrics.mean_max_membership = 1.0;
     metrics.n_scored = n;
 
-    ClusteringSummary {
+    Ok(ClusteringSummary {
         scope: scope.to_string(),
         chunks_analyzed: n,
         topics_found: topics.len(),
@@ -332,7 +341,7 @@ pub fn cluster_graph(
         iterations: 1,
         topics,
         metrics: Some(metrics),
-    }
+    })
 }
 
 fn empty_summary(scope: &str) -> ClusteringSummary {
@@ -475,7 +484,8 @@ mod tests {
         for &(a, b) in &[(1, 2), (2, 3), (1, 3), (4, 5), (5, 6), (4, 6)] {
             edges.push(clique(a, b));
         }
-        let summary = cluster_graph(&rows, &edges, [1.0, 1.0, 1.0], 1.0, 1, 5, "test");
+        let summary = cluster_graph(&rows, &edges, [1.0, 1.0, 1.0], 1.0, 1, 5, "test")
+            .expect("positive graph weights are valid Louvain input");
         assert_eq!(summary.num_clusters, 2, "expected 2 communities");
         assert_eq!(summary.topics_found, 2);
         // modularity for two well-separated cliques is strongly positive.
@@ -485,7 +495,8 @@ mod tests {
 
     #[test]
     fn empty_rows_empty_summary() {
-        let summary = cluster_graph(&[], &[], [1.0, 1.0, 1.0], 1.0, 1, 5, "test");
+        let summary = cluster_graph(&[], &[], [1.0, 1.0, 1.0], 1.0, 1, 5, "test")
+            .expect("empty graph is valid Louvain input");
         assert_eq!(summary.topics_found, 0);
         assert_eq!(summary.chunks_analyzed, 0);
     }
@@ -500,7 +511,8 @@ mod tests {
                 row(fid, fid, "x y z", e)
             })
             .collect();
-        let summary = cluster_graph(&rows, &[], [1.0, 1.0, 1.0], 1.0, 2, 5, "test");
+        let summary = cluster_graph(&rows, &[], [1.0, 1.0, 1.0], 1.0, 2, 5, "test")
+            .expect("edgeless graph is valid Louvain input");
         assert_eq!(summary.topics_found, 0);
         assert_eq!(summary.noise_chunks, 3);
     }

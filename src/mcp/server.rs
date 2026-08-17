@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwap;
+use futures::future::BoxFuture;
+use serde::de::DeserializeOwned;
 
 #[path = "server/error_classify.rs"]
 mod error_classify;
@@ -688,36 +690,92 @@ macro_rules! dispatch_tool {
     }) => {
         match $name {
             $(
-                $tool_name => {
-                    let params: $params_ty = serde_json::from_value($args)
-                        .map_err(|e| McpError::invalid_params(
-                            format!("Invalid parameters for '{}': {}", $tool_name, e), None
-                        ))?;
-                    dispatch_tool_call!($self, $method, params $(, in $body_mod)?)
-                }
+                $tool_name => dispatch_tool_call!(
+                    $self,
+                    $tool_name,
+                    $method,
+                    $params_ty,
+                    $args
+                    $(, in $body_mod)?
+                ),
             )*
             $(
                 $np_name => dispatch_tool_call_nullary!($self, $np_method $(, in $np_body_mod)?),
             )*
-            _ => Err(McpError::invalid_params(
-                format!("Unknown tool: '{}'. Run `pgmcp tool` to list available tools.", $name), None
-            ))
+            _ => Box::pin(std::future::ready(Err(McpError::invalid_params(
+                format!(
+                    "Unknown tool: '{}'. Run `pgmcp tool` to list available tools.",
+                    $name
+                ),
+                None,
+            ))))
         }
     };
+}
+
+/// Deserialize one selected tool's parameters and allocate only that tool's
+/// future. `inline(never)` is intentional: it prevents the dispatcher from
+/// reserving stack space for the largest parameter or future type in the
+/// entire catalog.
+#[inline(never)]
+fn dispatch_with_params<'a, P, F, Fut>(
+    ctx: &'a SystemContext,
+    args: serde_json::Value,
+    tool_name: &'static str,
+    body: F,
+) -> BoxFuture<'a, Result<CallToolResult, McpError>>
+where
+    P: DeserializeOwned + Send + 'a,
+    F: FnOnce(&'a SystemContext, P) -> Fut + Send + 'a,
+    Fut: std::future::Future<Output = Result<CallToolResult, McpError>> + Send + 'a,
+{
+    let params: P = match serde_json::from_value(args) {
+        Ok(params) => params,
+        Err(error) => {
+            return Box::pin(std::future::ready(Err(McpError::invalid_params(
+                format!("Invalid parameters for '{tool_name}': {error}"),
+                None,
+            ))));
+        }
+    };
+    Box::pin(body(ctx, params))
+}
+
+/// Allocate one selected nullary tool future outside the catalog-sized match.
+#[inline(never)]
+fn dispatch_without_params<'a, F, Fut>(
+    ctx: &'a SystemContext,
+    body: F,
+) -> BoxFuture<'a, Result<CallToolResult, McpError>>
+where
+    F: FnOnce(&'a SystemContext) -> Fut + Send + 'a,
+    Fut: std::future::Future<Output = Result<CallToolResult, McpError>> + Send + 'a,
+{
+    Box::pin(body(ctx))
 }
 
 /// Helper for `dispatch_tool!`: invoke a tool body that takes a params arg.
 /// Default branch infers the module name as `tool_$method`; the `in $body_mod`
 /// branch overrides it.
 macro_rules! dispatch_tool_call {
-    ($self:expr, $method:ident, $params:expr) => {
+    ($self:expr, $tool_name:expr, $method:ident, $params_ty:ty, $args:expr) => {
         paste::paste! {
-            super::tools::[<tool_ $method>]::[<tool_ $method>]($self.ctx(), $params).await
+            dispatch_with_params::<$params_ty, _, _>(
+                $self.ctx(),
+                $args,
+                $tool_name,
+                |ctx, params| super::tools::[<tool_ $method>]::[<tool_ $method>](ctx, params),
+            )
         }
     };
-    ($self:expr, $method:ident, $params:expr, in $body_mod:ident) => {
+    ($self:expr, $tool_name:expr, $method:ident, $params_ty:ty, $args:expr, in $body_mod:ident) => {
         paste::paste! {
-            super::tools::$body_mod::[<tool_ $method>]($self.ctx(), $params).await
+            dispatch_with_params::<$params_ty, _, _>(
+                $self.ctx(),
+                $args,
+                $tool_name,
+                |ctx, params| super::tools::$body_mod::[<tool_ $method>](ctx, params),
+            )
         }
     };
 }
@@ -726,12 +784,18 @@ macro_rules! dispatch_tool_call {
 macro_rules! dispatch_tool_call_nullary {
     ($self:expr, $method:ident) => {
         paste::paste! {
-            super::tools::[<tool_ $method>]::[<tool_ $method>]($self.ctx()).await
+            dispatch_without_params(
+                $self.ctx(),
+                |ctx| super::tools::[<tool_ $method>]::[<tool_ $method>](ctx),
+            )
         }
     };
     ($self:expr, $method:ident, in $body_mod:ident) => {
         paste::paste! {
-            super::tools::$body_mod::[<tool_ $method>]($self.ctx()).await
+            dispatch_without_params(
+                $self.ctx(),
+                |ctx| super::tools::$body_mod::[<tool_ $method>](ctx),
+            )
         }
     };
 }
@@ -813,11 +877,18 @@ impl McpServer {
     /// Raw name→body dispatch shared by `call_tool_cli` and
     /// `dispatch_for_call_tool`. No instrumentation — each caller wraps it in
     /// `instrumented_tool_run` with the tool name + caller it wants recorded.
-    async fn dispatch_named(
+    ///
+    /// The selected body is boxed at the dispatch boundary. Without that
+    /// boundary, Rust represents this hundreds-of-arms async match as one
+    /// aggregate future large enough to overflow an ordinary test or CLI
+    /// thread before the chosen body is first polled. Boxing keeps the caller's
+    /// stack cost constant as the catalog grows while the body itself remains
+    /// an ordinary stack-safe async state machine on the heap.
+    fn dispatch_named(
         &self,
         name: &str,
         args: serde_json::Value,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> BoxFuture<'_, Result<CallToolResult, McpError>> {
         dispatch_tool!(self, name, args, {
             // Search
             "semantic_search"        => semantic_search(SemanticSearchParams),

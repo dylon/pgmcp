@@ -1,12 +1,16 @@
 //! Remaining pgmcp-native graph algorithms.
 //!
-//! Louvain lives in `algorithms/louvain.rs` (extracted as part of the D.2
-//! god-file split). Deterministic PageRank and sequential Brandes centrality
-//! are owned by libcpg; the parallel Brandes worker remains here until its
-//! ordered libcpg source-partition migration.
+//! Deterministic multi-level Louvain, PageRank, and sequential Brandes
+//! centrality are owned by libcpg and cross the checked adapter boundary. The
+//! parallel Brandes worker remains here until its ordered libcpg
+//! source-partition migration.
 
-mod louvain;
-pub use louvain::*;
+// Kept as the source-compatible public path while the implementation and
+// ownership live entirely in `libcpg_adapter`/libcpg.
+#[allow(unused_imports)]
+pub use crate::graph::libcpg_adapter::{
+    ProjectedCommunityAssignment as LouvainResult, louvain_communities,
+};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -611,7 +615,8 @@ mod tests {
                 file_id_to_node: HashMap::new(),
                 node_to_file_id: HashMap::new(),
             };
-            let result = louvain_communities(&code_graph.graph, 1.0);
+            let result = louvain_communities(&code_graph.graph, 1.0)
+                .expect("generated graph has finite nonnegative weights");
             // Every node must appear exactly once in the communities map.
             prop_assert_eq!(result.communities.len(), code_graph.graph.node_count());
             // Modularity is a valid real number.
@@ -684,7 +689,8 @@ mod tests {
                 file_id_to_node: HashMap::new(),
                 node_to_file_id: HashMap::new(),
             };
-            let result = louvain_communities(&code_graph.graph, 1.0);
+            let result = louvain_communities(&code_graph.graph, 1.0)
+                .expect("clustered graph has finite nonnegative weights");
             prop_assert!(
                 result.modularity > 0.0,
                 "block-diagonal graph should yield Q>0, got {}",
@@ -702,7 +708,8 @@ mod tests {
                 file_id_to_node: HashMap::new(),
                 node_to_file_id: HashMap::new(),
             };
-            let result = louvain_communities(&code_graph.graph, 1.0);
+            let result = louvain_communities(&code_graph.graph, 1.0)
+                .expect("generated graph has finite nonnegative weights");
             let distinct: std::collections::HashSet<usize> =
                 result.communities.values().copied().collect();
             prop_assert_eq!(distinct.len(), result.num_communities);

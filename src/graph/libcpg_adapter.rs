@@ -5,19 +5,140 @@
 //! (CSR) graph kernel. The returned back-map translates every dense projection
 //! identifier to the corresponding petgraph [`NodeIndex`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use libcpg::{
-    AnalysisError, CentralityBudget, CentralityKind, CentralityScores, EdgeCentralityScores,
+    AnalysisError, CentralityBudget, CentralityKind, CentralityScores,
+    CommunityAssignment as LibcpgCommunityAssignment, CommunityKind, EdgeCentralityScores,
     IterationOptions, KatzOptions, NodeId, Spectral as LibcpgSpectral, SpectralOptions,
     analysis::{GraphProjection, ProjectionKind},
 };
-pub use libcpg::{BetweennessOptions, PageRankOptions};
+pub use libcpg::{BetweennessOptions, LouvainOptions, PageRankOptions};
 use petgraph::{
     graph::{DiGraph, NodeIndex},
     visit::EdgeRef,
 };
 use thiserror::Error;
+
+use crate::graph::types::EdgeCost;
+
+/// Libcpg Louvain communities remapped to pgmcp's petgraph indices.
+///
+/// The ordered map is part of the adapter contract: iterating or serializing a
+/// result is stable across repeated runs and edge-insertion permutations.
+/// Community identifiers are contiguous from zero and canonicalized by the
+/// smallest [`NodeIndex`] in each community.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedCommunityAssignment {
+    /// Petgraph node to canonical community identifier.
+    pub communities: BTreeMap<NodeIndex, usize>,
+    /// Number of distinct communities in `communities`.
+    pub num_communities: usize,
+    /// Generalized weighted-undirected modularity of this exact partition.
+    pub modularity: f64,
+}
+
+/// Failure at the checked petgraph-to-libcpg Louvain boundary.
+#[derive(Debug, Error)]
+pub enum CommunityDetectionError {
+    /// Libcpg rejected the graph projection or Louvain options.
+    #[error("libcpg Louvain analysis failed: {source}")]
+    Analysis {
+        /// Structured libcpg failure.
+        #[source]
+        source: AnalysisError,
+    },
+    /// Libcpg returned a non-Louvain community assignment.
+    #[error("libcpg Louvain analysis returned unexpected assignment kind {actual:?}")]
+    UnexpectedKind {
+        /// Returned community-analysis kind.
+        actual: CommunityKind,
+    },
+    /// Libcpg returned an assignment labeled with a different resolution.
+    #[error("libcpg Louvain analysis returned resolution {actual}; requested {requested}")]
+    ResolutionMismatch {
+        /// Requested generalized-modularity resolution.
+        requested: f64,
+        /// Resolution stored on the returned assignment.
+        actual: f64,
+    },
+    /// Libcpg returned vectors that do not cover the projection exactly.
+    #[error(
+        "libcpg Louvain analysis returned misaligned vectors: projected={projected}, nodes={nodes}, communities={communities}"
+    )]
+    Misaligned {
+        /// Number of projected petgraph nodes.
+        projected: usize,
+        /// Number of stable identifiers returned by libcpg.
+        nodes: usize,
+        /// Number of aligned community identifiers returned by libcpg.
+        communities: usize,
+    },
+    /// Libcpg returned a stable identifier outside the dense adapter domain.
+    #[error("libcpg Louvain analysis returned unknown dense node {node}")]
+    UnknownNode {
+        /// Unknown dense identifier.
+        node: u32,
+    },
+    /// Libcpg returned the same stable identifier more than once.
+    #[error("libcpg Louvain analysis returned duplicate dense node {node}")]
+    DuplicateNode {
+        /// Repeated dense identifier.
+        node: u32,
+    },
+    /// Libcpg returned stable nodes out of canonical projection order.
+    #[error(
+        "libcpg Louvain analysis returned dense node {actual} at position {position}; expected {expected}"
+    )]
+    NonCanonicalNodeOrder {
+        /// Position in the aligned result vectors.
+        position: usize,
+        /// Dense identifier required at that position.
+        expected: u32,
+        /// Dense identifier actually returned.
+        actual: u32,
+    },
+    /// An aligned community identifier exceeds the reported community count.
+    #[error(
+        "libcpg Louvain analysis assigned dense node {node} to community {community}, outside reported count {num_communities}"
+    )]
+    InvalidCommunity {
+        /// Dense node whose assignment is invalid.
+        node: u32,
+        /// Invalid community identifier.
+        community: u32,
+        /// Reported number of communities.
+        num_communities: usize,
+    },
+    /// Community identifiers were not canonical by smallest member.
+    #[error(
+        "libcpg Louvain analysis first assigned dense node {node} to community {actual}; expected next canonical id {expected}"
+    )]
+    NonCanonicalCommunity {
+        /// Dense node introducing the non-canonical identifier.
+        node: u32,
+        /// Next canonical identifier required at this node.
+        expected: usize,
+        /// Identifier actually returned.
+        actual: u32,
+    },
+    /// The distinct assignment count disagreed with the result envelope.
+    #[error(
+        "libcpg Louvain analysis reported {reported} communities but assigned {distinct} distinct identifiers"
+    )]
+    InconsistentCommunityCount {
+        /// Community count in the libcpg result envelope.
+        reported: usize,
+        /// Number of distinct aligned identifiers.
+        distinct: usize,
+    },
+    /// The modularity score cannot be ranked or serialized reliably.
+    #[error("libcpg Louvain analysis returned non-finite modularity {modularity}")]
+    NonFiniteModularity {
+        /// Invalid modularity value.
+        modularity: f64,
+    },
+}
 
 /// Libcpg node-centrality scores remapped to pgmcp's petgraph indices.
 ///
@@ -402,6 +523,144 @@ pub fn to_projection<N, E>(
         GraphProjection::from_edges(ProjectionKind::External, nodes, edges),
         back_map,
     )
+}
+
+/// Computes deterministic multi-level Louvain communities with libcpg.
+///
+/// Louvain maximizes generalized modularity over a weighted undirected view of
+/// `graph`. Reciprocal and parallel directed edge weights are summed, zero
+/// weights are inert, and negative or non-finite weights are rejected. Libcpg
+/// bounds local-moving passes and aggregation levels; this convenience entry
+/// point uses those documented hard-capped defaults with the supplied
+/// `resolution`.
+///
+/// The implementation is stack-safe with respect to graph depth: projection,
+/// local moving, aggregation, canonicalization, and remapping all use
+/// heap-allocated vectors, maps, or explicit iteration rather than recursive
+/// graph traversal.
+pub fn louvain_communities<N, E: EdgeCost>(
+    graph: &DiGraph<N, E>,
+    resolution: f64,
+) -> Result<ProjectedCommunityAssignment, CommunityDetectionError> {
+    louvain_communities_with_options(
+        graph,
+        LouvainOptions {
+            resolution,
+            ..LouvainOptions::default()
+        },
+    )
+}
+
+/// Computes deterministic multi-level Louvain with explicit bounded options.
+///
+/// Values above libcpg's public pass and level ceilings are clamped by libcpg;
+/// zero passes or levels request the canonical singleton partition. The
+/// returned assignment is checked before it crosses into pgmcp: analysis kind,
+/// resolution, node alignment, dense-node uniqueness and order, canonical
+/// contiguous community identifiers, community count, and modularity
+/// finiteness must all agree.
+pub fn louvain_communities_with_options<N, E: EdgeCost>(
+    graph: &DiGraph<N, E>,
+    options: LouvainOptions,
+) -> Result<ProjectedCommunityAssignment, CommunityDetectionError> {
+    let (projection, back_map) = to_projection(graph, EdgeCost::cost);
+    let assignment = libcpg::louvain(&projection, options)
+        .map_err(|source| CommunityDetectionError::Analysis { source })?;
+    remap_community_assignment(&assignment, options.resolution, &back_map)
+}
+
+fn remap_community_assignment(
+    assignment: &LibcpgCommunityAssignment,
+    requested_resolution: f64,
+    back_map: &[NodeIndex],
+) -> Result<ProjectedCommunityAssignment, CommunityDetectionError> {
+    match assignment.kind {
+        CommunityKind::Louvain { resolution }
+            if resolution.to_bits() == requested_resolution.to_bits() => {}
+        CommunityKind::Louvain { resolution } => {
+            return Err(CommunityDetectionError::ResolutionMismatch {
+                requested: requested_resolution,
+                actual: resolution,
+            });
+        }
+        actual => return Err(CommunityDetectionError::UnexpectedKind { actual }),
+    }
+    if assignment.nodes.len() != assignment.community.len()
+        || assignment.nodes.len() != back_map.len()
+    {
+        return Err(CommunityDetectionError::Misaligned {
+            projected: back_map.len(),
+            nodes: assignment.nodes.len(),
+            communities: assignment.community.len(),
+        });
+    }
+    if !assignment.modularity.is_finite() {
+        return Err(CommunityDetectionError::NonFiniteModularity {
+            modularity: assignment.modularity,
+        });
+    }
+
+    let mut seen_nodes = HashSet::with_capacity(back_map.len());
+    let mut seen_communities = BTreeSet::new();
+    let mut communities = BTreeMap::new();
+    for (position, (&node, &community)) in assignment
+        .nodes
+        .iter()
+        .zip(&assignment.community)
+        .enumerate()
+    {
+        let mapped = back_map.get(node.as_u32() as usize).copied().ok_or(
+            CommunityDetectionError::UnknownNode {
+                node: node.as_u32(),
+            },
+        )?;
+        if !seen_nodes.insert(mapped) {
+            return Err(CommunityDetectionError::DuplicateNode {
+                node: node.as_u32(),
+            });
+        }
+        let expected_node =
+            u32::try_from(position).expect("petgraph node count fits libcpg's dense-ID domain");
+        if node.as_u32() != expected_node {
+            return Err(CommunityDetectionError::NonCanonicalNodeOrder {
+                position,
+                expected: expected_node,
+                actual: node.as_u32(),
+            });
+        }
+        let community_index = community as usize;
+        if community_index >= assignment.num_communities {
+            return Err(CommunityDetectionError::InvalidCommunity {
+                node: node.as_u32(),
+                community,
+                num_communities: assignment.num_communities,
+            });
+        }
+        if !seen_communities.contains(&community) {
+            let expected = seen_communities.len();
+            if community_index != expected {
+                return Err(CommunityDetectionError::NonCanonicalCommunity {
+                    node: node.as_u32(),
+                    expected,
+                    actual: community,
+                });
+            }
+            seen_communities.insert(community);
+        }
+        communities.insert(mapped, community_index);
+    }
+    if seen_communities.len() != assignment.num_communities {
+        return Err(CommunityDetectionError::InconsistentCommunityCount {
+            reported: assignment.num_communities,
+            distinct: seen_communities.len(),
+        });
+    }
+
+    Ok(ProjectedCommunityAssignment {
+        communities,
+        num_communities: assignment.num_communities,
+        modularity: assignment.modularity,
+    })
 }
 
 /// Computes libcpg immediate dominators and remaps them to petgraph indices.
@@ -945,6 +1204,22 @@ mod tests {
         }
     }
 
+    fn community_assignment(
+        kind: CommunityKind,
+        nodes: Vec<NodeId>,
+        community: Vec<u32>,
+        num_communities: usize,
+        modularity: f64,
+    ) -> LibcpgCommunityAssignment {
+        LibcpgCommunityAssignment {
+            kind,
+            nodes,
+            community,
+            num_communities,
+            modularity,
+        }
+    }
+
     fn node_centrality(
         kind: CentralityKind,
         nodes: Vec<NodeId>,
@@ -982,6 +1257,247 @@ mod tests {
             vec![(0, 1, 2.5), (0, 2, 1.0), (1, 2, 4.0)]
         );
         assert!(projection.is_well_formed());
+    }
+
+    #[test]
+    fn louvain_adapter_recovers_weighted_planted_partition_canonically() {
+        use crate::graph::types::{EdgeType, EdgeWeight};
+
+        let mut graph = DiGraph::<(), EdgeWeight>::new();
+        let nodes: Vec<_> = (0..8).map(|_| graph.add_node(())).collect();
+        let mut add = |source: usize, target: usize, weight: f64| {
+            graph.add_edge(
+                nodes[source],
+                nodes[target],
+                EdgeWeight {
+                    edge_type: EdgeType::Import,
+                    weight,
+                },
+            );
+        };
+        for start in [0usize, 4] {
+            for left in start..start + 4 {
+                for right in left + 1..start + 4 {
+                    add(left, right, 1.0);
+                }
+            }
+        }
+        add(3, 4, 0.1);
+
+        let result =
+            louvain_communities(&graph, 1.0).expect("finite nonnegative planted partition");
+
+        assert_eq!(
+            result.communities,
+            nodes
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, node)| (node, usize::from(index >= 4)))
+                .collect()
+        );
+        assert_eq!(result.num_communities, 2);
+        assert!(result.modularity > 0.4);
+    }
+
+    #[test]
+    fn louvain_adapter_propagates_invalid_options_and_weights() {
+        use crate::graph::types::{EdgeType, EdgeWeight};
+
+        let mut graph = DiGraph::<(), EdgeWeight>::new();
+        let left = graph.add_node(());
+        let right = graph.add_node(());
+        graph.add_edge(
+            left,
+            right,
+            EdgeWeight {
+                edge_type: EdgeType::Import,
+                weight: -1.0,
+            },
+        );
+        assert!(matches!(
+            louvain_communities(&graph, 1.0),
+            Err(CommunityDetectionError::Analysis { .. })
+        ));
+
+        graph
+            .edge_weight_mut(petgraph::graph::EdgeIndex::new(0))
+            .expect("inserted edge")
+            .weight = 1.0;
+        assert!(matches!(
+            louvain_communities(&graph, f64::NAN),
+            Err(CommunityDetectionError::Analysis { .. })
+        ));
+    }
+
+    #[test]
+    fn community_remapping_rejects_every_malformed_result_shape() {
+        let back_map = [NodeIndex::new(8), NodeIndex::new(3)];
+        let louvain_kind = CommunityKind::Louvain { resolution: 1.0 };
+        let valid_nodes = vec![NodeId::new(0), NodeId::new(1)];
+
+        assert!(matches!(
+            remap_community_assignment(
+                &community_assignment(
+                    CommunityKind::ConnectedRefinement { resolution: 1.0 },
+                    valid_nodes.clone(),
+                    vec![0, 1],
+                    2,
+                    0.0,
+                ),
+                1.0,
+                &back_map,
+            ),
+            Err(CommunityDetectionError::UnexpectedKind { .. })
+        ));
+        assert!(matches!(
+            remap_community_assignment(
+                &community_assignment(
+                    CommunityKind::Louvain { resolution: 0.5 },
+                    valid_nodes.clone(),
+                    vec![0, 1],
+                    2,
+                    0.0,
+                ),
+                1.0,
+                &back_map,
+            ),
+            Err(CommunityDetectionError::ResolutionMismatch { .. })
+        ));
+        assert!(matches!(
+            remap_community_assignment(
+                &community_assignment(louvain_kind, vec![NodeId::new(0)], vec![0], 1, 0.0),
+                1.0,
+                &back_map,
+            ),
+            Err(CommunityDetectionError::Misaligned { .. })
+        ));
+        assert!(matches!(
+            remap_community_assignment(
+                &community_assignment(
+                    louvain_kind,
+                    vec![NodeId::new(0), NodeId::new(7)],
+                    vec![0, 1],
+                    2,
+                    0.0,
+                ),
+                1.0,
+                &back_map,
+            ),
+            Err(CommunityDetectionError::UnknownNode { node: 7 })
+        ));
+        assert!(matches!(
+            remap_community_assignment(
+                &community_assignment(
+                    louvain_kind,
+                    vec![NodeId::new(0), NodeId::new(0)],
+                    vec![0, 1],
+                    2,
+                    0.0,
+                ),
+                1.0,
+                &back_map,
+            ),
+            Err(CommunityDetectionError::DuplicateNode { node: 0 })
+        ));
+        assert!(matches!(
+            remap_community_assignment(
+                &community_assignment(
+                    louvain_kind,
+                    vec![NodeId::new(1), NodeId::new(0)],
+                    vec![0, 1],
+                    2,
+                    0.0,
+                ),
+                1.0,
+                &back_map,
+            ),
+            Err(CommunityDetectionError::NonCanonicalNodeOrder {
+                position: 0,
+                expected: 0,
+                actual: 1,
+            })
+        ));
+        assert!(matches!(
+            remap_community_assignment(
+                &community_assignment(louvain_kind, valid_nodes.clone(), vec![0, 2], 2, 0.0,),
+                1.0,
+                &back_map,
+            ),
+            Err(CommunityDetectionError::InvalidCommunity {
+                node: 1,
+                community: 2,
+                num_communities: 2,
+            })
+        ));
+        assert!(matches!(
+            remap_community_assignment(
+                &community_assignment(louvain_kind, valid_nodes.clone(), vec![1, 0], 2, 0.0,),
+                1.0,
+                &back_map,
+            ),
+            Err(CommunityDetectionError::NonCanonicalCommunity {
+                node: 0,
+                expected: 0,
+                actual: 1,
+            })
+        ));
+        assert!(matches!(
+            remap_community_assignment(
+                &community_assignment(louvain_kind, valid_nodes.clone(), vec![0, 0], 2, 0.0,),
+                1.0,
+                &back_map,
+            ),
+            Err(CommunityDetectionError::InconsistentCommunityCount {
+                reported: 2,
+                distinct: 1,
+            })
+        ));
+        assert!(matches!(
+            remap_community_assignment(
+                &community_assignment(
+                    louvain_kind,
+                    valid_nodes,
+                    vec![0, 1],
+                    2,
+                    f64::INFINITY,
+                ),
+                1.0,
+                &back_map,
+            ),
+            Err(CommunityDetectionError::NonFiniteModularity { modularity })
+                if modularity.is_infinite()
+        ));
+    }
+
+    #[test]
+    fn louvain_adapter_is_stack_safe_on_a_deep_path() {
+        std::thread::Builder::new()
+            .name("deep-libcpg-louvain-adapter".into())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                const NODE_COUNT: usize = 4_096;
+                let mut graph = DiGraph::<(), ()>::new();
+                let nodes: Vec<_> = (0..NODE_COUNT).map(|_| graph.add_node(())).collect();
+                for edge in nodes.windows(2) {
+                    graph.add_edge(edge[0], edge[1], ());
+                }
+                let result = louvain_communities_with_options(
+                    &graph,
+                    LouvainOptions {
+                        resolution: 1.0,
+                        max_passes: 4,
+                        max_levels: 4,
+                    },
+                )
+                .expect("deep path has finite unit weights");
+                assert_eq!(result.communities.len(), NODE_COUNT);
+                assert!(result.num_communities > 0);
+                assert!(result.modularity.is_finite());
+            })
+            .expect("small-stack Louvain test thread")
+            .join()
+            .expect("adapter and libcpg Louvain remain stack safe");
     }
 
     #[test]
@@ -1529,6 +2045,69 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+        #[test]
+        fn louvain_adapter_is_repeatable_permutation_invariant_and_byte_stable(
+            node_count in 1usize..10,
+            edge_specs in vec((0usize..10, 0usize..10, 1u8..=5), 0..48),
+            resolution in 0.25f64..2.5,
+        ) {
+            use crate::graph::types::{EdgeType, EdgeWeight};
+
+            let edges = edge_specs
+                .into_iter()
+                .filter(|&(source, target, _)| source < node_count && target < node_count)
+                .collect::<Vec<_>>();
+            let build = |ordered: &[(usize, usize, u8)]| {
+                let mut graph = DiGraph::<(), EdgeWeight>::new();
+                let nodes: Vec<_> = (0..node_count).map(|_| graph.add_node(())).collect();
+                for &(source, target, weight) in ordered {
+                    graph.add_edge(
+                        nodes[source],
+                        nodes[target],
+                        EdgeWeight {
+                            edge_type: EdgeType::Import,
+                            weight: f64::from(weight),
+                        },
+                    );
+                }
+                graph
+            };
+            let forward = build(&edges);
+            let mut reversed_edges = edges.clone();
+            reversed_edges.reverse();
+            let reversed = build(&reversed_edges);
+
+            let first = louvain_communities(&forward, resolution)
+                .expect("generated weights and resolution are valid");
+            let repeated = louvain_communities(&forward, resolution)
+                .expect("repeated generated run is valid");
+            let permuted = louvain_communities(&reversed, resolution)
+                .expect("edge-order permutation is valid");
+            prop_assert_eq!(&first, &repeated);
+            prop_assert_eq!(&first, &permuted);
+            prop_assert_eq!(
+                first.communities.keys().copied().collect::<Vec<_>>(),
+                forward.node_indices().collect::<Vec<_>>(),
+            );
+            let distinct = first.communities.values().copied().collect::<BTreeSet<_>>();
+            prop_assert_eq!(distinct, (0..first.num_communities).collect());
+
+            let bytes = |assignment: &ProjectedCommunityAssignment| {
+                serde_json::to_vec(&(
+                    assignment
+                        .communities
+                        .iter()
+                        .map(|(node, community)| (node.index(), *community))
+                        .collect::<Vec<_>>(),
+                    assignment.num_communities,
+                    assignment.modularity,
+                ))
+                .expect("deterministic projection tuple is serializable")
+            };
+            prop_assert_eq!(bytes(&first), bytes(&repeated));
+            prop_assert_eq!(bytes(&first), bytes(&permuted));
+        }
 
         #[test]
         fn adapter_is_deterministic_and_preserves_generated_graphs(

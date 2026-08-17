@@ -20,9 +20,8 @@ use rmcp::model::CallToolResult;
 use serde_json::json;
 
 use crate::context::SystemContext;
-use crate::graph::algorithms::louvain_communities;
 use crate::graph::connectivity::{global_min_cut, refine_communities_connected};
-use crate::graph::libcpg_adapter::to_projection;
+use crate::graph::libcpg_adapter::{louvain_communities, to_projection};
 use crate::mcp::server::GraphConnectivityParams;
 use crate::mcp::tools::graph_scope::load_scoped_graph;
 use crate::mcp::tools::sota_helpers::{json_result, project_id_or_err};
@@ -138,8 +137,18 @@ pub async fn tool_graph_connectivity(
     };
 
     // Leiden well-connectedness refinement of Louvain.
-    let louvain = louvain_communities(&g, 1.0);
-    let (_refined, refined_k) = refine_communities_connected(&g, &louvain.communities);
+    let louvain = louvain_communities(&g, 1.0).map_err(|error| {
+        McpError::internal_error(
+            format!("libcpg Louvain community detection failed: {error}"),
+            None,
+        )
+    })?;
+    let community_lookup = louvain
+        .communities
+        .iter()
+        .map(|(&node, &community)| (node, community))
+        .collect();
+    let (_refined, refined_k) = refine_communities_connected(&g, &community_lookup);
     let split_count = refined_k.saturating_sub(louvain.num_communities);
 
     json_result(&json!({

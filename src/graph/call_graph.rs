@@ -7,16 +7,17 @@
 //!
 //! Persisted via `code_graph_edges` rows with `edge_type = 'call'`. Checked
 //! adapters delegate [PageRank](https://doi.org/10.1016/S0169-7552(98)00110-X)
-//! and directed [Brandes betweenness](https://doi.org/10.1080/0022250X.2001.9990249)
+//! directed [Brandes betweenness](https://doi.org/10.1080/0022250X.2001.9990249),
+//! and [multi-level Louvain](https://doi.org/10.1088/1742-5468/2008/10/P10008)
 //! to libcpg, then remap every dense result to the database symbol identity.
-//! Both kernels are stack-safe with respect to call depth: PageRank uses
-//! bounded array iteration and Brandes uses explicit heap-allocated queues,
-//! predecessor lists, and a preflight modeled-work budget.
+//! These kernels are stack-safe with respect to call depth: they use bounded
+//! iteration and explicit heap-allocated work structures rather than recursive
+//! graph traversal; Brandes additionally preflights modeled work.
 
 #![allow(dead_code)] // Consumers (taint analysis, dead-code reachability,
 // panic-path BFS, feature-envy) land in later phases.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use libcpg::{AnalysisError, BetweennessOptions, PageRankOptions, analysis::k_core_decomposition};
@@ -24,8 +25,9 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use thiserror::Error;
 
 use crate::graph::libcpg_adapter::{
-    DistanceCentrality, DistanceCentralityError, NodeCentralityError, ProjectedNodeCentrality,
-    betweenness_centrality, distance_centrality, pagerank, to_projection,
+    CommunityDetectionError, DistanceCentrality, DistanceCentralityError, NodeCentralityError,
+    ProjectedNodeCentrality, betweenness_centrality, distance_centrality, louvain_communities,
+    pagerank, to_projection,
 };
 use crate::graph::types::EdgeCost;
 use crate::work_pool::pool::WorkPool;
@@ -111,6 +113,9 @@ pub enum CallGraphError {
     /// A checked libcpg distance-centrality adapter rejected input or output.
     #[error(transparent)]
     DistanceCentrality(#[from] DistanceCentralityError),
+    /// The checked libcpg Louvain adapter rejected input or output.
+    #[error(transparent)]
+    CommunityDetection(#[from] CommunityDetectionError),
     /// Libcpg rejected the call-graph projection for k-core decomposition.
     #[error("libcpg k-core analysis failed: {source}")]
     KCore {
@@ -326,9 +331,29 @@ impl CallGraph {
     /// Louvain community assignment over the call graph. Returns
     /// `(symbol_id -> community_id, modularity Q)` — the natural functional
     /// clusters, independent of file/module boundaries.
-    pub fn louvain(&self, resolution: f64) -> Result<(HashMap<i64, usize>, f64), CallGraphError> {
-        let lr = crate::graph::algorithms::louvain_communities(&self.graph, resolution);
-        Ok((self.remap("louvain", &lr.communities)?, lr.modularity))
+    pub fn louvain(&self, resolution: f64) -> Result<(BTreeMap<i64, usize>, f64), CallGraphError> {
+        let result = louvain_communities(&self.graph, resolution)?;
+        if result.communities.len() != self.graph.node_count() {
+            return Err(CallGraphError::MisalignedScores {
+                analysis: "louvain",
+                expected: self.graph.node_count(),
+                actual: result.communities.len(),
+            });
+        }
+        let mut communities = BTreeMap::new();
+        for (&symbol_id, &node) in &self.symbol_to_node {
+            let community =
+                result
+                    .communities
+                    .get(&node)
+                    .copied()
+                    .ok_or(CallGraphError::MissingScore {
+                        analysis: "louvain",
+                        symbol_id,
+                    })?;
+            communities.insert(symbol_id, community);
+        }
+        Ok((communities, result.modularity))
     }
 
     /// K-core coreness over the call graph, keyed by `symbol_id` — functions in

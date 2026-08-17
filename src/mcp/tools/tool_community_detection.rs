@@ -95,7 +95,8 @@ pub async fn tool_community_detection(
           AND tf.project_id = e.project_id
          WHERE e.project_id = $1
            AND ($2::text = 'combined' OR e.edge_type = $2)
-           AND (e.target_file_id IS NULL OR tf.id IS NOT NULL)",
+           AND (e.target_file_id IS NULL OR tf.id IS NOT NULL)
+         ORDER BY e.source_file_id, e.target_file_id NULLS FIRST, e.edge_type, e.weight",
     )
     .bind(project_id)
     .bind(&graph_type)
@@ -113,7 +114,8 @@ pub async fn tool_community_detection(
 
     let file_metas: Vec<FileMetaDb> = sqlx::query_as::<_, FileMetaDb>(
         "SELECT id as file_id, relative_path, language
-         FROM indexed_files WHERE project_id = $1",
+         FROM indexed_files WHERE project_id = $1
+         ORDER BY id",
     )
     .bind(project_id)
     .fetch_all(pool)
@@ -121,8 +123,8 @@ pub async fn tool_community_detection(
     .map_err(|e| McpError::internal_error(format!("File query failed: {}", e), None))?;
 
     // Convert to graph builder types
-    use crate::graph::algorithms::louvain_communities;
     use crate::graph::builder::{FileMetaRow, GraphEdgeRow, build_graph};
+    use crate::graph::libcpg_adapter::louvain_communities;
 
     let graph_edges: Vec<GraphEdgeRow> = db_edges
         .iter()
@@ -155,11 +157,16 @@ pub async fn tool_community_detection(
         )]));
     }
 
-    let louvain = louvain_communities(&code_graph.graph, resolution);
+    let louvain = louvain_communities(&code_graph.graph, resolution).map_err(|error| {
+        McpError::internal_error(
+            format!("libcpg Louvain community detection failed: {error}"),
+            None,
+        )
+    })?;
 
     // Build community -> files map
-    let mut community_files: std::collections::HashMap<usize, Vec<String>> =
-        std::collections::HashMap::new();
+    let mut community_files: std::collections::BTreeMap<usize, Vec<String>> =
+        std::collections::BTreeMap::new();
     for (&node_idx, &comm) in &louvain.communities {
         if let Some(file_node) = code_graph.graph.node_weight(node_idx) {
             community_files
@@ -171,17 +178,22 @@ pub async fn tool_community_detection(
 
     // Compare communities with directory structure
     let mut communities: Vec<serde_json::Value> = Vec::new();
-    for (comm_id, files) in &community_files {
+    for (comm_id, files) in &mut community_files {
+        files.sort();
         // Find dominant directory
-        let mut dir_counts: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::new();
-        for f in files {
+        let mut dir_counts: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for f in files.iter() {
             let dir = f.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
             *dir_counts.entry(dir).or_insert(0) += 1;
         }
         let dominant_dir = dir_counts
             .iter()
-            .max_by_key(|(_, c)| *c)
+            .max_by(|(left_dir, left_count), (right_dir, right_count)| {
+                left_count
+                    .cmp(right_count)
+                    .then_with(|| right_dir.cmp(left_dir))
+            })
             .map(|(d, _)| *d)
             .unwrap_or("");
         let dir_match_pct =
@@ -200,7 +212,9 @@ pub async fn tool_community_detection(
     communities.sort_by(|a, b| {
         let sa = a["file_count"].as_u64().unwrap_or(0);
         let sb = b["file_count"].as_u64().unwrap_or(0);
-        sb.cmp(&sa)
+        let ca = a["community_id"].as_u64().unwrap_or(u64::MAX);
+        let cb = b["community_id"].as_u64().unwrap_or(u64::MAX);
+        sb.cmp(&sa).then(ca.cmp(&cb))
     });
 
     // Shadow-ASR channel (Phase D2b): per-effect symbol-count breakdown
@@ -230,9 +244,14 @@ pub async fn tool_community_detection(
         "num_communities": louvain.num_communities,
         "community_count": louvain.num_communities,
         "communities": communities,
-        "guidance": "Modularity Q > 0.3 indicates strong community structure. \
-                     Low directory_match_pct suggests the discovered community differs from \
-                     the file system layout — consider reorganizing files to match.",
+        "guidance": "This result uses libcpg's deterministic, bounded, multi-level Louvain \
+                     implementation. Community identifiers are canonical: community 0 contains \
+                     the lowest graph node in its block, followed by the next unseen block. \
+                     The multi-level aggregation and corrected weighted-undirected modularity \
+                     intentionally re-baseline partitions and Q values produced by older pgmcp \
+                     releases. Modularity Q > 0.3 indicates strong community structure. Low \
+                     directory_match_pct suggests the discovered community differs from the file \
+                     system layout — consider reorganizing files to match.",
     });
 
     let json = serde_json::to_string_pretty(&result)

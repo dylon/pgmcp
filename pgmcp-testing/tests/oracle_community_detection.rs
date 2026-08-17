@@ -10,8 +10,9 @@
 //!    visible block structure)
 //! 3. Place every node into exactly one community
 
-use crate::common::{server_with_pool, text_of};
+use crate::common::{server_with_mock, server_with_pool, text_of};
 use pgmcp_testing::fixtures::synthetic_corpus::seed_graph_corpus;
+use pgmcp_testing::mocks::MockDbClient;
 use pgmcp_testing::pool_tool_helpers::{seed_file, seed_project};
 use pgmcp_testing::require_test_db;
 
@@ -29,7 +30,21 @@ async fn community_detection_partitions_synthetic_graph_into_at_least_two_commun
         )
         .await
         .expect("call");
-    let v: serde_json::Value = serde_json::from_str(&text_of(&result)).expect("json");
+    let first_text = text_of(&result);
+    let repeated = server
+        .call_tool_cli(
+            "community_detection",
+            serde_json::json!({"project": "graph-proj"}),
+        )
+        .await
+        .expect("repeated call");
+    let repeated_text = text_of(&repeated);
+    assert_eq!(
+        first_text.as_bytes(),
+        repeated_text.as_bytes(),
+        "deterministic libcpg Louvain must produce byte-identical tool output"
+    );
+    let v: serde_json::Value = serde_json::from_str(&first_text).expect("json");
 
     // The corpus has two cycle-bound clusters (core/{a,b,c} and
     // util↔api). Louvain must produce at least 2 communities; the
@@ -62,8 +77,16 @@ async fn community_detection_partitions_synthetic_graph_into_at_least_two_commun
     // Every node assigned to exactly one community.
     if let Some(communities) = v["communities"].as_array() {
         let mut total_assigned: usize = 0;
+        let mut community_ids = Vec::with_capacity(communities.len());
         for c in communities {
+            community_ids.push(c["community_id"].as_u64().expect("community_id is numeric"));
             if let Some(members) = c["members"].as_array() {
+                assert!(
+                    members
+                        .windows(2)
+                        .all(|pair| pair[0].as_str() <= pair[1].as_str()),
+                    "community members must be path-sorted: {members:?}"
+                );
                 total_assigned += members.len();
             }
         }
@@ -71,23 +94,50 @@ async fn community_detection_partitions_synthetic_graph_into_at_least_two_commun
             total_assigned, 5,
             "all 5 nodes must be assigned to exactly one community; got {total_assigned}"
         );
+        community_ids.sort_unstable();
+        assert_eq!(
+            community_ids,
+            (0..num_communities).collect::<Vec<_>>(),
+            "community identifiers must be canonical and contiguous"
+        );
     }
+    assert!(
+        v["guidance"]
+            .as_str()
+            .is_some_and(|guidance| guidance.contains("multi-level Louvain")),
+        "tool guidance must disclose the semantic re-baseline"
+    );
 }
 
-#[tokio::test]
-async fn community_detection_rejects_invalid_graph_type() {
-    let db = require_test_db!();
-    let pool = db.pool().clone();
-    let _h = seed_graph_corpus(&pool).await;
-    let server = server_with_pool(pool);
+#[test]
+fn community_detection_rejects_invalid_graph_type_on_a_small_stack() {
+    const DISPATCH_STACK_BYTES: usize = 256 * 1024;
 
-    let err = server
-        .call_tool_cli(
-            "community_detection",
-            serde_json::json!({"project": "graph-proj", "graph_type": "imports-plus"}),
-        )
-        .await;
-    assert!(err.is_err(), "unknown graph_type must fail closed");
+    std::thread::Builder::new()
+        .name("community-dispatch-small-stack".to_string())
+        .stack_size(DISPATCH_STACK_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("small-stack Tokio runtime")
+                .block_on(async {
+                    let server = server_with_mock(MockDbClient::new());
+                    let err = server
+                        .call_tool_cli(
+                            "community_detection",
+                            serde_json::json!({
+                                "project": "graph-proj",
+                                "graph_type": "imports-plus",
+                            }),
+                        )
+                        .await;
+                    assert!(err.is_err(), "unknown graph_type must fail closed");
+                });
+        })
+        .expect("spawn small-stack dispatch thread")
+        .join()
+        .expect("small-stack dispatch thread must complete");
 }
 
 #[tokio::test]

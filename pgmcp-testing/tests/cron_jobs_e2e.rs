@@ -74,6 +74,21 @@ async fn seed_chunks(
     (project_id, file_id)
 }
 
+/// Insert one deterministic file-level import edge for a graph-topic fixture.
+async fn seed_import_edge(pool: &sqlx::PgPool, project_id: i32, source: i64, target: i64) {
+    sqlx::query(
+        "INSERT INTO code_graph_edges
+             (project_id, source_file_id, target_file_id, edge_type, weight)
+         VALUES ($1, $2, $3, 'import', 1.0)",
+    )
+    .bind(project_id)
+    .bind(source)
+    .bind(target)
+    .execute(pool)
+    .await
+    .expect("graph-topic import edge");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn similarity_scan_populates_cross_project_similarities() {
     let testdb = require_test_db!();
@@ -133,44 +148,156 @@ async fn similarity_scan_populates_cross_project_similarities() {
 async fn topic_clustering_populates_code_topics() {
     let testdb = require_test_db!();
     let backend: Arc<dyn EmbeddingBackend> = Arc::new(DeterministicEmbeddingBackend::new(1024));
-    // Need ≥ min_cluster_size * 2 chunks for FCM to produce meaningful topics.
-    // CronConfig default min_cluster_size=5, so seed ~20 diverse chunks.
-    let mut contents: Vec<&str> = Vec::new();
-    let chunk_strings: Vec<String> = (0..20)
-        .map(|i| format!("chunk content number {} with unique tokens", i))
-        .collect();
-    for s in &chunk_strings {
-        contents.push(s.as_str());
+    const PARSER_CHUNKS: [&str; 4] = [
+        "parser lexer grammar syntax token",
+        "parser lexer grammar syntax token",
+        "parser lexer grammar syntax token",
+        "parser lexer grammar syntax token",
+    ];
+    const STORAGE_CHUNKS: [&str; 4] = [
+        "database transaction query index storage",
+        "database transaction query index storage",
+        "database transaction query index storage",
+        "database transaction query index storage",
+    ];
+
+    // Two disconnected three-file cliques form a non-degenerate, balanced
+    // planted partition. Each community owns 12 chunks, so both clear the
+    // minimum-cluster-size gate and neither exceeds max_topic_share=0.60.
+    let mut parser_files = Vec::new();
+    let mut storage_files = Vec::new();
+    let mut project_id = None;
+    for i in 0..3 {
+        let (pid, file_id) = seed_chunks(
+            testdb.pool(),
+            "gamma",
+            "/ws/gamma",
+            &format!("src/parser_{i}.rs"),
+            PARSER_CHUNKS.to_vec(),
+            &backend,
+        )
+        .await;
+        project_id = Some(pid);
+        parser_files.push(file_id);
     }
-    seed_chunks(
-        testdb.pool(),
-        "gamma",
-        "/ws/gamma",
-        "src/wide.rs",
-        contents,
-        &backend,
-    )
-    .await;
+    for i in 0..3 {
+        let (pid, file_id) = seed_chunks(
+            testdb.pool(),
+            "gamma",
+            "/ws/gamma",
+            &format!("src/storage_{i}.rs"),
+            STORAGE_CHUNKS.to_vec(),
+            &backend,
+        )
+        .await;
+        project_id = Some(pid);
+        storage_files.push(file_id);
+    }
+    let project_id = project_id.expect("the planted graph contains files");
+    for files in [&parser_files, &storage_files] {
+        for left in 0..files.len() {
+            for right in (left + 1)..files.len() {
+                seed_import_edge(testdb.pool(), project_id, files[left], files[right]).await;
+            }
+        }
+    }
 
     let db: Arc<dyn DbClient> = Arc::new(testdb.pool().clone());
     let stats = Arc::new(StatsTracker::new());
     let cron_cfg = CronConfig {
+        topic_clustering_method: "graph".to_string(),
         topic_min_cluster_size: 3,
-        topic_num_clusters: Some(3),
-        topic_fcm_max_iters: 20,
+        topic_llm_labels: false,
         ..Default::default()
     };
 
     run_global_topic_scan(db.as_ref(), &cron_cfg, &stats, &DaemonLifecycle::new()).await;
 
-    let (topic_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM code_topics")
-        .fetch_one(testdb.pool())
+    let read_topics = || async {
+        sqlx::query_as::<_, (String, i32, String, i32, i32, Vec<String>)>(
+            "SELECT scope, cluster_index, label, chunk_count, file_count,
+                    COALESCE(project_names, ARRAY[]::text[])
+             FROM code_topics
+             WHERE scope = 'project:gamma'
+             ORDER BY scope, cluster_index",
+        )
+        .fetch_all(testdb.pool())
         .await
-        .expect("count");
-    assert!(
-        topic_count >= 1,
-        "topic clustering must produce ≥ 1 topic, got {}",
-        topic_count
+        .expect("materialized graph topics")
+    };
+    let read_assignments = || async {
+        sqlx::query_as::<_, (String, i32, String, i32, f64)>(
+            "SELECT f.relative_path, fc.chunk_index, ct.scope, ct.cluster_index,
+                    cta.membership_score
+             FROM chunk_topic_assignments cta
+             JOIN code_topics ct ON ct.id = cta.topic_id
+             JOIN file_chunks fc ON fc.id = cta.chunk_id
+             JOIN indexed_files f ON f.id = fc.file_id
+             WHERE ct.scope = 'project:gamma'
+             ORDER BY f.relative_path, fc.chunk_index, ct.scope, ct.cluster_index",
+        )
+        .fetch_all(testdb.pool())
+        .await
+        .expect("materialized graph-topic assignments")
+    };
+    let first_topics = read_topics().await;
+    let first_assignments = read_assignments().await;
+    let (topic_count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM code_topics WHERE scope = 'project:gamma'")
+            .fetch_one(testdb.pool())
+            .await
+            .expect("count");
+    assert_eq!(topic_count, 2, "the two planted cliques must materialize");
+    assert_eq!(
+        first_topics,
+        vec![
+            (
+                "project:gamma".to_string(),
+                0,
+                "grammar / lexer / parser / syntax / token".to_string(),
+                12,
+                3,
+                vec!["gamma".to_string()],
+            ),
+            (
+                "project:gamma".to_string(),
+                1,
+                "database / query / storage / transaction".to_string(),
+                12,
+                3,
+                vec!["gamma".to_string()],
+            ),
+        ],
+        "persisted topics must match the canonical planted partition"
+    );
+    assert_eq!(first_assignments.len(), 24);
+    for (path, chunk_index, scope, cluster, membership) in &first_assignments {
+        assert_eq!(scope, "project:gamma");
+        assert!((0..4).contains(chunk_index));
+        assert_eq!(*membership, 1.0);
+        let expected_cluster = if path.starts_with("src/parser_") {
+            0
+        } else if path.starts_with("src/storage_") {
+            1
+        } else {
+            panic!("unexpected planted-partition path: {path}");
+        };
+        assert_eq!(
+            *cluster, expected_cluster,
+            "{path} must inherit its planted file community"
+        );
+    }
+
+    run_global_topic_scan(db.as_ref(), &cron_cfg, &stats, &DaemonLifecycle::new()).await;
+    assert_eq!(
+        read_topics().await,
+        first_topics,
+        "graph-topic rows must be bit-deterministic across cron reruns"
+    );
+    assert_eq!(
+        read_assignments().await,
+        first_assignments,
+        "chunk-to-community materialization must be bit-deterministic across cron reruns"
     );
 }
 
@@ -475,8 +602,8 @@ async fn call_graph_cron_persists_exact_libcpg_function_centralities_determinist
     let db: Arc<dyn DbClient> = Arc::new(testdb.pool().clone());
     let stats = Arc::new(StatsTracker::new());
     let read = || async {
-        sqlx::query_as::<_, (String, f64, f64)>(
-            "SELECT fs.name, fm.pagerank, fm.betweenness
+        sqlx::query_as::<_, (String, f64, f64, i32)>(
+            "SELECT fs.name, fm.pagerank, fm.betweenness, fm.community_id
              FROM function_metrics fm
              JOIN file_symbols fs ON fs.id = fm.function_id
              WHERE fm.project_id = $1
@@ -491,18 +618,21 @@ async fn call_graph_cron_persists_exact_libcpg_function_centralities_determinist
     run_call_graph(db.as_ref(), &stats, None).await;
     let first = read().await;
     let expected = [
-        ("a", 0.372_526_851_328_434_16, 1.0 / 3.0),
-        ("b", 0.195_823_911_814_584_5, 0.0),
-        ("c", 0.394_149_236_856_981_33, 0.5),
-        ("d", 0.037_5, 0.0),
+        ("a", 0.372_526_851_328_434_16, 1.0 / 3.0, 0),
+        ("b", 0.195_823_911_814_584_5, 0.0, 0),
+        ("c", 0.394_149_236_856_981_33, 0.5, 0),
+        ("d", 0.037_5, 0.0, 0),
     ];
     assert_eq!(first.len(), expected.len());
-    for ((name, pagerank, betweenness), (expected_name, expected_pr, expected_bt)) in
-        first.iter().zip(expected)
+    for (
+        (name, pagerank, betweenness, community_id),
+        (expected_name, expected_pr, expected_bt, expected_community),
+    ) in first.iter().zip(expected)
     {
         assert_eq!(name, expected_name);
         assert!((pagerank - expected_pr).abs() <= 1.0e-6);
         assert!((betweenness - expected_bt).abs() <= 1.0e-12);
+        assert_eq!(*community_id, expected_community);
     }
 
     run_call_graph(db.as_ref(), &stats, None).await;

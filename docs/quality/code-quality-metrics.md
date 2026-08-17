@@ -290,14 +290,84 @@ changes there can affect otherwise separate regions.
 
 ### Louvain modularity
 
-Community detection groups code into graph communities. pgmcp runs Louvain on an
-undirected weighted view. Its modularity objective is:
+Community detection groups code elements into blocks whose internal dependency
+weight is larger than a degree-preserving null model predicts. pgmcp delegates
+this analysis to libcpg's deterministic, bounded, multi-level implementation of
+the Louvain method described by Blondel et al. [DOI:
+10.1088/1742-5468/2008/10/P10008](https://doi.org/10.1088/1742-5468/2008/10/P10008).
 
-`Q = (1 / m) · Σ_{i,j in same community} (w_ij − γ · k_i · k_j / m)`.
+Let `$`G=(V,E)`$` be the weighted undirected view of a directed code graph, and
+let `$`\mathcal{C}`$` be a partition of its vertex set `$`V`$`. For community
+`$`c\in\mathcal{C}`$`, `$`L_c`$` is its total internal edge weight and `$`K_c`$`
+is the sum of its vertices' weighted degrees. The value `$`m`$` is the total
+undirected edge weight, and the nonnegative resolution `$`\gamma`$` controls the
+preferred community scale. Libcpg evaluates generalized modularity as:
 
-Here `w_ij` is edge weight, `k_i` is weighted degree, `m` is total edge weight,
-and `γ` is the resolution parameter. A high-quality architecture usually has
-communities that align with directory/module boundaries.
+```math
+Q_{\gamma}(\mathcal{C})
+=
+\sum_{c\in\mathcal{C}}
+\left[
+\frac{L_c}{m}
+-
+\gamma\left(\frac{K_c}{2m}\right)^2
+\right].
+```
+
+Direction is forgotten for this measure. Reciprocal and parallel directed edge
+weights are summed, zero-weight edges are inert, and non-finite or negative
+weights are rejected. Self-loops contribute twice to weighted degree. An
+edgeless graph receives the canonical singleton partition and modularity zero.
+
+```text
+Multi-level Louvain, literate form:
+  Assign every vertex to its own community in ascending stable-node order.
+  For at most 50 local-moving passes:
+    Visit vertices in ascending order.
+    Evaluate neighboring communities in ascending community order.
+    Move only when generalized modularity improves; break ties canonically.
+  Aggregate each discovered community into one weighted supernode.
+  Repeat local moving and aggregation for at most 10 levels.
+  Map the final blocks back to original vertices.
+  Renumber blocks by their smallest original vertex: 0, 1, ..., k - 1.
+```
+
+The explicit pass and level limits bound work. Every traversal and aggregation
+uses heap-allocated arrays, queues, and ordered maps rather than recursion, so
+graph depth does not consume the native call stack. Canonical node visits,
+candidate ordering, and community renumbering make repeated results independent
+of hash-map or database row order.
+
+The Model Context Protocol (MCP) command-line dispatch boundary also preserves
+that stack-safety contract. It selects one tool through a catalog-sized name
+match, then invokes a non-inlined per-tool constructor and stores only the
+selected asynchronous state machine in a heap box. Catalog growth therefore
+does not enlarge the dispatcher's native stack frame. A 256 KiB-stack
+integration regression exercises `community_detection` through the production
+`call_tool_cli` path.
+
+#### Semantic re-baseline from 2026-08-16
+
+The libcpg migration intentionally changes the older pgmcp baseline. The former
+implementation performed only one local-moving level, resolved equal gains via
+hash-map iteration, and reported modularity from that intermediate partition.
+The new implementation performs graph aggregation across levels, uses stable
+tie-breaking, and reports the weighted-undirected modularity of the final
+original-node partition. Consequently, both community membership and
+`modularity` may change even when the source graph is unchanged.
+
+After upgrading, rerun the call-graph and topic-clustering crons before comparing
+results across versions. They re-materialize `function_metrics.community_id`,
+`code_topics`, `chunk_topic_assignments`, and topic-quality modularity from the
+new partition. Numeric community identifiers are canonical within one graph
+snapshot but are not durable identities across different graph snapshots. The
+read-only `community_detection`, `graph_connectivity`,
+`multi_resolution_pagerank`, `recommend_layering`, and `topic_cooccurrence`
+tools all expose the same libcpg partition semantics.
+
+A high-quality architecture often has communities that align with directory or
+module boundaries. That alignment is evidence, not a verdict: cross-cutting
+concerns can form valid graph communities that deliberately span directories.
 
 ### Strongly connected components and cycles
 

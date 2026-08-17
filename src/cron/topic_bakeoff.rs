@@ -152,7 +152,7 @@ pub async fn run_bakeoff(
                 config.topic_min_cluster_size,
                 config.topic_label_top_k,
                 &format!("bakeoff:{project}:graph"),
-            );
+            )?;
             runs.push(EngineRun {
                 engine: "graph",
                 summary,

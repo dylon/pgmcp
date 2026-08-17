@@ -25,8 +25,7 @@ use rmcp::model::CallToolResult;
 use serde_json::json;
 
 use crate::context::SystemContext;
-use crate::graph::algorithms::louvain_communities;
-use crate::graph::libcpg_adapter::pagerank;
+use crate::graph::libcpg_adapter::{louvain_communities, pagerank};
 use crate::graph::types::{EdgeWeight, FileNode};
 use crate::mcp::server::MultiResolutionPagerankParams;
 use crate::mcp::tools::fix_helpers::load_import_graph;
@@ -49,7 +48,12 @@ pub async fn tool_multi_resolution_pagerank(
     let limit = params.limit.unwrap_or(50);
 
     let graph = &bundle.graph.graph;
-    let louv = louvain_communities(graph, 1.0);
+    let louv = louvain_communities(graph, 1.0).map_err(|error| {
+        McpError::internal_error(
+            format!("libcpg Louvain community detection failed: {error}"),
+            None,
+        )
+    })?;
     let global_pr: HashMap<_, _> = pagerank(graph, PAGERANK_OPTIONS)
         .map_err(|error| {
             McpError::internal_error(
@@ -63,7 +67,7 @@ pub async fn tool_multi_resolution_pagerank(
 
     // Invert node-to-community assignments in graph order, then build each
     // induced subgraph in stable NodeIndex order.
-    let comm_for_node: HashMap<NodeIndex, usize> = louv.communities.clone();
+    let comm_for_node = louv.communities.clone();
     let mut members_by_cid: BTreeMap<usize, Vec<NodeIndex>> = BTreeMap::new();
     for node in graph.node_indices() {
         let cid = comm_for_node.get(&node).copied().ok_or_else(|| {
