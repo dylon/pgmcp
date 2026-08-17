@@ -159,11 +159,12 @@ pub struct FixCircularDependencyParams {
     #[schemars(description = "Project name (required)")]
     pub project: String,
     #[schemars(
-        description = "Maximum cycle length to enumerate per SCC (default: 10). Longer cycles \
-                       are reported as the SCC summary only."
+        description = "Maximum cycle length to enumerate (default: 10, hard maximum: 32). Self-imports are length-one cycles; longer cycles remain represented by the cyclic-SCC summary."
     )]
     pub max_cycle_length: Option<i32>,
-    #[schemars(description = "Maximum fix candidates to return (default: 20)")]
+    #[schemars(
+        description = "Maximum fix candidates and retained cycles (default: 20, hard maximum: 100). A capped response includes the first omitted cycle."
+    )]
     pub limit: Option<i32>,
     #[schemars(
         description = "Strategy preference: \"interface\", \"inversion\", or \"auto\" (default). \

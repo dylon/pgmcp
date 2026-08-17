@@ -93,14 +93,17 @@ Discover semantic code patterns using Fuzzy C-Means clustering with c-TF-IDF key
 
 ### Dependency Graph Analysis (5 tools)
 
-Build and query the import dependency graph using PageRank, Louvain, and Tarjan's SCC.
+Build and query the import dependency graph using PageRank, Louvain, and
+libcpg's deterministic graph kernels. The complete cycle contract, bounds,
+examples, and verification evidence are documented in
+[Circular Dependencies: Semantics, Architecture, and Verification](formal/circular-dependencies-traceability.md).
 
 | Tool                     | Description                                                                |
 |--------------------------|----------------------------------------------------------------------------|
 | `dependency_graph`       | Visualize import relationships (summary, edge list, or DOT format)         |
 | `centrality_analysis`    | Rank files by PageRank, betweenness centrality, or degree                  |
 | `community_detection`    | Louvain community detection vs. directory structure alignment              |
-| `circular_dependencies`  | Find dependency cycles via Tarjan's SCC + DFS cycle extraction             |
+| `circular_dependencies`  | Canonical bounded simple import cycles, including self-loops and explicit first-dropped truncation evidence |
 | `change_impact_analysis` | Predict affected files from import graph + co-change + semantic similarity |
 
 ### Stack-safety and asymptotic analysis

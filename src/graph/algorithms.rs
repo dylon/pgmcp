@@ -252,66 +252,6 @@ pub fn find_cycles<N, E>(graph: &DiGraph<N, E>) -> Vec<Vec<NodeIndex>> {
     sccs.into_iter().filter(|scc| scc.len() > 1).collect()
 }
 
-/// Extract simple cycles from an SCC up to a maximum length using DFS backtracking.
-pub fn extract_simple_cycles<N, E>(
-    graph: &DiGraph<N, E>,
-    scc: &[NodeIndex],
-    max_length: usize,
-) -> Vec<Vec<NodeIndex>> {
-    use std::collections::HashSet;
-
-    let scc_set: HashSet<NodeIndex> = scc.iter().copied().collect();
-    let mut cycles: Vec<Vec<NodeIndex>> = Vec::new();
-
-    for &start in scc {
-        let mut stack: Vec<(NodeIndex, Vec<NodeIndex>)> = vec![(start, vec![start])];
-        let mut visited_from_start: HashSet<Vec<NodeIndex>> = HashSet::new();
-
-        while let Some((current, path)) = stack.pop() {
-            if path.len() > max_length {
-                continue;
-            }
-
-            for neighbor in graph.neighbors_directed(current, Direction::Outgoing) {
-                if !scc_set.contains(&neighbor) {
-                    continue;
-                }
-
-                if neighbor == start && path.len() > 1 {
-                    // Found a cycle
-                    let mut cycle = path.clone();
-                    // Normalize: rotate so smallest node index is first
-                    if let Some(min_pos) = cycle
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, n)| n.index())
-                        .map(|(i, _)| i)
-                    {
-                        cycle.rotate_left(min_pos);
-                    }
-                    if visited_from_start.insert(cycle.clone()) {
-                        cycles.push(cycle);
-                    }
-                } else if !path.contains(&neighbor) && path.len() < max_length {
-                    let mut new_path = path.clone();
-                    new_path.push(neighbor);
-                    stack.push((neighbor, new_path));
-                }
-            }
-        }
-    }
-
-    // Deduplicate cycles (same set of nodes in same order)
-    let mut seen: HashSet<Vec<usize>> = HashSet::new();
-    cycles.retain(|cycle| {
-        let key: Vec<usize> = cycle.iter().map(|n| n.index()).collect();
-        seen.insert(key)
-    });
-
-    cycles.sort_by_key(|c| c.len());
-    cycles
-}
-
 /// Compute in-degree and out-degree for each node.
 pub fn compute_degrees<N, E>(graph: &DiGraph<N, E>) -> HashMap<NodeIndex, (usize, usize)> {
     let mut degrees: HashMap<NodeIndex, (usize, usize)> = HashMap::new();
@@ -459,7 +399,7 @@ mod tests {
     }
 
     // ========================================================================
-    // Property tests (Phase 3)
+    // Property tests
     // ========================================================================
 
     use proptest::prelude::*;

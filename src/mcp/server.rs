@@ -801,13 +801,6 @@ macro_rules! dispatch_tool_call_nullary {
 }
 
 impl McpServer {
-    /// Return the full tool catalog (name, description, input_schema) for all registered tools.
-    /// Kept as an instance method for potential future use by daemon-mode code.
-    #[allow(dead_code)] // Used only through MCP tool handlers and daemon code
-    pub(crate) fn tool_catalog(&self) -> Vec<rmcp::model::Tool> {
-        self.tool_router.list_all()
-    }
-
     /// Dispatch a tool call by name + JSON args, bypassing the MCP transport layer.
     /// Intentionally `pub` (not `pub(crate)`) so external test crates
     /// (e.g. `pgmcp-testing/tests/`) can drive any MCP tool without
@@ -1531,7 +1524,8 @@ impl ServerHandler for McpServer {
              suggest_splits.\n\n\
              GRAPH: dependency_graph (DOT/edges/summary), centrality_analysis (PageRank, \
              betweenness, degree), community_detection (Louvain), circular_dependencies \
-             (Tarjan SCC), change_impact_analysis (graph + co-change + semantic).\n\n\
+             (libcpg canonical bounded simple cycles), change_impact_analysis (graph + \
+             co-change + semantic).\n\n\
              ARCHITECTURE & DESIGN: coupling_cohesion_report (Robert C. Martin Ca/Ce/I/A/D*), \
              architecture_violations, design_smell_detection (god class, SRP violation, \
              shotgun surgery, stale module, unstable dependency), architecture_quality \
@@ -1550,8 +1544,8 @@ impl ServerHandler for McpServer {
              chunks → macros/generics), recommend_module_split (god-file → multiple files \
              via FCM topic grouping), recommend_layering (Louvain + SDP layered \
              architecture proposal), shotgun_surgery_fix (consolidate scattered \
-             hub-and-spoke logic), fix_circular_dependency (per-cycle edge-break \
-             recommendation via PageRank-delta), stale_zombie_detector (low PageRank + low \
+             hub-and-spoke logic), fix_circular_dependency (canonical per-cycle edge-break \
+             recommendation via global PageRank L1 delta), stale_zombie_detector (low PageRank + low \
              in-degree + author abandonment → delete or move), naming_consistency \
              (per-(directory, kind) convention divergence; requires file_symbols), \
              tech_debt_burn_down (capstone — phased remediation plan from all findings, \

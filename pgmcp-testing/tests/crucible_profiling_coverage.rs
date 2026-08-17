@@ -52,12 +52,25 @@ async fn runtime_deadlock_reconcile_dispatches() {
         &server
             .call_tool_cli(
                 "runtime_deadlock_reconcile",
-                json!({"project": "profproj", "trace_text": "main;lock_a;lock_b 1", "format": "offcpu_folded"}),
+                json!({
+                    "project": "profproj",
+                    "trace_text": "worker;start_loop;handle_request;acquire_b;pthread_mutex_lock;futex_wait 4200",
+                    "format": "offcpu_folded"
+                }),
             )
             .await
             .expect("runtime_deadlock_reconcile"),
     );
-    assert!(res.is_object(), "{res}");
+    assert_eq!(res["observed_waits"], 1);
+    assert_eq!(res["confirmed"], json!([]));
+    assert_eq!(
+        res["static_missed"],
+        json!([{
+            "holder": "handle_request",
+            "wanted": "acquire_b",
+            "primitive": "pthread_mutex_lock"
+        }])
+    );
 }
 
 #[tokio::test]

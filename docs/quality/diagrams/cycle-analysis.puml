@@ -1,0 +1,51 @@
+@startuml
+left to right direction
+
+skinparam backgroundColor #ffffff
+skinparam shadowing false
+skinparam defaultFontName "Inter"
+skinparam ArrowColor #334155
+skinparam rectangle {
+  BorderColor #334155
+  FontColor #0f172a
+  RoundCorner 8
+}
+
+title Canonical bounded import-cycle analysis and remediation
+
+rectangle "Project name" as Request #dbeafe
+rectangle "Exact project resolution\n0 or >1 matches fail closed" as Resolve #fee2e2
+rectangle "Project-local files + imports\nstable database-id order" as Database #dbeafe
+rectangle "pgmcp CodeGraph\nfile payloads retained" as CodeGraph #e0f2fe
+rectangle "Checked libcpg adapter\ndeterministic CSR projection" as Adapter #dcfce7
+rectangle "Iterative Tarjan SCCs\nacyclic regions discarded" as SCC #dcfce7
+rectangle "Bounded explicit-stack search\nlength 1..32, count 0..100000" as Cycles #dcfce7
+rectangle "Checked canonical envelope\nretained prefix + first dropped" as Envelope #fef3c7
+rectangle "circular_dependencies\ncycles + caps + witness" as Report #ede9fe
+rectangle "Per-edge PageRank L1 delta\nall parallel copies removed" as Delta #fae8ff
+rectangle "SDP action selection\nremove / invert / extract" as Fix #fae8ff
+rectangle "fix_circular_dependency\ntyped executable recommendation" as Recommendation #ede9fe
+
+Request --> Resolve
+Resolve --> Database : exactly one id
+Database --> CodeGraph
+CodeGraph --> Adapter
+Adapter --> SCC
+SCC --> Cycles
+Cycles --> Envelope
+Envelope --> Report
+Envelope --> Delta
+CodeGraph --> Delta
+Delta --> Fix
+Fix --> Recommendation
+
+note bottom of Cycles
+  Native-stack usage is independent of graph depth:
+  DFS frames, ordering state, and paths live on the heap.
+end note
+
+note bottom of Envelope
+  Every cycle is simple, edge-closed,
+  rotation-canonical, and globally ordered.
+end note
+@enduml

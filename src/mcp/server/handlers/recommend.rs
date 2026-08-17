@@ -217,13 +217,14 @@ be split."
     }
 
     #[tool(
-        description = "For each Tarjan SCC (cycle group) in a project's import graph, recommend a \
-specific edge to break and the strategy: `extract_interface` or `invert_dependency`. \
+        description = "For each canonical bounded cycle in a project's import graph, recommend the \
+edge whose removal minimizes the deterministic global PageRank L1 delta. The typed strategy is \
+`remove_dependency` for a self-import, otherwise `extract_interface` or `invert_dependency`. \
 USE WHEN: `circular_dependencies` has surfaced cycles and you want explicit, agent-executable fix \
 guidance — which edge to flip, which side gets the new abstraction, which imports must update. \
 DO NOT USE WHEN: the import graph is empty (graph cron hasn't run); soft-fails with \
 `health.graph_stale:true`. \
-Strategy heuristic: when one cycle endpoint is more abstract / stable, the edge from the \
+Strategy rule: when one cycle endpoint is more abstract / stable, the edge from the \
 less-abstract side becomes a trait/interface dependency on the abstract side (`invert_dependency`); \
 otherwise, propose extracting a new shared interface for the lower-coupling endpoint."
     )]

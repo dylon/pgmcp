@@ -9,12 +9,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use libcpg::{
     AnalysisError, CentralityBudget, CentralityKind, CentralityScores,
-    CommunityAssignment as LibcpgCommunityAssignment, CommunityKind, EdgeCentralityScores,
-    IterationOptions, KTrussDecomposition as LibcpgKTrussDecomposition, KatzOptions, NodeId,
-    Spectral as LibcpgSpectral, SpectralOptions,
+    CommunityAssignment as LibcpgCommunityAssignment, CommunityKind, CycleSet as LibcpgCycleSet,
+    EdgeCentralityScores, IterationOptions, KTrussDecomposition as LibcpgKTrussDecomposition,
+    KatzOptions, NodeId, Spectral as LibcpgSpectral, SpectralOptions,
     analysis::{GraphProjection, ProjectionKind},
 };
-pub use libcpg::{BetweennessOptions, LouvainOptions, PageRankOptions};
+pub use libcpg::{BetweennessOptions, CycleOptions, LouvainOptions, PageRankOptions};
 use petgraph::{
     graph::{DiGraph, NodeIndex},
     visit::EdgeRef,
@@ -251,6 +251,174 @@ pub enum KTrussDecompositionError {
         reported: u32,
         /// Maximum recomputed from returned edges.
         actual: u32,
+    },
+}
+
+/// Libcpg simple cycles remapped to pgmcp's petgraph indices.
+///
+/// Every retained cycle is rotation-normalized to its smallest node and the
+/// collection is sorted by `(length, lexicographic node order)`. The closing
+/// edge from the final node to the first is implicit. A count-cap breach is
+/// never silent: `first_dropped_cycle` witnesses one omitted cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedCycleSet {
+    /// Canonical retained simple directed cycles.
+    pub cycles: Vec<Vec<NodeIndex>>,
+    /// Effective cycle-length limit after libcpg's hard ceiling is applied.
+    pub max_length: usize,
+    /// Effective retained-cycle limit after libcpg's hard ceiling is applied.
+    pub max_cycles: usize,
+    /// Whether at least one unique cycle was omitted by `max_cycles`.
+    pub truncated: bool,
+    /// Proven lower bound on omitted cycles: zero when complete, one when capped.
+    pub dropped_cycles: usize,
+    /// Canonical first omitted cycle when `truncated` is true.
+    pub first_dropped_cycle: Option<Vec<NodeIndex>>,
+}
+
+/// Failure at the checked petgraph-to-libcpg simple-cycle boundary.
+#[derive(Debug, Error)]
+pub enum CycleEnumerationError {
+    /// Libcpg rejected the graph projection.
+    #[error("libcpg simple-cycle analysis failed: {source}")]
+    Analysis {
+        /// Structured libcpg failure.
+        #[source]
+        source: AnalysisError,
+    },
+    /// Libcpg did not return exactly the projected dense-node sequence.
+    #[error(
+        "libcpg simple-cycle analysis returned {returned} nodes for a {projected}-node projection"
+    )]
+    MisalignedNodes {
+        /// Number of projected petgraph nodes.
+        projected: usize,
+        /// Number of dense identifiers in the result envelope.
+        returned: usize,
+    },
+    /// Libcpg returned dense nodes out of canonical projection order.
+    #[error(
+        "libcpg simple-cycle analysis returned dense node {actual} at position {position}; expected {expected}"
+    )]
+    NonCanonicalNodeOrder {
+        /// Position in the result's node sequence.
+        position: usize,
+        /// Dense identifier required at that position.
+        expected: u32,
+        /// Dense identifier actually returned.
+        actual: u32,
+    },
+    /// A returned effective resource limit disagreed with the public contract.
+    #[error(
+        "libcpg simple-cycle analysis returned effective {limit}={actual}; expected {expected}"
+    )]
+    EffectiveLimitMismatch {
+        /// Limit whose value disagreed.
+        limit: &'static str,
+        /// Effective value required by the requested options and hard ceiling.
+        expected: usize,
+        /// Effective value returned by libcpg.
+        actual: usize,
+    },
+    /// The retained collection itself exceeds its reported count limit.
+    #[error(
+        "libcpg simple-cycle analysis retained {returned} cycles despite max_cycles={max_cycles}"
+    )]
+    TooManyCycles {
+        /// Number of retained cycles.
+        returned: usize,
+        /// Effective count limit.
+        max_cycles: usize,
+    },
+    /// A cycle contains a stable identifier outside the dense adapter domain.
+    #[error(
+        "libcpg simple-cycle analysis returned unknown dense node {node} in {role} cycle {cycle}"
+    )]
+    UnknownNode {
+        /// Whether the cycle was retained or the first dropped witness.
+        role: &'static str,
+        /// Zero-based cycle ordinal within its role.
+        cycle: usize,
+        /// Unknown dense identifier.
+        node: u32,
+    },
+    /// A returned cycle contains no vertices.
+    #[error("libcpg simple-cycle analysis returned an empty {role} cycle at position {cycle}")]
+    EmptyCycle {
+        /// Whether the cycle was retained or the first dropped witness.
+        role: &'static str,
+        /// Zero-based cycle ordinal within its role.
+        cycle: usize,
+    },
+    /// A returned cycle exceeds the effective length limit.
+    #[error(
+        "libcpg simple-cycle analysis returned {role} cycle {cycle} with length {length}, exceeding max_length={max_length}"
+    )]
+    CycleTooLong {
+        /// Whether the cycle was retained or the first dropped witness.
+        role: &'static str,
+        /// Zero-based cycle ordinal within its role.
+        cycle: usize,
+        /// Returned cycle length.
+        length: usize,
+        /// Effective length limit.
+        max_length: usize,
+    },
+    /// A returned simple cycle repeats a vertex.
+    #[error("libcpg simple-cycle analysis repeated dense node {node} in {role} cycle {cycle}")]
+    DuplicateCycleNode {
+        /// Whether the cycle was retained or the first dropped witness.
+        role: &'static str,
+        /// Zero-based cycle ordinal within its role.
+        cycle: usize,
+        /// Repeated dense identifier.
+        node: u32,
+    },
+    /// A cycle does not begin with its smallest dense identifier.
+    #[error(
+        "libcpg simple-cycle analysis returned non-canonical {role} cycle {cycle}: first={first}, minimum={minimum}"
+    )]
+    NonCanonicalRotation {
+        /// Whether the cycle was retained or the first dropped witness.
+        role: &'static str,
+        /// Zero-based cycle ordinal within its role.
+        cycle: usize,
+        /// First dense identifier in the returned representation.
+        first: u32,
+        /// Smallest dense identifier in the cycle.
+        minimum: u32,
+    },
+    /// Two consecutive cycle vertices lack the required directed edge.
+    #[error(
+        "libcpg simple-cycle analysis returned {role} cycle {cycle} with absent edge {edge_source}->{edge_target}"
+    )]
+    MissingEdge {
+        /// Whether the cycle was retained or the first dropped witness.
+        role: &'static str,
+        /// Zero-based cycle ordinal within its role.
+        cycle: usize,
+        /// Dense source identifier.
+        edge_source: u32,
+        /// Dense target identifier.
+        edge_target: u32,
+    },
+    /// The retained collection contains the same canonical cycle twice.
+    #[error("libcpg simple-cycle analysis returned duplicate retained cycle at position {cycle}")]
+    DuplicateCycle {
+        /// Position of the repeated cycle.
+        cycle: usize,
+    },
+    /// Retained cycles are not in the promised canonical total order.
+    #[error("libcpg simple-cycle analysis returned retained cycle {cycle} out of canonical order")]
+    NonCanonicalCycleOrder {
+        /// Position of the out-of-order cycle.
+        cycle: usize,
+    },
+    /// Count-cap flags, omitted count, witness, and retained prefix disagree.
+    #[error("libcpg simple-cycle analysis returned an invalid truncation envelope: {reason}")]
+    InvalidTruncationEnvelope {
+        /// Stable diagnostic for the violated envelope invariant.
+        reason: &'static str,
     },
 }
 
@@ -606,16 +774,12 @@ pub fn to_projection<N, E>(
     weight: impl Fn(&E) -> f64,
 ) -> (GraphProjection, Vec<NodeIndex>) {
     let back_map: Vec<_> = graph.node_indices().collect();
-    let dense_by_node: BTreeMap<_, _> = back_map
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(dense, node)| {
-            let dense = u32::try_from(dense)
-                .expect("petgraph node count exceeds libcpg's u32 dense-ID domain");
-            (node, NodeId::new(dense))
-        })
-        .collect();
+    let mut dense_by_node = BTreeMap::new();
+    for (dense, node) in back_map.iter().copied().enumerate() {
+        let dense =
+            u32::try_from(dense).expect("petgraph node count exceeds libcpg's u32 dense-ID domain");
+        dense_by_node.insert(node, NodeId::new(dense));
+    }
     let nodes = (0..back_map.len()).map(|dense| {
         NodeId::new(
             u32::try_from(dense).expect("petgraph node count exceeds libcpg's u32 dense-ID domain"),
@@ -633,10 +797,8 @@ pub fn to_projection<N, E>(
         (source, target, weight(edge.weight()))
     });
 
-    (
-        GraphProjection::from_edges(ProjectionKind::External, nodes, edges),
-        back_map,
-    )
+    let projection = GraphProjection::from_edges(ProjectionKind::External, nodes, edges);
+    (projection, back_map)
 }
 
 /// Computes deterministic multi-level Louvain communities with libcpg.
@@ -896,6 +1058,240 @@ fn remap_k_truss_decomposition(
         edge_trussness,
         max_truss: decomposition.max_truss,
     })
+}
+
+/// Enumerates deterministic bounded simple directed cycles with libcpg.
+///
+/// Self-loops are length-one cycles, reciprocal edges form length-two cycles,
+/// and opposite orientations remain distinct. Libcpg clamps `max_length` and
+/// `max_cycles` to its public hard ceilings. Reaching the count limit records
+/// the first omitted canonical cycle instead of silently returning a prefix.
+///
+/// Projection, strongly connected component discovery, depth-first search,
+/// canonicalization, and remapping are iterative. Graph depth therefore does
+/// not consume the native call stack.
+pub fn simple_cycles<N, E>(
+    graph: &DiGraph<N, E>,
+    options: &CycleOptions,
+) -> Result<ProjectedCycleSet, CycleEnumerationError> {
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let expected_edges: BTreeSet<_> = projection
+        .edges()
+        .map(|(source, target, _)| (source, target))
+        .collect();
+    let cycles = libcpg::simple_cycles(&projection, options)
+        .map_err(|source| CycleEnumerationError::Analysis { source })?;
+    remap_cycle_set(&cycles, options, &back_map, &expected_edges)
+}
+
+/// Counts strongly connected components that contain a directed cycle.
+///
+/// Multi-node components are cyclic by definition; a singleton contributes
+/// only when it has a self-loop. Libcpg's iterative Tarjan implementation makes
+/// this summary stack-safe on deep dependency graphs.
+pub fn cyclic_component_count<N, E>(graph: &DiGraph<N, E>) -> usize {
+    let (projection, _) = to_projection(graph, |_| 1.0);
+    libcpg::projection_sccs(&projection)
+        .cyclic_components()
+        .count()
+}
+
+fn remap_cycle_set(
+    result: &LibcpgCycleSet,
+    requested: &CycleOptions,
+    back_map: &[NodeIndex],
+    expected_edges: &BTreeSet<(u32, u32)>,
+) -> Result<ProjectedCycleSet, CycleEnumerationError> {
+    if result.nodes.len() != back_map.len() {
+        return Err(CycleEnumerationError::MisalignedNodes {
+            projected: back_map.len(),
+            returned: result.nodes.len(),
+        });
+    }
+    for (position, node) in result.nodes.iter().copied().enumerate() {
+        let expected =
+            u32::try_from(position).expect("petgraph node count fits libcpg's dense-ID domain");
+        if node.as_u32() != expected {
+            return Err(CycleEnumerationError::NonCanonicalNodeOrder {
+                position,
+                expected,
+                actual: node.as_u32(),
+            });
+        }
+    }
+
+    let expected_max_length = requested.max_length.min(libcpg::MAX_CYCLE_LENGTH);
+    if result.max_length != expected_max_length {
+        return Err(CycleEnumerationError::EffectiveLimitMismatch {
+            limit: "max_length",
+            expected: expected_max_length,
+            actual: result.max_length,
+        });
+    }
+    let expected_max_cycles = requested.max_cycles.min(libcpg::MAX_SIMPLE_CYCLES);
+    if result.max_cycles != expected_max_cycles {
+        return Err(CycleEnumerationError::EffectiveLimitMismatch {
+            limit: "max_cycles",
+            expected: expected_max_cycles,
+            actual: result.max_cycles,
+        });
+    }
+    if result.cycles.len() > result.max_cycles {
+        return Err(CycleEnumerationError::TooManyCycles {
+            returned: result.cycles.len(),
+            max_cycles: result.max_cycles,
+        });
+    }
+
+    let mut cycles = Vec::with_capacity(result.cycles.len());
+    let mut seen = BTreeSet::new();
+    let mut previous_dense: Option<Vec<u32>> = None;
+    for (cycle_index, cycle) in result.cycles.iter().enumerate() {
+        let (mapped, dense) = validate_and_remap_cycle(
+            cycle,
+            "retained",
+            cycle_index,
+            result.max_length,
+            back_map,
+            expected_edges,
+        )?;
+        if !seen.insert(dense.clone()) {
+            return Err(CycleEnumerationError::DuplicateCycle { cycle: cycle_index });
+        }
+        if let Some(previous) = &previous_dense
+            && (previous.len(), previous.as_slice()) >= (dense.len(), dense.as_slice())
+        {
+            return Err(CycleEnumerationError::NonCanonicalCycleOrder { cycle: cycle_index });
+        }
+        previous_dense = Some(dense);
+        cycles.push(mapped);
+    }
+
+    let first_dropped_cycle = match (
+        result.truncated,
+        result.dropped_cycles,
+        result.first_dropped_cycle.as_ref(),
+    ) {
+        (false, 0, None) => None,
+        (true, 1, Some(witness)) => {
+            if result.cycles.len() != result.max_cycles {
+                return Err(CycleEnumerationError::InvalidTruncationEnvelope {
+                    reason: "a truncated result must retain exactly max_cycles cycles",
+                });
+            }
+            let (mapped, dense) = validate_and_remap_cycle(
+                witness,
+                "first-dropped",
+                0,
+                result.max_length,
+                back_map,
+                expected_edges,
+            )?;
+            if seen.contains(&dense) {
+                return Err(CycleEnumerationError::InvalidTruncationEnvelope {
+                    reason: "the first dropped witness duplicates a retained cycle",
+                });
+            }
+            if let Some(previous) = &previous_dense
+                && (previous.len(), previous.as_slice()) >= (dense.len(), dense.as_slice())
+            {
+                return Err(CycleEnumerationError::InvalidTruncationEnvelope {
+                    reason: "the first dropped witness does not follow the retained prefix",
+                });
+            }
+            Some(mapped)
+        }
+        _ => {
+            return Err(CycleEnumerationError::InvalidTruncationEnvelope {
+                reason: "truncated, dropped_cycles, and first_dropped_cycle disagree",
+            });
+        }
+    };
+
+    Ok(ProjectedCycleSet {
+        cycles,
+        max_length: result.max_length,
+        max_cycles: result.max_cycles,
+        truncated: result.truncated,
+        dropped_cycles: result.dropped_cycles,
+        first_dropped_cycle,
+    })
+}
+
+fn validate_and_remap_cycle(
+    cycle: &[NodeId],
+    role: &'static str,
+    cycle_index: usize,
+    max_length: usize,
+    back_map: &[NodeIndex],
+    expected_edges: &BTreeSet<(u32, u32)>,
+) -> Result<(Vec<NodeIndex>, Vec<u32>), CycleEnumerationError> {
+    if cycle.is_empty() {
+        return Err(CycleEnumerationError::EmptyCycle {
+            role,
+            cycle: cycle_index,
+        });
+    }
+    if cycle.len() > max_length {
+        return Err(CycleEnumerationError::CycleTooLong {
+            role,
+            cycle: cycle_index,
+            length: cycle.len(),
+            max_length,
+        });
+    }
+
+    let dense: Vec<_> = cycle.iter().map(|node| node.as_u32()).collect();
+    let mapped = dense
+        .iter()
+        .copied()
+        .map(|node| {
+            back_map
+                .get(node as usize)
+                .copied()
+                .ok_or(CycleEnumerationError::UnknownNode {
+                    role,
+                    cycle: cycle_index,
+                    node,
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut unique_nodes = BTreeSet::new();
+    for &node in &dense {
+        if !unique_nodes.insert(node) {
+            return Err(CycleEnumerationError::DuplicateCycleNode {
+                role,
+                cycle: cycle_index,
+                node,
+            });
+        }
+    }
+    let minimum = *dense
+        .iter()
+        .min()
+        .expect("non-empty cycle has a minimum dense identifier");
+    if dense[0] != minimum {
+        return Err(CycleEnumerationError::NonCanonicalRotation {
+            role,
+            cycle: cycle_index,
+            first: dense[0],
+            minimum,
+        });
+    }
+    for position in 0..dense.len() {
+        let source = dense[position];
+        let target = dense[(position + 1) % dense.len()];
+        if !expected_edges.contains(&(source, target)) {
+            return Err(CycleEnumerationError::MissingEdge {
+                role,
+                cycle: cycle_index,
+                edge_source: source,
+                edge_target: target,
+            });
+        }
+    }
+
+    Ok((mapped, dense))
 }
 
 fn canonical_node_pair(a: NodeIndex, b: NodeIndex) -> (NodeIndex, NodeIndex) {
@@ -1467,6 +1863,30 @@ mod tests {
         LibcpgKTrussDecomposition { edges, max_truss }
     }
 
+    fn cycle_set(
+        node_count: u32,
+        cycles: Vec<Vec<u32>>,
+        max_length: usize,
+        max_cycles: usize,
+        truncated: bool,
+        dropped_cycles: usize,
+        first_dropped_cycle: Option<Vec<u32>>,
+    ) -> LibcpgCycleSet {
+        LibcpgCycleSet {
+            nodes: (0..node_count).map(NodeId::new).collect(),
+            cycles: cycles
+                .into_iter()
+                .map(|cycle| cycle.into_iter().map(NodeId::new).collect())
+                .collect(),
+            max_length,
+            max_cycles,
+            truncated,
+            dropped_cycles,
+            first_dropped_cycle: first_dropped_cycle
+                .map(|cycle| cycle.into_iter().map(NodeId::new).collect()),
+        }
+    }
+
     fn truss_edge(source: u32, target: u32, trussness: u32) -> libcpg::TrussEdge {
         libcpg::TrussEdge {
             source: NodeId::new(source),
@@ -1947,6 +2367,225 @@ mod tests {
                 },
             }) if needed == edge_count as u64 && cap == libcpg::MAX_K_TRUSS_EDGES as u64
         ));
+    }
+
+    #[test]
+    fn cycle_adapter_returns_self_loop_reciprocal_and_triangle_canonically() {
+        let mut graph = DiGraph::<(), ()>::new();
+        let nodes: Vec<_> = (0..5).map(|_| graph.add_node(())).collect();
+        graph.add_edge(nodes[0], nodes[0], ());
+        graph.add_edge(nodes[1], nodes[2], ());
+        graph.add_edge(nodes[2], nodes[1], ());
+        graph.add_edge(nodes[2], nodes[3], ());
+        graph.add_edge(nodes[3], nodes[4], ());
+        graph.add_edge(nodes[4], nodes[2], ());
+
+        let result = simple_cycles(
+            &graph,
+            &CycleOptions {
+                max_length: 3,
+                max_cycles: 10,
+            },
+        )
+        .expect("bounded graph has a well-formed projection");
+
+        assert_eq!(
+            result.cycles,
+            vec![
+                vec![nodes[0]],
+                vec![nodes[1], nodes[2]],
+                vec![nodes[2], nodes[3], nodes[4]],
+            ]
+        );
+        assert_eq!(result.max_length, 3);
+        assert_eq!(result.max_cycles, 10);
+        assert!(!result.truncated);
+        assert_eq!(result.dropped_cycles, 0);
+        assert_eq!(result.first_dropped_cycle, None);
+    }
+
+    #[test]
+    fn cycle_adapter_reports_count_cap_with_first_omitted_witness() {
+        let mut graph = DiGraph::<(), ()>::new();
+        let nodes: Vec<_> = (0..3).map(|_| graph.add_node(())).collect();
+        graph.add_edge(nodes[0], nodes[0], ());
+        graph.add_edge(nodes[1], nodes[2], ());
+        graph.add_edge(nodes[2], nodes[1], ());
+
+        let result = simple_cycles(
+            &graph,
+            &CycleOptions {
+                max_length: 2,
+                max_cycles: 1,
+            },
+        )
+        .expect("count cap returns an explicit truncation envelope");
+
+        assert_eq!(result.cycles, vec![vec![nodes[0]]]);
+        assert!(result.truncated);
+        assert_eq!(result.dropped_cycles, 1);
+        assert_eq!(result.first_dropped_cycle, Some(vec![nodes[1], nodes[2]]));
+    }
+
+    #[test]
+    fn cycle_remapping_rejects_every_malformed_result_shape() {
+        let back_map = [NodeIndex::new(3), NodeIndex::new(8), NodeIndex::new(9)];
+        let edges = BTreeSet::from([(0, 0), (1, 2), (2, 1)]);
+        let requested = CycleOptions {
+            max_length: 3,
+            max_cycles: 2,
+        };
+        let valid = cycle_set(3, vec![vec![0], vec![1, 2]], 3, 2, false, 0, None);
+
+        let mut malformed = valid.clone();
+        malformed.nodes.pop();
+        assert!(matches!(
+            remap_cycle_set(&malformed, &requested, &back_map, &edges),
+            Err(CycleEnumerationError::MisalignedNodes { .. })
+        ));
+
+        let mut malformed = valid.clone();
+        malformed.nodes.swap(0, 1);
+        assert!(matches!(
+            remap_cycle_set(&malformed, &requested, &back_map, &edges),
+            Err(CycleEnumerationError::NonCanonicalNodeOrder { position: 0, .. })
+        ));
+
+        let mut malformed = valid.clone();
+        malformed.max_length = 2;
+        assert!(matches!(
+            remap_cycle_set(&malformed, &requested, &back_map, &edges),
+            Err(CycleEnumerationError::EffectiveLimitMismatch {
+                limit: "max_length",
+                ..
+            })
+        ));
+
+        let mut malformed = valid.clone();
+        malformed.max_cycles = 1;
+        assert!(matches!(
+            remap_cycle_set(&malformed, &requested, &back_map, &edges),
+            Err(CycleEnumerationError::EffectiveLimitMismatch {
+                limit: "max_cycles",
+                ..
+            })
+        ));
+
+        let malformed = cycle_set(3, vec![vec![0], vec![1, 2]], 3, 1, false, 0, None);
+        let one_cycle = CycleOptions {
+            max_length: 3,
+            max_cycles: 1,
+        };
+        assert!(matches!(
+            remap_cycle_set(&malformed, &one_cycle, &back_map, &edges),
+            Err(CycleEnumerationError::TooManyCycles { .. })
+        ));
+
+        for (cycles, expected) in [
+            (vec![Vec::new()], "empty"),
+            (vec![vec![7]], "unknown"),
+            (vec![vec![1, 1]], "duplicate-node"),
+            (vec![vec![2, 1]], "rotation"),
+            (vec![vec![0, 1]], "missing-edge"),
+        ] {
+            let malformed = cycle_set(3, cycles, 3, 2, false, 0, None);
+            let error = remap_cycle_set(&malformed, &requested, &back_map, &edges)
+                .expect_err("malformed cycle must fail closed");
+            assert!(
+                matches!(
+                    (&error, expected),
+                    (CycleEnumerationError::EmptyCycle { .. }, "empty")
+                        | (CycleEnumerationError::UnknownNode { .. }, "unknown")
+                        | (
+                            CycleEnumerationError::DuplicateCycleNode { .. },
+                            "duplicate-node"
+                        )
+                        | (
+                            CycleEnumerationError::NonCanonicalRotation { .. },
+                            "rotation"
+                        )
+                        | (CycleEnumerationError::MissingEdge { .. }, "missing-edge")
+                ),
+                "unexpected error for {expected}: {error}"
+            );
+        }
+
+        let short_request = CycleOptions {
+            max_length: 1,
+            max_cycles: 2,
+        };
+        let malformed = cycle_set(3, vec![vec![1, 2]], 1, 2, false, 0, None);
+        assert!(matches!(
+            remap_cycle_set(&malformed, &short_request, &back_map, &edges),
+            Err(CycleEnumerationError::CycleTooLong { .. })
+        ));
+
+        let malformed = cycle_set(3, vec![vec![0], vec![0]], 3, 2, false, 0, None);
+        assert!(matches!(
+            remap_cycle_set(&malformed, &requested, &back_map, &edges),
+            Err(CycleEnumerationError::DuplicateCycle { cycle: 1 })
+        ));
+
+        let malformed = cycle_set(3, vec![vec![1, 2], vec![0]], 3, 2, false, 0, None);
+        assert!(matches!(
+            remap_cycle_set(&malformed, &requested, &back_map, &edges),
+            Err(CycleEnumerationError::NonCanonicalCycleOrder { cycle: 1 })
+        ));
+
+        let malformed = cycle_set(3, vec![vec![0]], 3, 2, true, 0, None);
+        assert!(matches!(
+            remap_cycle_set(&malformed, &requested, &back_map, &edges),
+            Err(CycleEnumerationError::InvalidTruncationEnvelope { .. })
+        ));
+
+        let capped_request = CycleOptions {
+            max_length: 3,
+            max_cycles: 1,
+        };
+        let malformed = cycle_set(3, vec![vec![0]], 3, 1, true, 1, Some(vec![0]));
+        assert!(matches!(
+            remap_cycle_set(&malformed, &capped_request, &back_map, &edges),
+            Err(CycleEnumerationError::InvalidTruncationEnvelope { .. })
+        ));
+
+        let malformed = cycle_set(3, vec![vec![1, 2]], 3, 1, true, 1, Some(vec![0]));
+        assert!(matches!(
+            remap_cycle_set(&malformed, &capped_request, &back_map, &edges),
+            Err(CycleEnumerationError::InvalidTruncationEnvelope { .. })
+        ));
+    }
+
+    #[test]
+    fn cycle_adapter_is_stack_safe_on_a_deep_graph() {
+        std::thread::Builder::new()
+            .name("deep-libcpg-cycle-adapter".into())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                const NODE_COUNT: usize = 4_096;
+                let mut graph = DiGraph::<(), ()>::new();
+                let nodes: Vec<_> = (0..NODE_COUNT).map(|_| graph.add_node(())).collect();
+                for edge in nodes.windows(2) {
+                    graph.add_edge(edge[0], edge[1], ());
+                }
+                graph.add_edge(nodes[NODE_COUNT - 1], nodes[NODE_COUNT - 2], ());
+
+                let result = simple_cycles(
+                    &graph,
+                    &CycleOptions {
+                        max_length: 2,
+                        max_cycles: 1,
+                    },
+                )
+                .expect("deep graph is represented and traversed iteratively");
+                assert_eq!(
+                    result.cycles,
+                    vec![vec![nodes[NODE_COUNT - 2], nodes[NODE_COUNT - 1]]]
+                );
+                assert!(!result.truncated);
+            })
+            .expect("small-stack cycle test thread")
+            .join()
+            .expect("adapter and libcpg cycle enumeration remain stack safe");
     }
 
     #[test]
@@ -2618,6 +3257,95 @@ mod tests {
                     decomposition.max_truss,
                 ))
                 .expect("deterministic k-truss projection tuple is serializable")
+            };
+            prop_assert_eq!(bytes(&first), bytes(&repeated));
+            prop_assert_eq!(bytes(&first), bytes(&permuted));
+        }
+
+        #[test]
+        fn cycle_adapter_is_repeatable_permutation_invariant_and_byte_stable(
+            node_count in 0usize..9,
+            max_length in 0usize..9,
+            max_cycles in 0usize..33,
+            edge_specs in vec((0usize..9, 0usize..9), 0..64),
+        ) {
+            let edges = edge_specs
+                .into_iter()
+                .filter(|&(source, target)| source < node_count && target < node_count)
+                .collect::<Vec<_>>();
+            let build = |ordered: &[(usize, usize)]| {
+                let mut graph = DiGraph::<(), ()>::new();
+                let nodes: Vec<_> = (0..node_count).map(|_| graph.add_node(())).collect();
+                for &(source, target) in ordered {
+                    graph.add_edge(nodes[source], nodes[target], ());
+                }
+                graph
+            };
+            let forward = build(&edges);
+            let mut reversed_edges = edges.clone();
+            reversed_edges.reverse();
+            let reversed = build(&reversed_edges);
+            let options = CycleOptions {
+                max_length,
+                max_cycles,
+            };
+
+            let first = simple_cycles(&forward, &options)
+                .expect("generated graph has a well-formed projection");
+            let repeated = simple_cycles(&forward, &options)
+                .expect("repeated generated graph remains well formed");
+            let permuted = simple_cycles(&reversed, &options)
+                .expect("edge-order permutation remains well formed");
+            prop_assert_eq!(&first, &repeated);
+            prop_assert_eq!(&first, &permuted);
+
+            prop_assert_eq!(first.max_length, max_length.min(libcpg::MAX_CYCLE_LENGTH));
+            prop_assert_eq!(first.max_cycles, max_cycles.min(libcpg::MAX_SIMPLE_CYCLES));
+            prop_assert!(first.cycles.len() <= first.max_cycles);
+            for cycle in first.cycles.iter().chain(first.first_dropped_cycle.iter()) {
+                prop_assert!(!cycle.is_empty());
+                prop_assert!(cycle.len() <= first.max_length);
+                prop_assert_eq!(
+                    cycle.first().map(|node| node.index()),
+                    cycle.iter().map(|node| node.index()).min(),
+                );
+                prop_assert_eq!(
+                    cycle.iter().copied().collect::<BTreeSet<_>>().len(),
+                    cycle.len(),
+                );
+                for position in 0..cycle.len() {
+                    prop_assert!(forward.contains_edge(
+                        cycle[position],
+                        cycle[(position + 1) % cycle.len()],
+                    ));
+                }
+            }
+            if first.truncated {
+                prop_assert_eq!(first.cycles.len(), first.max_cycles);
+                prop_assert_eq!(first.dropped_cycles, 1);
+                prop_assert!(first.first_dropped_cycle.is_some());
+            } else {
+                prop_assert_eq!(first.dropped_cycles, 0);
+                prop_assert!(first.first_dropped_cycle.is_none());
+            }
+
+            let bytes = |cycles: &ProjectedCycleSet| {
+                serde_json::to_vec(&(
+                    cycles
+                        .cycles
+                        .iter()
+                        .map(|cycle| cycle.iter().map(|node| node.index()).collect::<Vec<_>>())
+                        .collect::<Vec<_>>(),
+                    cycles.max_length,
+                    cycles.max_cycles,
+                    cycles.truncated,
+                    cycles.dropped_cycles,
+                    cycles
+                        .first_dropped_cycle
+                        .as_ref()
+                        .map(|cycle| cycle.iter().map(|node| node.index()).collect::<Vec<_>>()),
+                ))
+                .expect("deterministic cycle projection tuple is serializable")
             };
             prop_assert_eq!(bytes(&first), bytes(&repeated));
             prop_assert_eq!(bytes(&first), bytes(&permuted));

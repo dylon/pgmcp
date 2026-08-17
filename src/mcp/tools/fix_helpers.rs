@@ -1,20 +1,15 @@
 //! Shared helpers for recommendation-shaped tools.
 //!
-//! These pull duplicated logic out of `tool_architecture_violations.rs` and
-//! `tool_circular_dependencies.rs` (which both embed identical inline SQL +
-//! graph-row mapping). New recommendation tools (Tier 2-5) reuse these so
-//! callsite/import detection stays consistent across the catalogue.
+//! These pull duplicated logic out of graph and recommendation tools so
+//! project resolution, graph loading, callsite discovery, and fix construction
+//! stay consistent across the catalogue.
 //!
-//! The graph-loading path returns the full `(CodeGraph, edge rows, file-meta
-//! rows)` tuple so callers that need the raw rows (e.g. for bidirectional-edge
-//! detection) don't have to re-query.
+//! The graph-loading path returns the composed graph plus ordered file metadata
+//! so consumers can retain stable database identities without re-querying.
 //!
-//! `find_function_callers` is regex-based at first; once Tier 0e (tree-sitter
-//! parsing layer) lands, this helper switches to `symbol_references` lookups
-//! and the confidence reported by callers naturally rises.
-
-#![allow(dead_code)] // helpers are referenced from new tool bodies (Tier 2-5)
-// that aren't yet wired into the #[tool_router] dispatch.
+//! Symbol-aware tools query `symbol_references` directly. The regex callsite
+//! scanner remains a deliberately separate bootstrap API for callers that have
+//! no indexed symbol graph.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -31,9 +26,10 @@ use crate::mcp::tools::fix_actions::{
     TargetRef,
 };
 
-/// Helper: extract the underlying `PgPool` from `SystemContext` for inline SQL.
-/// Mirrors the `expect("...")` idiom already used in `tool_architecture_violations.rs:42`
-/// — once a query lands in `src/db/queries.rs` it goes through `Arc<dyn DbClient>`.
+/// Extract the underlying `PgPool` required by graph-row SQL helpers.
+///
+/// The caller receives a typed MCP error when its [`SystemContext`] uses a
+/// non-PostgreSQL [`crate::db::DbClient`] implementation.
 pub fn pool_or_err(ctx: &SystemContext) -> Result<&PgPool, McpError> {
     ctx.db().pool().ok_or_else(|| {
         McpError::internal_error(
@@ -63,26 +59,40 @@ pub struct FileMetaDb {
     pub language: String,
 }
 
-/// Bundle returned by [`load_import_graph`] — the in-memory graph plus the raw
-/// rows that built it. Callers that need bidirectional-edge detection or
-/// per-edge attributes use `edges`; the rest can ignore them.
+/// Bundle returned by [`load_import_graph`] — the in-memory graph plus the
+/// ordered file metadata that built its nodes.
 pub struct ImportGraphBundle {
     pub graph: CodeGraph,
-    pub edges: Vec<EdgeRowDb>,
     pub file_metas: Vec<FileMetaDb>,
 }
 
-/// Resolve a project name to its `id`. Returns `None` if no such project exists.
+/// Resolve an unambiguous project name to its `id`.
+///
+/// Returns `None` if no such project exists and rejects duplicate display
+/// names. This prevents callers from silently mixing up workspaces that share
+/// a basename.
 pub async fn lookup_project_id(
     ctx: &SystemContext,
     project_name: &str,
 ) -> Result<Option<i32>, McpError> {
     let pool = pool_or_err(ctx)?;
-    sqlx::query_scalar::<_, i32>("SELECT id FROM projects WHERE name = $1")
-        .bind(project_name)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| McpError::internal_error(format!("Project lookup failed: {}", e), None))
+    let ids =
+        sqlx::query_scalar::<_, i32>("SELECT id FROM projects WHERE name = $1 ORDER BY id LIMIT 2")
+            .bind(project_name)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Project lookup failed: {}", e), None))?;
+    match ids.as_slice() {
+        [] => Ok(None),
+        [project_id] => Ok(Some(*project_id)),
+        _ => Err(McpError::invalid_params(
+            format!(
+                "ambiguous project name '{}' matched multiple indexed projects; use a unique project name from list_projects",
+                project_name
+            ),
+            None,
+        )),
+    }
 }
 
 /// Load the project's import-edge subgraph + file metadata, returning the
@@ -128,15 +138,15 @@ pub async fn load_import_graph(
     .map_err(|e| McpError::internal_error(format!("File query failed: {}", e), None))?;
 
     let graph_edges: Vec<GraphEdgeRow> = edges
-        .iter()
+        .into_iter()
         .map(|e| GraphEdgeRow {
             source_file_id: e.source_file_id,
-            source_relative_path: e.source_relative_path.clone(),
-            source_language: e.source_language.clone(),
+            source_relative_path: e.source_relative_path,
+            source_language: e.source_language,
             target_file_id: e.target_file_id,
-            target_relative_path: e.target_relative_path.clone(),
-            target_language: e.target_language.clone(),
-            edge_type: e.edge_type.clone(),
+            target_relative_path: e.target_relative_path,
+            target_language: e.target_language,
+            edge_type: e.edge_type,
             weight: e.weight,
         })
         .collect();
@@ -152,18 +162,14 @@ pub async fn load_import_graph(
 
     let graph = build_graph(&graph_edges, &metas);
 
-    Ok(ImportGraphBundle {
-        graph,
-        edges,
-        file_metas,
-    })
+    Ok(ImportGraphBundle { graph, file_metas })
 }
 
 /// Load the project's **full** dependency graph — every `edge_type`
 /// (`import` / `call` / `co_change` / `semantic`) at file granularity — plus
 /// file metadata, returning the composed `CodeGraph`. Identical to
 /// `load_import_graph` minus the `edge_type = 'import'` filter; used by
-/// graph-aware retrieval (code-PPR, Phase 3.3) where all relatedness signals
+/// graph-aware retrieval (such as code-PPR) where all relatedness signals
 /// help expansion, not just structural imports.
 pub async fn load_code_graph_all_edges(
     ctx: &SystemContext,
@@ -202,15 +208,15 @@ pub async fn load_code_graph_all_edges(
     .map_err(|e| McpError::internal_error(format!("File query failed: {}", e), None))?;
 
     let graph_edges: Vec<GraphEdgeRow> = edges
-        .iter()
+        .into_iter()
         .map(|e| GraphEdgeRow {
             source_file_id: e.source_file_id,
-            source_relative_path: e.source_relative_path.clone(),
-            source_language: e.source_language.clone(),
+            source_relative_path: e.source_relative_path,
+            source_language: e.source_language,
             target_file_id: e.target_file_id,
-            target_relative_path: e.target_relative_path.clone(),
-            target_language: e.target_language.clone(),
-            edge_type: e.edge_type.clone(),
+            target_relative_path: e.target_relative_path,
+            target_language: e.target_language,
+            edge_type: e.edge_type,
             weight: e.weight,
         })
         .collect();
@@ -226,37 +232,7 @@ pub async fn load_code_graph_all_edges(
 
     let graph = build_graph(&graph_edges, &metas);
 
-    Ok(ImportGraphBundle {
-        graph,
-        edges,
-        file_metas,
-    })
-}
-
-/// List the files that import (have an outgoing edge into) `target_file_id`,
-/// using only the in-memory graph (no DB roundtrip). Returns `(file_id, path)`
-/// pairs sorted by path for deterministic output.
-pub fn count_importers(graph: &CodeGraph, target_file_id: i64) -> Vec<(i64, String)> {
-    use petgraph::Direction;
-
-    let target_idx = match graph.file_id_to_node.get(&target_file_id) {
-        Some(idx) => *idx,
-        None => return Vec::new(),
-    };
-
-    let mut out: Vec<(i64, String)> = graph
-        .graph
-        .neighbors_directed(target_idx, Direction::Incoming)
-        .filter_map(|n| {
-            graph
-                .graph
-                .node_weight(n)
-                .map(|file_node| (file_node.file_id, file_node.relative_path.clone()))
-        })
-        .collect();
-
-    out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    out
+    Ok(ImportGraphBundle { graph, file_metas })
 }
 
 /// Lightweight fallback callsite scan: regex-based over a single file's content.
@@ -355,15 +331,14 @@ pub fn infer_module_name_from_topics(keywords: &[String]) -> String {
 }
 
 // ============================================================================
-// Default RecommendedFix builders for the Tier-1 enhancement (Phase 1).
+// Default RecommendedFix builders for architecture and design findings.
 //
 // These produce a useful, contract-compliant `RecommendedFix` for each
 // architecture violation / design smell type. They are intentionally cautious:
-// the steps describe the action plainly and point at the dedicated Phase-3 tool
-// that will refine into concrete file:line moves once it lands. Confidence is
-// moderate (0.45-0.65) — full delegation to `recommend_module_split` /
-// `fix_circular_dependency` / `shotgun_surgery_fix` / `stale_zombie_detector`
-// in Phase 3 will lift it.
+// the steps describe the action plainly and point at a dedicated analysis tool
+// when a more specific graph- or chunk-derived remediation is available.
+// Confidence is moderate (0.45-0.65) because these generic builders do not
+// pretend to have the specialized tool's evidence.
 //
 // One builder per violation/smell type. The match in
 // `default_fix_for_violation` / `default_fix_for_smell` is the central
@@ -381,9 +356,11 @@ pub fn default_fix_for_violation(
 ) -> Option<RecommendedFix> {
     match violation_type {
         "dependency_cycle" => {
-            // Pick the highest-indexed file as the "where to introduce a port" hint;
-            // Phase 3's fix_circular_dependency replaces this with a real
-            // PageRank-delta-minimizing edge selection.
+            // This generic architecture finding has only the canonical cycle
+            // file list, so use its final path as a deterministic interface
+            // location hint. `fix_circular_dependency` independently computes
+            // the concrete PageRank-delta-minimizing edge when callers need an
+            // edge-level recommendation.
             let hint = files.last().cloned().unwrap_or_else(|| "?".to_string());
             Some(
                 RecommendedFix::new(FixAction::ExtractInterface, project)
@@ -416,7 +393,7 @@ pub fn default_fix_for_violation(
                     .add_step(format!(
                         "Module '{}' exceeds the per-directory file-count threshold; \
                          consider extracting cohesive sub-modules. Invoke \
-                         `recommend_module_split` (Phase 3) for a chunk-cluster→file mapping.",
+                         `recommend_module_split` for a chunk-cluster→file mapping.",
                         module_name
                     )),
             )
@@ -504,7 +481,7 @@ pub fn default_fix_for_smell(
                 .with_effort(EstimatedEffort::Large)
                 .add_location(location_range)
                 .add_step(format!(
-                    "{} is large and multi-purpose ({}). Invoke `recommend_module_split` (Phase 3) \
+                    "{} is large and multi-purpose ({}). Invoke `recommend_module_split` \
                      to get an explicit chunk-cluster→file mapping with line ranges.",
                     path, metric_summary
                 )),
@@ -516,7 +493,7 @@ pub fn default_fix_for_smell(
                 .add_location(location_range)
                 .add_step(format!(
                     "{} mixes multiple concerns ({}). Split along topic boundaries; \
-                     `recommend_module_split` (Phase 3) emits suggested filenames.",
+                     `recommend_module_split` emits suggested filenames.",
                     path, metric_summary
                 )),
         ),
@@ -527,15 +504,15 @@ pub fn default_fix_for_smell(
                 .add_location(location_range)
                 .add_step(format!(
                     "{} is a hub with many co-change partners ({}). \
-                     `shotgun_surgery_fix` (Phase 3) computes the absorbing centroid file \
+                     `shotgun_surgery_fix` computes the absorbing centroid file \
                      and lists per-partner moves.",
                     path, metric_summary
                 )),
         ),
         "stale_module" => Some(
-            // Phase 1 default: prompt the engineer to verify and either delete or add tests;
-            // `stale_zombie_detector` (Phase 3) replaces this with a delete-vs-test decision
-            // based on graph + history evidence.
+            // This generic smell carries age evidence but not importer or
+            // ownership evidence, so it asks the dedicated detector for the
+            // evidence-backed delete-versus-test decision.
             RecommendedFix::new(FixAction::AddTest, project)
                 .with_confidence(0.40)
                 .with_effort(EstimatedEffort::Small)
@@ -544,7 +521,7 @@ pub fn default_fix_for_smell(
                     "{} hasn't changed in a long time ({}). \
                      Verify whether it's still imported (check `code_graph_edges`); \
                      if importers exist, add tests to capture current behavior; \
-                     if zero importers, run `stale_zombie_detector` (Phase 3) for a delete recommendation.",
+                     if zero importers, run `stale_zombie_detector` for a delete recommendation.",
                     path, metric_summary
                 )),
         ),

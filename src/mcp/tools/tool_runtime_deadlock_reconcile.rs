@@ -79,6 +79,7 @@ pub async fn tool_runtime_deadlock_reconcile(
         max_call_depth: params.max_call_depth.unwrap_or(5).clamp(1, 12),
         confidence_floor,
         max_cycle_len: 6,
+        max_cycles: lock_order::DEFAULT_MAX_LOCK_CYCLES,
         call_confidence: 0.5,
     };
     let static_edges = concurrency::lock_order_edges(pool, project_id, opts)
@@ -86,28 +87,20 @@ pub async fn tool_runtime_deadlock_reconcile(
         .map_err(|e| {
             McpError::internal_error(format!("static lock-order graph failed: {e}"), None)
         })?;
-    let static_cycles = lock_order::find_lock_cycles(&static_edges, opts.max_cycle_len);
+    let static_cycles =
+        lock_order::find_lock_cycles(&static_edges, opts.max_cycle_len, opts.max_cycles).map_err(
+            |error| {
+                McpError::internal_error(
+                    format!("static lock-cycle enumeration failed: {error}"),
+                    None,
+                )
+            },
+        )?;
 
-    // Reconcile. We drive the public pair-form `reconcile` entry (the canonical
-    // API) from the parsed observations so the same code path serves an agent
-    // that supplies pre-paired waits directly; the parsed `ObservedWait`s retain
-    // the blocking-primitive witness we splice back onto each result below.
-    let wait_pairs: Vec<(String, String)> = observed
-        .iter()
-        .map(|w| (w.holder.clone(), w.wanted.clone()))
-        .collect();
-    let rec = trace_reconcile::reconcile(&wait_pairs, &static_edges);
-
-    // Map (holder,wanted) → the blocking primitive witnessed in the trace, so
-    // each reconciled result can carry its diagnostic primitive even though the
-    // pair-form `reconcile` API doesn't thread it through.
-    let primitive_of = |holder: &str, wanted: &str| -> String {
-        observed
-            .iter()
-            .find(|w| w.holder == holder && w.wanted == wanted)
-            .map(|w| w.primitive.clone())
-            .unwrap_or_default()
-    };
+    // Reconcile the parsed observations directly so every classification keeps
+    // the exact blocking-primitive witness from its source trace. The pair-form
+    // API remains available to callers that genuinely have no primitive data.
+    let rec = trace_reconcile::reconcile_observed(&observed, &static_edges);
 
     let confirmed: Vec<serde_json::Value> = rec
         .confirmed
@@ -116,7 +109,7 @@ pub async fn tool_runtime_deadlock_reconcile(
             json!({
                 "holder": c.observed.holder,
                 "wanted": c.observed.wanted,
-                "primitive": primitive_of(&c.observed.holder, &c.observed.wanted),
+                "primitive": c.observed.primitive,
                 "static_from": c.static_from,
                 "static_to": c.static_to,
                 "interprocedural": c.interprocedural,
@@ -130,7 +123,7 @@ pub async fn tool_runtime_deadlock_reconcile(
             json!({
                 "holder": w.holder,
                 "wanted": w.wanted,
-                "primitive": primitive_of(&w.holder, &w.wanted),
+                "primitive": w.primitive,
             })
         })
         .collect();
@@ -154,6 +147,7 @@ pub async fn tool_runtime_deadlock_reconcile(
         .map(|c| (c.static_from.clone(), c.static_to.clone()))
         .collect();
     let cycles_json: Vec<serde_json::Value> = static_cycles
+        .cycles
         .iter()
         .map(|cyc| {
             let runtime_corroborated = cyc.edges.iter().any(|e| {
@@ -178,6 +172,9 @@ pub async fn tool_runtime_deadlock_reconcile(
         "observed_waits": observed.len(),
         "static_edges": static_edges.len(),
         "static_cycles": cycles_json,
+        "static_cycles_truncated": static_cycles.truncated,
+        "static_cycles_dropped": static_cycles.dropped_cycles,
+        "first_dropped_resources": static_cycles.first_dropped_resources,
         "confirmed": confirmed,
         "static_missed": static_missed,
         "static_only": static_only,

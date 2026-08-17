@@ -15,6 +15,7 @@ pub mod trace_reconcile;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use sqlx::PgPool;
+use thiserror::Error;
 
 use crate::db::queries::{self, SymbolMeta, SyncOpRow};
 use crate::graph::lock_order::{self, AcqMode, LockCycle, LockEdge, LockEvent, ReachAcq};
@@ -31,6 +32,8 @@ pub struct LockOrderOptions {
     pub confidence_floor: f32,
     /// Bound on simple-cycle enumeration length.
     pub max_cycle_len: usize,
+    /// Bound on retained simple lock cycles.
+    pub max_cycles: usize,
     /// Minimum resolution confidence for a call edge to be followed.
     pub call_confidence: f32,
 }
@@ -41,6 +44,7 @@ impl Default for LockOrderOptions {
             max_call_depth: 5,
             confidence_floor: 0.3,
             max_cycle_len: 6,
+            max_cycles: lock_order::DEFAULT_MAX_LOCK_CYCLES,
             call_confidence: 0.5,
         }
     }
@@ -54,6 +58,25 @@ pub struct LockCycleFinding {
     pub score: f32,
     pub public_api_reachable: bool,
     pub meta: HashMap<i64, SymbolMeta>,
+}
+
+/// Complete bounded lock-order analysis and explicit cap evidence.
+pub struct LockOrderAnalysis {
+    pub findings: Vec<LockCycleFinding>,
+    pub max_cycle_len: usize,
+    pub max_cycles: usize,
+    pub truncated: bool,
+    pub dropped_cycles: usize,
+    pub first_dropped_resources: Option<Vec<String>>,
+}
+
+/// Database or checked cycle-kernel failure during lock-order analysis.
+#[derive(Debug, Error)]
+pub enum LockOrderAnalysisError {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Cycles(#[from] lock_order::LockCycleError),
 }
 
 /// Map a lock-paradigm `sync_ops` row to a [`LockEvent`] (skips non-lock ops and
@@ -195,16 +218,23 @@ pub async fn analyze_lock_order(
     pool: &PgPool,
     project_id: i32,
     opts: LockOrderOptions,
-) -> Result<Vec<LockCycleFinding>, sqlx::Error> {
+) -> Result<LockOrderAnalysis, LockOrderAnalysisError> {
     let edges = lock_order_edges(pool, project_id, opts).await?;
-    let cycles = lock_order::find_lock_cycles(&edges, opts.max_cycle_len);
-    if cycles.is_empty() {
-        return Ok(Vec::new());
+    let cycle_set = lock_order::find_lock_cycles(&edges, opts.max_cycle_len, opts.max_cycles)?;
+    if cycle_set.cycles.is_empty() {
+        return Ok(LockOrderAnalysis {
+            findings: Vec::new(),
+            max_cycle_len: cycle_set.max_cycle_len,
+            max_cycles: cycle_set.max_cycles,
+            truncated: cycle_set.truncated,
+            dropped_cycles: cycle_set.dropped_cycles,
+            first_dropped_resources: cycle_set.first_dropped_resources,
+        });
     }
 
     // Witness metadata for every symbol named in a cycle.
     let mut sym_ids: HashSet<i64> = HashSet::new();
-    for c in &cycles {
+    for c in &cycle_set.cycles {
         for e in &c.edges {
             sym_ids.insert(e.held_symbol);
             sym_ids.insert(e.acquired_symbol);
@@ -220,8 +250,8 @@ pub async fn analyze_lock_order(
         .map(|m| (m.id, m))
         .collect();
 
-    let mut out = Vec::with_capacity(cycles.len());
-    for cycle in cycles {
+    let mut out = Vec::with_capacity(cycle_set.cycles.len());
+    for cycle in cycle_set.cycles {
         let public = cycle.edges.iter().any(|e| {
             [e.held_symbol, e.acquired_symbol].iter().any(|id| {
                 meta_map
@@ -257,7 +287,14 @@ pub async fn analyze_lock_order(
                 .unwrap_or(std::cmp::Ordering::Equal),
         )
     });
-    Ok(out)
+    Ok(LockOrderAnalysis {
+        findings: out,
+        max_cycle_len: cycle_set.max_cycle_len,
+        max_cycles: cycle_set.max_cycles,
+        truncated: cycle_set.truncated,
+        dropped_cycles: cycle_set.dropped_cycles,
+        first_dropped_resources: cycle_set.first_dropped_resources,
+    })
 }
 
 /// Map a message-paradigm `sync_ops` op_kind to a Petri [`MsgKind`].

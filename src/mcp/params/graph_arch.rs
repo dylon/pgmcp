@@ -124,9 +124,14 @@ pub struct CircularDependenciesParams {
     /// Project name (required)
     #[schemars(description = "Project name (required)")]
     pub project: String,
-    /// Maximum cycle length to report (default: 10)
-    #[schemars(description = "Maximum cycle length to report (default: 10)")]
+    /// Maximum cycle length to report (default: 10, hard maximum: 32)
+    #[schemars(description = "Maximum cycle length to report (default: 10, hard maximum: 32)")]
     pub max_cycle_length: Option<i32>,
+    /// Maximum cycles to retain (default: 10,000, hard maximum: 100,000)
+    #[schemars(
+        description = "Maximum cycles to retain (default: 10,000, hard maximum: 100,000). A capped response includes the first omitted cycle as a witness."
+    )]
+    pub max_cycles: Option<i32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

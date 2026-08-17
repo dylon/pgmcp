@@ -94,10 +94,11 @@ PageRank as part of its envelope."
     }
 
     #[tool(
-        description = "Find circular import dependency cycles (Tarjan SCC + DFS). \
+        description = "Find canonical bounded simple import cycles through libcpg's iterative SCC and cycle kernels. \
 USE WHEN: investigating build/link errors, code that's hard to test in isolation, or \
 auditing layering violations. Cycles make code harder to test, build, and understand. \
 DO NOT USE WHEN: looking for runtime call cycles (this is import-level static graph only). \
+Self-imports are length-one cycles; count-cap truncation returns the first omitted cycle. \
 Requires graph-analysis cron."
     )]
     async fn circular_dependencies(

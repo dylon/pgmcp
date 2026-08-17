@@ -1,19 +1,18 @@
-//! `tool_circular_dependencies` — MCP tool body, extracted from `super::super::server`.
+//! `circular_dependencies` — canonical bounded import-cycle enumeration.
 
-#![allow(unused_imports)]
-
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rmcp::ErrorData as McpError;
-use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Content, LoggingLevel};
+use rmcp::model::{CallToolResult, Content};
 use serde_json::json;
 use tracing::debug;
 
 use crate::context::SystemContext;
+use crate::graph::libcpg_adapter::{self, CycleOptions};
 use crate::mcp::server::*;
+use crate::mcp::tools::fix_helpers::{load_import_graph, lookup_project_id, pool_or_err};
 
 pub async fn tool_circular_dependencies(
     ctx: &SystemContext,
@@ -23,182 +22,99 @@ pub async fn tool_circular_dependencies(
     ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
     ctx.stats().cycle_scans.fetch_add(1, Ordering::Relaxed);
 
-    let max_cycle_length = params.max_cycle_length.unwrap_or(10).clamp(2, 64) as usize;
+    let options = CycleOptions {
+        max_length: params
+            .max_cycle_length
+            .unwrap_or(10)
+            .clamp(1, libcpg::MAX_CYCLE_LENGTH as i32) as usize,
+        max_cycles: params
+            .max_cycles
+            .unwrap_or(10_000)
+            .clamp(0, libcpg::MAX_SIMPLE_CYCLES as i32) as usize,
+    };
 
     debug!(
         tool = "circular_dependencies",
         project = %params.project,
-        max_cycle_length,
+        max_cycle_length = options.max_length,
+        max_cycles = options.max_cycles,
         "MCP tool invoked",
     );
 
-    let pool = ctx
-        .db()
-        .pool()
-        .ok_or_else(|| McpError::internal_error("raw pool unavailable", None))?;
+    let project_id = lookup_project_id(ctx, &params.project)
+        .await?
+        .ok_or_else(|| {
+            McpError::invalid_params(format!("Project not found: {}", params.project), None)
+        })?;
+    let bundle = load_import_graph(ctx, project_id).await?;
+    let graph = &bundle.graph.graph;
 
-    // Resolve a project display name only when it is unambiguous. Several
-    // workspaces can contain projects with the same basename; mixing their
-    // import edges would produce unsound cycle reports.
-    let matching_project_ids: Vec<i32> =
-        sqlx::query_scalar("SELECT id FROM projects WHERE name = $1 ORDER BY id")
-            .bind(&params.project)
-            .fetch_all(pool)
-            .await
-            .map_err(|e| McpError::internal_error(format!("Project lookup failed: {}", e), None))?;
+    let scc_count = libcpg_adapter::cyclic_component_count(graph);
+    let cycle_set = libcpg_adapter::simple_cycles(graph, &options).map_err(|error| {
+        McpError::internal_error(format!("Cycle enumeration failed: {error}"), None)
+    })?;
 
-    let project_id = match matching_project_ids.as_slice() {
-        [] => {
-            return Err(McpError::internal_error(
-                format!("Project not found: {}", params.project),
-                None,
-            ));
-        }
-        [project_id] => *project_id,
-        ids => {
-            return Err(McpError::invalid_params(
-                format!(
-                    "ambiguous project name '{}' matched {} indexed projects; use a unique project name from list_projects",
-                    params.project,
-                    ids.len()
-                ),
-                None,
-            ));
-        }
+    let cycle_json = |cycle: &[petgraph::graph::NodeIndex]| {
+        let paths: Vec<&str> = cycle
+            .iter()
+            .map(|node| {
+                graph
+                    .node_weight(*node)
+                    .expect("checked libcpg cycle node belongs to the source graph")
+                    .relative_path
+                    .as_str()
+            })
+            .collect();
+        json!({
+            "length": cycle.len(),
+            "files": paths,
+        })
     };
-
-    // Load import edges only
-    #[derive(sqlx::FromRow)]
-    struct EdgeRowDb {
-        source_file_id: i64,
-        source_relative_path: String,
-        source_language: String,
-        target_file_id: Option<i64>,
-        target_relative_path: Option<String>,
-        target_language: Option<String>,
-        edge_type: String,
-        weight: f64,
-    }
-
-    let db_edges: Vec<EdgeRowDb> = sqlx::query_as::<_, EdgeRowDb>(
-        "SELECT
-            e.source_file_id,
-            sf.relative_path as source_relative_path,
-            sf.language as source_language,
-            e.target_file_id,
-            tf.relative_path as target_relative_path,
-            tf.language as target_language,
-            e.edge_type,
-            e.weight
-         FROM code_graph_edges e
-         JOIN indexed_files sf ON e.source_file_id = sf.id
-         LEFT JOIN indexed_files tf ON e.target_file_id = tf.id
-         WHERE e.project_id = $1 AND e.edge_type = 'import'
-           AND e.target_project_id IS NULL",
-    )
-    .bind(project_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| McpError::internal_error(format!("Edge query failed: {}", e), None))?;
-
-    #[derive(sqlx::FromRow)]
-    struct FileMetaDb {
-        file_id: i64,
-        relative_path: String,
-        language: String,
-    }
-
-    let file_metas: Vec<FileMetaDb> = sqlx::query_as::<_, FileMetaDb>(
-        "SELECT id as file_id, relative_path, language
-         FROM indexed_files WHERE project_id = $1",
-    )
-    .bind(project_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| McpError::internal_error(format!("File query failed: {}", e), None))?;
-
-    use crate::graph::algorithms::{extract_simple_cycles, find_cycles};
-    use crate::graph::builder::{FileMetaRow, GraphEdgeRow, build_graph};
-
-    let graph_edges: Vec<GraphEdgeRow> = db_edges
+    let cycles: Vec<_> = cycle_set
+        .cycles
         .iter()
-        .map(|e| GraphEdgeRow {
-            source_file_id: e.source_file_id,
-            source_relative_path: e.source_relative_path.clone(),
-            source_language: e.source_language.clone(),
-            target_file_id: e.target_file_id,
-            target_relative_path: e.target_relative_path.clone(),
-            target_language: e.target_language.clone(),
-            edge_type: e.edge_type.clone(),
-            weight: e.weight,
-        })
+        .map(|cycle| cycle_json(cycle))
         .collect();
+    let first_dropped_cycle = cycle_set.first_dropped_cycle.as_deref().map(cycle_json);
 
-    let metas: Vec<FileMetaRow> = file_metas
-        .iter()
-        .map(|f| FileMetaRow {
-            file_id: f.file_id,
-            relative_path: f.relative_path.clone(),
-            language: f.language.clone(),
-        })
-        .collect();
-
-    let code_graph = build_graph(&graph_edges, &metas);
-    let sccs = find_cycles(&code_graph.graph);
-
-    let mut all_cycles: Vec<serde_json::Value> = Vec::new();
-    for scc in &sccs {
-        let simple = extract_simple_cycles(&code_graph.graph, scc, max_cycle_length);
-        for cycle in &simple {
-            let paths: Vec<&str> = cycle
-                .iter()
-                .filter_map(|n| {
-                    code_graph
-                        .graph
-                        .node_weight(*n)
-                        .map(|f| f.relative_path.as_str())
-                })
-                .collect();
-            all_cycles.push(serde_json::json!({
-                "length": cycle.len(),
-                "files": paths,
-            }));
-        }
-    }
-
-    all_cycles.sort_by_key(|c| c["length"].as_u64().unwrap_or(0));
-
-    // Shadow-ASR channel (Phase D2b): per-effect symbol-count breakdown
-    // for the project. Universal enrichment — every tool benefits from
-    // surfacing the effect distribution alongside its primary output.
-    // Gracefully degrades to empty when shadow-ASR data isn't populated.
-    let effect_breakdown: Vec<serde_json::Value> =
+    let pool = pool_or_err(ctx)?;
+    let effect_counts: BTreeMap<_, _> =
         crate::mcp::tools::sema_helpers::effects::effect_counts(pool, project_id)
             .await
-            .unwrap_or_default()
+            .map_err(|error| {
+                McpError::internal_error(format!("Effect-breakdown query failed: {error}"), None)
+            })?
             .into_iter()
-            .map(|(eff, count)| serde_json::json!({ "effect": eff, "count": count }))
             .collect();
+    let effect_breakdown: Vec<serde_json::Value> = effect_counts
+        .into_iter()
+        .map(|(effect, count)| json!({ "effect": effect, "count": count }))
+        .collect();
 
-    let result = serde_json::json!({
+    let result = json!({
         "effect_breakdown": effect_breakdown,
         "project": params.project,
-        "max_cycle_length": max_cycle_length,
-        "scc_count": sccs.len(),
-        "cycle_count": all_cycles.len(),
-        "cycles": all_cycles,
-        "guidance": "Circular dependencies increase build times and coupling. \
-                     Break cycles by introducing interfaces, dependency inversion, \
-                     or restructuring modules. Shortest cycles are easiest to fix first.",
+        "max_cycle_length": cycle_set.max_length,
+        "max_cycles": cycle_set.max_cycles,
+        "scc_count": scc_count,
+        "cycle_count": cycles.len(),
+        "cycles": cycles,
+        "truncated": cycle_set.truncated,
+        "dropped_cycles": cycle_set.dropped_cycles,
+        "first_dropped_cycle": first_dropped_cycle,
+        "guidance": "Cycles are canonical: shortest first, then stable file identity, with each cycle rotated to its smallest stable file identity. Self-imports are length-one cycles. Break cycles through dependency inversion or interface extraction, then re-run this tool; if truncated is true, increase max_cycles only within the documented hard cap.",
+        "rebaseline": "libcpg canonical cycle semantics replace pgmcp's former hash-order-dependent DFS: the hard maximum length is 32, self-loops are reported, and count-cap truncation is explicit.",
     });
 
-    let json = serde_json::to_string_pretty(&result)
-        .map_err(|e| McpError::internal_error(format!("Serialization failed: {}", e), None))?;
+    let json = serde_json::to_string_pretty(&result).map_err(|error| {
+        McpError::internal_error(format!("Serialization failed: {error}"), None)
+    })?;
 
     debug!(
         tool = "circular_dependencies",
-        sccs = sccs.len(),
-        cycles = all_cycles.len(),
+        sccs = scc_count,
+        cycles = cycle_set.cycles.len(),
+        truncated = cycle_set.truncated,
         duration_ms = start.elapsed().as_millis() as u64,
         "MCP tool completed",
     );

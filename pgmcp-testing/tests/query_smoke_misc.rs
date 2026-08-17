@@ -6,8 +6,7 @@
 //!   * `src/db/pool.rs` — `create_pool` and `health_check`.
 //!   * `src/mcp/tools/fix_helpers.rs` — `lookup_project_id`,
 //!     `load_import_graph`, plus the pure helpers
-//!     (`count_importers`, `scan_callsites_regex`,
-//!     `callsites_to_file_lines`, `propose_function_name`,
+//!     (`scan_callsites_regex`, `callsites_to_file_lines`, `propose_function_name`,
 //!     `infer_module_name_from_topics`, `default_fix_for_violation`,
 //!     `default_fix_for_smell`, `pool_or_err`).
 //!   * `src/cron/scheduler.rs` — `now_ms`.
@@ -34,8 +33,6 @@ use pgmcp::cron::topic_clustering;
 use pgmcp::db::DbClient;
 use pgmcp::db::pool;
 use pgmcp::embed::{EmbedSource, EmbeddingBackend};
-use pgmcp::graph::CodeGraph;
-use pgmcp::graph::builder::build_graph;
 use pgmcp::indexer::extract::ocr_cache::{InMemoryOcrCache, OcrCache, PgOcrCache};
 use pgmcp::mcp::logging::LogBroadcaster;
 use pgmcp::mcp::tasks::TaskStore;
@@ -198,13 +195,6 @@ fn fix_helpers_default_fix_for_smell_smoke() {
         5000,
         "5000 lines",
     );
-}
-
-#[test]
-fn fix_helpers_count_importers_empty_graph_smoke() {
-    let graph = build_graph(&[], &[]);
-    let importers = fix_helpers::count_importers(&graph, 999);
-    assert!(importers.is_empty());
 }
 
 // =============================================================================
@@ -512,7 +502,3 @@ async fn telemetry_writer_flushes_null_optional_text_and_project() {
         "writer must report the inserted batch"
     );
 }
-
-// Bridge to the rest of the suite — keeps `common` import not "dead".
-#[allow(dead_code)]
-fn _common_imported_for_consistency(_g: CodeGraph) {}

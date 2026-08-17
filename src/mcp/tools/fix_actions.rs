@@ -1,22 +1,16 @@
 //! `RecommendedFix` — uniform action contract emitted by recommendation-shaped tools.
 //!
 //! Every finding from a Tier-1+ tool that proposes a remediation embeds one of
-//! these. Downstream agents (Claude Code, automation pipelines) dispatch on the
-//! `action` discriminator and execute. Diagnostic-only tools (e.g.
-//! `architecture_violations` pre-Enhancement-A) emit findings without a
-//! `recommended_fix`.
+//! these. Downstream agents and automation pipelines dispatch on the `action`
+//! discriminator. Diagnostic-only findings may omit `recommended_fix` when no
+//! evidence-backed remediation exists.
 //!
 //! Keep this file dependency-light. Tool bodies build `RecommendedFix` values
 //! and serialize through `serde_json::to_value`; nothing here talks to the DB.
 
-#![allow(dead_code)] // Tier-2..5 tools that emit RecommendedFix values are added in
-// later phases. The enum and builders are infrastructure;
-// exposing them as `pub` is the contract, even before any
-// tool body references them.
-
 use serde::{Deserialize, Serialize};
 
-/// The 13 canonical fix actions a finding can recommend.
+/// The 14 canonical fix actions a finding can recommend.
 ///
 /// Serialized as snake_case strings (e.g. `"split_file"`, `"extract_trait"`).
 /// Adding a new variant is a contract change — bump downstream parsers.
@@ -48,6 +42,8 @@ pub enum FixAction {
     /// Move a function (or symbol) from one file to another. Also used for renames
     /// (same `path`, different `name` in `target`).
     MoveFunction,
+    /// Remove an unnecessary dependency edge, such as a file importing itself.
+    RemoveDependency,
     /// Split one file into multiple files along community / topic boundaries.
     SplitFile,
 }
@@ -67,6 +63,7 @@ impl FixAction {
             FixAction::InvertDependency => "invert_dependency",
             FixAction::MergeFiles => "merge_files",
             FixAction::MoveFunction => "move_function",
+            FixAction::RemoveDependency => "remove_dependency",
             FixAction::SplitFile => "split_file",
         }
     }
@@ -212,6 +209,7 @@ mod tests {
             FixAction::InvertDependency,
             FixAction::MergeFiles,
             FixAction::MoveFunction,
+            FixAction::RemoveDependency,
             FixAction::SplitFile,
         ] {
             let s = serde_json::to_string(&action).expect("serialize action");

@@ -4,8 +4,8 @@
 //! release / call, from the `sync_ops` skeleton) and a per-symbol summary of
 //! the locks acquirable within K calls, build the lock-order graph — a directed
 //! edge `A → B` for every "B acquired while A is held" — and report its cycles
-//! (Tarjan SCC via [`crate::graph::algorithms::find_cycles`], witnessed by
-//! [`extract_simple_cycles`]). A cycle is a Havender (1968) circular-wait
+//! through libcpg's canonical, bounded, iterative cycle kernel. A cycle is a
+//! Havender (1968) circular-wait
 //! deadlock candidate; soundness (`acyclic ⇒ deadlock-free`) is proved in
 //! `docs/formal/rocq/LockOrderDeadlock.v`.
 //!
@@ -15,11 +15,15 @@
 //! regex-only `deadlock_candidates` lacks (it never crossed a function
 //! boundary).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::graph::DiGraph;
+use thiserror::Error;
 
-use crate::graph::algorithms::{extract_simple_cycles, find_cycles};
+use crate::graph::libcpg_adapter::{self, CycleOptions};
+
+/// Default hard-bounded retained-cycle budget for lock-order analyses.
+pub const DEFAULT_MAX_LOCK_CYCLES: usize = 10_000;
 
 /// Read vs. write acquisition — drives the rwlock refinement (an all-read cycle
 /// cannot deadlock).
@@ -83,6 +87,28 @@ pub struct LockEdge {
 pub struct LockCycle {
     pub resources: Vec<String>,
     pub edges: Vec<LockEdge>,
+}
+
+/// Canonical bounded lock-order cycles and explicit count-cap evidence.
+#[derive(Clone, Debug)]
+pub struct LockCycleSet {
+    pub cycles: Vec<LockCycle>,
+    pub max_cycle_len: usize,
+    pub max_cycles: usize,
+    pub truncated: bool,
+    pub dropped_cycles: usize,
+    pub first_dropped_resources: Option<Vec<String>>,
+}
+
+/// Failure while validating or witnessing lock-order cycles.
+#[derive(Debug, Error)]
+pub enum LockCycleError {
+    #[error(transparent)]
+    Enumeration(#[from] libcpg_adapter::CycleEnumerationError),
+    #[error("lock-order edge {edge} has non-finite confidence {confidence}")]
+    NonFiniteConfidence { edge: usize, confidence: f32 },
+    #[error("canonical lock cycle contains unwitnessed edge {from}->{to}")]
+    MissingWitness { from: String, to: String },
 }
 
 impl LockCycle {
@@ -202,73 +228,159 @@ pub fn build_lock_order(
     edges
 }
 
-/// Detect cycles in the lock-order graph and witness each with representative
-/// edges. `max_cycle_len` bounds simple-cycle enumeration.
-pub fn find_lock_cycles(edges: &[LockEdge], max_cycle_len: usize) -> Vec<LockCycle> {
-    if edges.is_empty() {
-        return Vec::new();
+/// Detect canonical cycles in the lock-order graph and witness each with a
+/// representative edge. Both search dimensions are explicitly bounded;
+/// truncation returns the first omitted resource cycle.
+pub fn find_lock_cycles(
+    edges: &[LockEdge],
+    max_cycle_len: usize,
+    max_cycles: usize,
+) -> Result<LockCycleSet, LockCycleError> {
+    for (edge, value) in edges.iter().enumerate() {
+        if !value.min_confidence.is_finite() {
+            return Err(LockCycleError::NonFiniteConfidence {
+                edge,
+                confidence: value.min_confidence,
+            });
+        }
     }
-    let mut idx: HashMap<String, NodeIndex> = HashMap::new();
+
+    let resources: BTreeSet<_> = edges
+        .iter()
+        .filter(|edge| edge.from != edge.to)
+        .flat_map(|edge| [edge.from.clone(), edge.to.clone()])
+        .collect();
     let mut g: DiGraph<String, ()> = DiGraph::new();
-    // For witness reconstruction: best (highest-confidence) edge per (from,to).
-    let mut best_edge: HashMap<(String, String), usize> = HashMap::new();
+    let mut idx = BTreeMap::new();
+    for resource in resources {
+        let node = g.add_node(resource.clone());
+        idx.insert(resource, node);
+    }
+    let mut topology = BTreeSet::new();
+    let mut best_edge: BTreeMap<(String, String), usize> = BTreeMap::new();
 
     for (i, e) in edges.iter().enumerate() {
-        let a = *idx
-            .entry(e.from.clone())
-            .or_insert_with(|| g.add_node(e.from.clone()));
-        let b = *idx
-            .entry(e.to.clone())
-            .or_insert_with(|| g.add_node(e.to.clone()));
-        g.add_edge(a, b, ());
+        if e.from == e.to {
+            continue;
+        }
+        let a = idx[&e.from];
+        let b = idx[&e.to];
+        if topology.insert((e.from.clone(), e.to.clone())) {
+            g.add_edge(a, b, ());
+        }
         let pair = (e.from.clone(), e.to.clone());
         match best_edge.get(&pair) {
-            Some(&prev) if edges[prev].min_confidence >= e.min_confidence => {}
-            _ => {
+            Some(&previous)
+                if e.min_confidence > edges[previous].min_confidence
+                    || (e.min_confidence == edges[previous].min_confidence
+                        && witness_key(e) < witness_key(&edges[previous])) =>
+            {
                 best_edge.insert(pair, i);
             }
+            None => {
+                best_edge.insert(pair, i);
+            }
+            Some(_) => {}
         }
+    }
+    let enumerated = libcpg_adapter::simple_cycles(
+        &g,
+        &CycleOptions {
+            max_length: max_cycle_len,
+            max_cycles,
+        },
+    )?;
+    let mut cycles = Vec::with_capacity(enumerated.cycles.len());
+    for cycle in &enumerated.cycles {
+        let keys: Vec<_> = cycle.iter().map(|node| g[*node].clone()).collect();
+        let mut witnesses = Vec::with_capacity(keys.len());
+        for position in 0..keys.len() {
+            let from = &keys[position];
+            let to = &keys[(position + 1) % keys.len()];
+            let edge = best_edge
+                .get(&(from.clone(), to.clone()))
+                .copied()
+                .ok_or_else(|| LockCycleError::MissingWitness {
+                    from: from.clone(),
+                    to: to.clone(),
+                })?;
+            witnesses.push(edges[edge].clone());
+        }
+        cycles.push(LockCycle {
+            resources: keys,
+            edges: witnesses,
+        });
     }
 
-    let mut out: Vec<LockCycle> = Vec::new();
-    let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
-    for scc in find_cycles(&g) {
-        for cyc in extract_simple_cycles(&g, &scc, max_cycle_len) {
-            let keys: Vec<String> = cyc.iter().map(|n| g[*n].clone()).collect();
-            if keys.len() < 2 {
-                continue;
-            }
-            // Dedup by the normalized resource set+order.
-            if !seen.insert(keys.clone()) {
-                continue;
-            }
-            let mut cyc_edges = Vec::with_capacity(keys.len());
-            let mut complete = true;
-            for w in 0..keys.len() {
-                let from = &keys[w];
-                let to = &keys[(w + 1) % keys.len()];
-                match best_edge.get(&(from.clone(), to.clone())) {
-                    Some(&ei) => cyc_edges.push(edges[ei].clone()),
-                    None => {
-                        complete = false;
-                        break;
-                    }
-                }
-            }
-            if complete {
-                out.push(LockCycle {
-                    resources: keys,
-                    edges: cyc_edges,
-                });
-            }
-        }
-    }
-    out
+    Ok(LockCycleSet {
+        cycles,
+        max_cycle_len: enumerated.max_length,
+        max_cycles: enumerated.max_cycles,
+        truncated: enumerated.truncated,
+        dropped_cycles: enumerated.dropped_cycles,
+        first_dropped_resources: enumerated
+            .first_dropped_cycle
+            .map(|cycle| cycle.into_iter().map(|node| g[node].clone()).collect()),
+    })
+}
+
+fn witness_key(edge: &LockEdge) -> (bool, i64, u32, i64, u32, Option<i64>, u8, u8) {
+    (
+        edge.interprocedural,
+        edge.held_symbol,
+        edge.held_line,
+        edge.acquired_symbol,
+        edge.acquired_line,
+        edge.via_callee,
+        match edge.from_mode {
+            AcqMode::Read => 0,
+            AcqMode::Write => 1,
+        },
+        match edge.to_mode {
+            AcqMode::Read => 0,
+            AcqMode::Write => 1,
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::{collection::vec, prelude::*};
+
+    type CycleSignature = (Vec<(Vec<String>, Vec<i64>)>, bool, Option<Vec<String>>);
+
+    fn direct_edge(from: impl Into<String>, to: impl Into<String>, witness: i64) -> LockEdge {
+        LockEdge {
+            from: from.into(),
+            to: to.into(),
+            from_mode: AcqMode::Write,
+            to_mode: AcqMode::Write,
+            min_confidence: 0.9,
+            interprocedural: false,
+            held_symbol: witness,
+            held_line: 1,
+            acquired_symbol: witness,
+            acquired_line: 2,
+            via_callee: None,
+        }
+    }
+
+    fn cycle_signature(set: &LockCycleSet) -> CycleSignature {
+        (
+            set.cycles
+                .iter()
+                .map(|cycle| {
+                    (
+                        cycle.resources.clone(),
+                        cycle.edges.iter().map(|edge| edge.held_symbol).collect(),
+                    )
+                })
+                .collect(),
+            set.truncated,
+            set.first_dropped_resources.clone(),
+        )
+    }
 
     fn acq(key: &str, mode: AcqMode, line: u32) -> LockEvent {
         LockEvent::Acquire {
@@ -295,7 +407,9 @@ mod tests {
             vec![acq("B", AcqMode::Write, 1), acq("A", AcqMode::Write, 2)],
         );
         let edges = build_lock_order(&ev, &HashMap::new(), 0.3);
-        let cycles = find_lock_cycles(&edges, 6);
+        let cycles = find_lock_cycles(&edges, 6, 10)
+            .expect("finite lock edges produce a bounded cycle set")
+            .cycles;
         assert_eq!(cycles.len(), 1, "one A/B cycle, got {cycles:?}");
         let mut res = cycles[0].resources.clone();
         res.sort();
@@ -326,7 +440,12 @@ mod tests {
             ],
         );
         let edges = build_lock_order(&ev, &HashMap::new(), 0.3);
-        assert!(find_lock_cycles(&edges, 6).is_empty());
+        assert!(
+            find_lock_cycles(&edges, 6, 10)
+                .expect("finite lock edges produce a bounded cycle set")
+                .cycles
+                .is_empty()
+        );
     }
 
     #[test]
@@ -378,7 +497,9 @@ mod tests {
         );
         reach.insert(4i64, k_reach);
         let edges = build_lock_order(&ev, &reach, 0.3);
-        let cycles = find_lock_cycles(&edges, 6);
+        let cycles = find_lock_cycles(&edges, 6, 10)
+            .expect("finite lock edges produce a bounded cycle set")
+            .cycles;
         assert_eq!(cycles.len(), 1, "interprocedural A/B cycle: {edges:?}");
         assert!(cycles[0].edges.iter().any(|e| e.interprocedural));
     }
@@ -396,7 +517,9 @@ mod tests {
             vec![acq("B", AcqMode::Read, 1), acq("A", AcqMode::Read, 2)],
         );
         let edges = build_lock_order(&ev, &HashMap::new(), 0.3);
-        let cycles = find_lock_cycles(&edges, 6);
+        let cycles = find_lock_cycles(&edges, 6, 10)
+            .expect("finite lock edges produce a bounded cycle set")
+            .cycles;
         assert_eq!(cycles.len(), 1);
         assert!(cycles[0].is_all_read(), "RR cycle must be flagged all-read");
     }
@@ -426,5 +549,121 @@ mod tests {
             edges.is_empty(),
             "0.2-confidence acquires are below the 0.5 floor"
         );
+    }
+
+    #[test]
+    fn lock_cycles_are_canonical_and_report_the_first_count_cap_witness() {
+        let edges = vec![
+            direct_edge("D", "C", 4),
+            direct_edge("B", "A", 2),
+            direct_edge("C", "D", 3),
+            direct_edge("A", "B", 1),
+        ];
+
+        let result = find_lock_cycles(&edges, 2, 1).expect("finite lock graph is bounded");
+
+        assert_eq!(result.cycles.len(), 1);
+        assert_eq!(result.cycles[0].resources, vec!["A", "B"]);
+        assert!(result.truncated);
+        assert_eq!(result.dropped_cycles, 1);
+        assert_eq!(
+            result.first_dropped_resources,
+            Some(vec!["C".to_string(), "D".to_string()])
+        );
+    }
+
+    #[test]
+    fn lock_cycle_witness_ties_are_independent_of_edge_input_order() {
+        let edges = vec![
+            direct_edge("A", "B", 9),
+            direct_edge("A", "B", 3),
+            direct_edge("B", "A", 7),
+        ];
+        let mut reversed = edges.clone();
+        reversed.reverse();
+
+        let forward = find_lock_cycles(&edges, 2, 10).expect("finite lock graph");
+        let permuted = find_lock_cycles(&reversed, 2, 10).expect("permuted finite lock graph");
+
+        assert_eq!(cycle_signature(&forward), cycle_signature(&permuted));
+        assert_eq!(forward.cycles[0].edges[0].held_symbol, 3);
+    }
+
+    #[test]
+    fn lock_cycle_enumeration_rejects_non_finite_confidence() {
+        let mut edge = direct_edge("A", "B", 1);
+        edge.min_confidence = f32::NAN;
+        assert!(matches!(
+            find_lock_cycles(&[edge], 2, 10),
+            Err(LockCycleError::NonFiniteConfidence { edge: 0, confidence })
+                if confidence.is_nan()
+        ));
+    }
+
+    #[test]
+    fn lock_cycle_enumeration_is_stack_safe_on_a_deep_chain() {
+        std::thread::Builder::new()
+            .name("deep-lock-cycle-enumeration".into())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                const NODE_COUNT: usize = 4_096;
+                let mut edges = Vec::with_capacity(NODE_COUNT);
+                for node in 0..NODE_COUNT - 1 {
+                    edges.push(direct_edge(
+                        format!("resource-{node:04}"),
+                        format!("resource-{:04}", node + 1),
+                        node as i64,
+                    ));
+                }
+                edges.push(direct_edge(
+                    format!("resource-{:04}", NODE_COUNT - 1),
+                    format!("resource-{:04}", NODE_COUNT - 2),
+                    NODE_COUNT as i64,
+                ));
+
+                let result = find_lock_cycles(&edges, 2, 1)
+                    .expect("deep lock graph uses iterative SCC and cycle traversal");
+                assert_eq!(result.cycles.len(), 1);
+                assert_eq!(result.cycles[0].resources.len(), 2);
+            })
+            .expect("small-stack lock-cycle thread")
+            .join()
+            .expect("lock cycle enumeration remains stack safe");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+        #[test]
+        fn lock_cycle_output_is_invariant_under_edge_permutation(
+            resource_count in 1usize..8,
+            edge_specs in vec((0usize..8, 0usize..8, 0i64..32), 0..32),
+        ) {
+            let edges: Vec<_> = edge_specs
+                .into_iter()
+                .filter(|(source, target, _)| {
+                    source < &resource_count && target < &resource_count
+                })
+                .map(|(source, target, witness)| {
+                    direct_edge(
+                        format!("resource-{source}"),
+                        format!("resource-{target}"),
+                        witness,
+                    )
+                })
+                .collect();
+            let mut reversed = edges.clone();
+            reversed.reverse();
+
+            let forward = find_lock_cycles(&edges, 6, 32)
+                .expect("generated confidences are finite");
+            let repeated = find_lock_cycles(&edges, 6, 32)
+                .expect("repeated generated confidences are finite");
+            let permuted = find_lock_cycles(&reversed, 6, 32)
+                .expect("permuted generated confidences are finite");
+
+            prop_assert_eq!(cycle_signature(&forward), cycle_signature(&repeated));
+            prop_assert_eq!(cycle_signature(&forward), cycle_signature(&permuted));
+        }
     }
 }

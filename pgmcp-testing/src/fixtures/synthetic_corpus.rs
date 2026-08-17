@@ -508,13 +508,12 @@ pub struct GraphHandles {
 /// Seed a small canonical CodeGraph in PostgreSQL. The structure is:
 ///
 /// ```text
-///   core/a.rs ──► core/b.rs ──► core/c.rs
-///         ▲                          │
-///         │                          ▼
-///   util/util.rs ◄────────── api/api.rs
-///         │                          ▲
-///         └─── (3-cycle: a → b → c → a omitted; we add a 2-cycle
-///              api ↔ util to give find_cycles something to find)
+///   ┌────────────────────────────────┐
+///   ▼                                │
+/// core/a.rs ──► core/b.rs ──► core/c.rs
+///   ▲
+///   │
+/// util/util.rs ◄────────────► api/api.rs
 /// ```
 ///
 /// Edges (all `import` type, weight 1.0):

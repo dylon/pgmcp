@@ -47,6 +47,7 @@ pub async fn tool_lock_order_graph(
         max_call_depth: params.max_call_depth.unwrap_or(5).clamp(1, 12),
         confidence_floor: normalize_confidence_floor(params.confidence_floor)?,
         max_cycle_len: 6,
+        max_cycles: lock_order::DEFAULT_MAX_LOCK_CYCLES,
         call_confidence: 0.5,
     };
 
@@ -79,8 +80,15 @@ pub async fn tool_lock_order_graph(
         .collect();
 
     // Cyclic SCCs over the full graph (not just the focused view).
-    let cycles = lock_order::find_lock_cycles(&edges, opts.max_cycle_len);
-    let sccs: Vec<_> = cycles.iter().map(|c| json!(c.resources)).collect();
+    let cycles = lock_order::find_lock_cycles(&edges, opts.max_cycle_len, opts.max_cycles)
+        .map_err(|error| {
+            McpError::internal_error(format!("lock-cycle enumeration failed: {error}"), None)
+        })?;
+    let sccs: Vec<_> = cycles
+        .cycles
+        .iter()
+        .map(|cycle| json!(cycle.resources))
+        .collect();
 
     let nodes_vec: Vec<&str> = nodes.into_iter().collect();
     json_result(&json!({
@@ -89,6 +97,9 @@ pub async fn tool_lock_order_graph(
         "edges": edges_json,
         "edge_count": view.len(),
         "cycles": sccs,
+        "cycle_enumeration_truncated": cycles.truncated,
+        "cycle_enumeration_dropped": cycles.dropped_cycles,
+        "first_dropped_resources": cycles.first_dropped_resources,
         "focus": focus,
         "max_call_depth": opts.max_call_depth,
         "confidence_floor": opts.confidence_floor,

@@ -112,8 +112,8 @@ async fn scan_project(
     pool: &PgPool,
     project_id: i32,
     auto_promote: bool,
-) -> Result<u64, sqlx::Error> {
-    let lock_findings =
+) -> Result<u64, concurrency::LockOrderAnalysisError> {
+    let lock_analysis =
         concurrency::analyze_lock_order(pool, project_id, LockOrderOptions::default()).await?;
     let (chan_findings, _meta) = concurrency::analyze_channels(pool, project_id).await?;
 
@@ -121,7 +121,7 @@ async fn scan_project(
     let mut edges: Vec<NewLockEdge> = Vec::new();
     let (mut deadlock_count, mut chan_cycle_count, mut blocked_count) = (0i32, 0i32, 0i32);
 
-    for f in &lock_findings {
+    for f in &lock_analysis.findings {
         deadlock_count += 1;
         let mut sorted = f.cycle.resources.clone();
         sorted.sort();
@@ -293,6 +293,13 @@ async fn scan_project(
     queries::refresh_lock_order_edges(pool, project_id, &edges).await?;
     let summary = json!({
         "deadlock_cycles": deadlock_count,
+        "deadlock_cycle_enumeration": {
+            "max_cycle_len": lock_analysis.max_cycle_len,
+            "max_cycles": lock_analysis.max_cycles,
+            "truncated": lock_analysis.truncated,
+            "dropped_cycles": lock_analysis.dropped_cycles,
+            "first_dropped_resources": lock_analysis.first_dropped_resources,
+        },
         "channel_cycles": chan_cycle_count,
         "blocked_recv": blocked_count,
         "lock_contention": lock_map,
