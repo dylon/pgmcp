@@ -28,8 +28,10 @@ It also records two pieces of pgmcp/libcpg provenance:
   removed those cycles; the relevant local `../libcpg-ax-epic/` revision is
   `cdc1f4e54716e244bae498ce560523ef4f087d21`;
 - pgmcp revision `45d5994f26f5edb31c08da02182c9080b7e49133`
-  applied the same discipline to recursive `PropertyValue` cache data through
-  a [validated flat post-order arena](../../src/cpg/cache.rs).
+  first applied the discipline to recursive cache data; libcpg revision
+  `1132111de532eb2378989229eeac99fadb0c37bf` then moved flat ownership and the
+  canonical CPV1 codec into `PropertyValue` itself, allowing pgmcp cache v2 to
+  remove its duplicate arena and persist the library type directly.
 
 This is runtime stack-safety guidance. It is related to, but different from,
 [Architecture Decision Record 006 (ADR-006)](../decisions/006-adjacent-tagging-recursive-serde.md),
@@ -427,43 +429,54 @@ is used:
 - cap retained high-water capacity so one hostile input is not pinned for the
   thread's lifetime.
 
-## 6. The pgmcp flat-arena specialization
+## 6. The libcpg property arena and pgmcp cache boundary
 
-Pgmcp's `PropertyValue` has one recursive constructor: `List`. A complete
-schema-program runtime would add more machinery than this boundary needs.
-Commit `45d5994` therefore selected the simplest specialization:
+`PropertyValue` has one logically recursive constructor, `List`. Commit
+`45d5994` first flattened that recursion only inside pgmcp's cache adapter. That
+interim `CachedPropertyValue` proved the node-arena shape and removed recursive
+Serde from one boundary, but it left libcpg's owned value recursive: clone,
+equality, debug formatting, and destruction could still overflow. It also
+created two validators and two physical representations for one semantic type.
+
+Libcpg revision `1132111de532eb2378989229eeac99fadb0c37bf` addresses the root
+cause. `PropertyValue` now owns a postorder node tape $`N`$ and an ordered edge
+tape $`E`$. Every child edge $`(p,c)`$ satisfies $`c < p`$; list ranges
+partition $`E`$ in node order; every non-root node has exactly one parent; the
+non-null root is the last node; and the standalone null is the unique empty
+arena. The canonical **CPV1** format serializes those tapes using a closed tag
+alphabet and exact floating-point bits.
+
+The current pgmcp cache has one representation at each layer:
 
 ```text
-CachedPropertyValue = {
-    root: u32,
-    nodes: [String | Int | Uint | Bool | FloatBits | List([u32]) | Null]
-}
+WRITE-CACHE(graph):
+    validate each libcpg PropertyValue under its typed limits
+    serialize the cache-v2 envelope as canonical JSON
+    let PropertyValue's Serde implementation embed canonical CPV1 bytes
+    prefix the payload with "PGMCP-CPG\0" and version byte 2
+
+READ-CACHE(blob):
+    reject an unknown envelope prefix or an oversized blob
+    deserialize JSON; each PropertyValue first decodes and validates CPV1
+    validate graph ids, roots, edge endpoints, child links, and property limits
+    reconstruct the graph only through libcpg's explicit-id APIs
 ```
 
-The write side is the ordinary `Visit`/`FinishList` post-order machine. A node
-is appended only after all children, so every child index is smaller than its
-parent. The read side validates and then folds the array from index zero to the
-root.
-
-Validation establishes:
-
-1. the arena is non-empty;
-2. the root is the final post-order node;
-3. every child precedes its parent;
-4. sibling indices are strictly increasing;
-5. every non-root node has exactly one parent;
-6. every child is consumed exactly once;
-7. the node count fits the chosen `u32` index representation;
-8. floating-point values preserve their exact bit patterns.
-
-These invariants turn arbitrary JSON-shaped input into a verified tree before
-reconstruction. They reject cycles, forward references, duplicate ownership,
-unreachable nodes, reordered siblings, and invalid roots without native
-recursion.
+This two-level versioning has distinct jobs. Cache envelope v2 declares the
+shape owned by pgmcp. CPV1 declares the recursive metadata representation owned
+by libcpg. The builder signature contains both `cache-wire-v2` and
+`property-cpv1`; a v1 row therefore misses and rebuilds instead of attempting a
+recursive compatibility fallback. Corrupt tags, UTF-8, booleans, references,
+parent counts, range partitions, resource counts, or trailing bytes fail as
+typed libcpg errors before graph reconstruction.
 
 Use a flat arena when the serialized domain is a tree or directed acyclic graph
 and random access is useful. Use the generic streaming/schema machine when wire
-compatibility, interleaved fields, or non-materializing reads dominate.
+compatibility, interleaved fields, or non-materializing reads dominate. Do not
+extract either into a generic crate merely to share a `while let` driver: the
+first sound extraction boundary is a second unrelated production type that can
+reuse the node/edge-tape invariants without importing libcpg or weakening its
+typed limits and wire policy.
 
 ## 7. Generalization and extraction boundary
 
@@ -495,8 +508,9 @@ domain schema ──> generated typed program ──> generic driver
 Extraction is justified when a proposed core can serve at least two unrelated
 production consumers without domain branches, dynamic dispatch on the hot
 path, or weakened invariants. Until that threshold is met, keep the mechanism
-local but retain the interfaces above. For pgmcp's single recursive cache
-variant, the validated arena remains the smaller correct design.
+local but retain the interfaces above. For the current `PropertyValue`, the
+libcpg-local validated arena remains the smaller correct design; pgmcp imports
+that semantic type instead of owning a second machine.
 
 ## 8. Security and resource model
 
@@ -670,9 +684,14 @@ implementations.
 
 - libcpg `src/analysis/scc.rs`: deterministic iterative SCC decomposition and
   condensation;
-- pgmcp `src/cpg/cache.rs`: stack-safe `CachedPropertyValue` post-order arena;
-- pgmcp `pgmcp-testing/tests/cpg_cache_wire.rs`: public cache wire and malformed
-  boundary integration coverage;
+- libcpg `src/graph/property_value.rs`: flat node/edge ownership, borrowed
+  logical views, typed limits, CPV1, and explicit lifecycle machines;
+- libcpg `docs/design/0040-flat-property-value-arena.md`: representation,
+  migration, rejected alternatives, and validation contract;
+- pgmcp `src/cpg/cache.rs`: cache-v2 JSON envelope that persists libcpg's
+  validated `PropertyValue` directly without a second arena;
+- pgmcp `pgmcp-testing/tests/cpg_cache_wire.rs`: public cache wire and
+  depth-100,000 small-stack integration coverage;
 - [ADR-006](../decisions/006-adjacent-tagging-recursive-serde.md): the distinct
   compile-time recursive-serde hazard.
 

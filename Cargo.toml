@@ -39,7 +39,8 @@ pgvector = { version = "0.4.2", features = ["sqlx"] }
 # used by src/graph/libcpg_adapter.rs and the staged graph-engine rewires.
 # Grammar versions are aligned with pgmcp's direct tree-sitter dependencies, so
 # Cargo links one package instance per grammar rather than duplicate C symbols.
-# `serde` enables bincode of the CodePropertyGraph for the cpg_cache blob.
+# `serde` enables pgmcp's JSON cache envelope and libcpg's bounded CPV1
+# representation for logically recursive PropertyValue metadata.
 libcpg = { path = "/home/dylon/Workspace/f1r3fly.io/libcpg-ax-epic", features = ["lang-all", "design-patterns", "algorithm-detection", "serde"] }
 
 # Embeddings — direct candle stack. Pure Rust BERT inference; uses cudarc

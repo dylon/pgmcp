@@ -58,6 +58,10 @@ and patching it, and add a pgmcp-side service + three read-only MCP tools.
   `content_sha` still matches the file's current hash is reused, else it rebuilds and upserts. The
   two layers join **only by source range** — the CPG never writes `symbol_references`; it reads
   pgmcp source (content column or hash-verified disk read) and writes only `cpg_cache`.
+  **Superseded 2026-08-18:** the current cache-v2 envelope is canonical JSON;
+  logically recursive properties embed libcpg's bounded, flat CPV1 bytes. The
+  v82 builder signature includes both wire identities, so old rows miss and
+  rebuild lazily rather than crossing an implicit compatibility path.
 - **Storage decision (Occam, D4):** on-demand build + content-hashed blob cache, NOT full
   materialization (~10 GB for ~21k files). The cache warms lazily on tool use; no cron.
 - **Anchoring:** libcpg emits byte-offset `SourceRange`s (line/col 0); `anchor::LineIndex` converts

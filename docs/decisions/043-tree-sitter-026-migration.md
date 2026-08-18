@@ -237,7 +237,9 @@ would have been served indefinitely.
 
 `v82` adds `cpg_cache.builder_sig`, and `CpgService::get` now requires both the
 hash *and* `cpg::cache::CPG_BUILDER_SIGNATURE`
-(`libcpg-0.1.1+ts-0.26.11+ts-rust-0.24`) to match. The column is deliberately
+to match. The current descriptive value includes libcpg, petgraph, the cache-v2
+and CPV1 wire identities, tree-sitter, enabled language frontends, and resolved
+call/DFG semantics. The column is deliberately
 nullable: `NULL` is the honest "unknown builder" marker for pre-v82 rows, and it
 can never equal the current signature, so the cache invalidates exactly once and
 re-warms lazily on tool use — v79's build-on-demand trade is untouched. Bump the

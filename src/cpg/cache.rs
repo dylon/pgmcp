@@ -9,12 +9,11 @@
 //! reconstructs the graph exclusively through libcpg's explicit-ID APIs.
 //!
 //! Every blob begins with [`CPG_CACHE_WIRE_PREFIX`]. The prefix is checked before
-//! parsing the canonical JSON payload. JSON is intentional at this trust
-//! boundary: unlike bincode's serde adapter, it carries no collection length
-//! that can claim an allocation larger than the input itself, and serde_json
-//! bounds recursive nesting. The table is also keyed by source content hash
-//! *and* [`CPG_BUILDER_SIGNATURE`], so a source, builder, grammar, or wire-format
-//! change causes a cache miss rather than interpreting stale bytes.
+//! parsing the canonical JSON payload. Property values embed libcpg's bounded,
+//! versioned `CPV1` byte form, whose node and edge tapes are flat and validated
+//! before the graph is reconstructed. The table is also keyed by source content
+//! hash *and* [`CPG_BUILDER_SIGNATURE`], so a source, builder, grammar, or
+//! wire-format change causes a cache miss rather than interpreting stale bytes.
 //!
 //! A deserialize failure is treated by [`crate::cpg::CpgService`] as a cache
 //! *miss* (rebuild), so a corrupt or format-shifted blob degrades gracefully
@@ -29,11 +28,11 @@ use libcpg::{
 use rmcp::ErrorData as McpError;
 use serde::{Deserialize, Serialize};
 
-/// Prefix for the first pgmcp-owned CPG cache wire format.
+/// Prefix for the current pgmcp-owned CPG cache wire format.
 ///
 /// Keeping framing outside the payload lets the decoder reject old whole-graph
 /// bincode blobs and arbitrary input before invoking serde_json.
-const CPG_CACHE_WIRE_PREFIX: &[u8] = b"PGMCP-CPG\0\x01";
+const CPG_CACHE_WIRE_PREFIX: &[u8] = b"PGMCP-CPG\0\x02";
 
 /// Maximum encoded CPG cache blob accepted or produced (256 MiB).
 ///
@@ -58,8 +57,7 @@ const MAX_CPG_CACHE_BLOB_BYTES: usize = 256 * 1024 * 1024;
 /// build-on-demand trade, unchanged). The value is descriptive on purpose — an
 /// operator reading `cpg_cache` should be able to tell what produced a row —
 /// following the `pgmcp-pattern-embedding-v6` / `pgmcp-topics-v3` idiom.
-pub const CPG_BUILDER_SIGNATURE: &str =
-    "libcpg-0.1.1+petgraph-0.7+cache-wire-v1+ts-0.26.11+lang-all+resolved-calls-dfg-v3";
+pub const CPG_BUILDER_SIGNATURE: &str = "libcpg-0.1.1+petgraph-0.7+cache-wire-v2+property-cpv1+ts-0.26.11+lang-all+resolved-calls-dfg-v3";
 
 /// True when a cached row may be served: it must have been built from the same
 /// source **and** by the current builder.
@@ -73,7 +71,7 @@ pub fn is_cache_fresh(row_sha: &str, row_sig: Option<&str>, want_sha: &str) -> b
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CpgCacheWireV1 {
+struct CpgCacheWireV2 {
     language: Language,
     source_path: Option<String>,
     source_code: Option<String>,
@@ -94,40 +92,19 @@ struct CachedNode {
     text: Option<String>,
     message_kind: Option<MsgKind>,
     lock_kind: Option<LockKind>,
-    properties: Vec<(PropertyKey, CachedPropertyValue)>,
+    properties: Vec<(PropertyKey, PropertyValue)>,
     children: Vec<NodeId>,
     parent: Option<NodeId>,
-}
-
-/// Flat post-order arena for libcpg's recursively nested [`PropertyValue`].
-///
-/// Child indices always precede their parent and the root is the final node.
-/// Both conversion directions therefore use heap worklists instead of native
-/// recursion, following the explicit pushdown-machine discipline used by
-/// f1r3node-rust's stack-safe bincode codecs.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CachedPropertyValue {
-    root: u32,
-    nodes: Vec<CachedPropertyValueNode>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-enum CachedPropertyValueNode {
-    String(String),
-    Int(i64),
-    Uint(u64),
-    Bool(bool),
-    FloatBits(u64),
-    List(Vec<u32>),
-    Null,
 }
 
 impl CachedNode {
     fn from_node(node: &CpgNode) -> Result<Self, String> {
         let mut properties = Vec::with_capacity(node.properties.len());
         for (key, value) in &node.properties {
-            properties.push((key.clone(), CachedPropertyValue::from_value(value)?));
+            value
+                .validate_with_limits(Default::default())
+                .map_err(|error| error.to_string())?;
+            properties.push((key.clone(), value.clone()));
         }
         properties.sort_by(|(left, _), (right, _)| {
             property_key_sort_key(left).cmp(&property_key_sort_key(right))
@@ -176,7 +153,10 @@ impl CachedNode {
 
         let mut properties = Vec::with_capacity(self.properties.len());
         for (key, value) in self.properties {
-            properties.push((key, value.into_value()?));
+            value
+                .validate_with_limits(Default::default())
+                .map_err(|error| error.to_string())?;
+            properties.push((key, value));
         }
 
         let mut node = CpgNode::new(self.id, kind, self.range);
@@ -187,146 +167,6 @@ impl CachedNode {
         node.children = self.children.into_iter().collect();
         node.parent = self.parent;
         Ok(node)
-    }
-}
-
-impl CachedPropertyValue {
-    fn from_value(root: &PropertyValue) -> Result<Self, String> {
-        enum Op<'a> {
-            Visit(&'a PropertyValue),
-            FinishList(usize),
-        }
-
-        let mut ops = vec![Op::Visit(root)];
-        let mut completed = Vec::<u32>::new();
-        let mut nodes = Vec::new();
-
-        while let Some(op) = ops.pop() {
-            let node = match op {
-                Op::Visit(PropertyValue::List(children)) => {
-                    ops.push(Op::FinishList(children.len()));
-                    ops.extend(children.iter().rev().map(Op::Visit));
-                    continue;
-                }
-                Op::FinishList(child_count) => {
-                    let first = completed.len().checked_sub(child_count).ok_or_else(|| {
-                        "property-value PDA completed fewer children than requested".to_owned()
-                    })?;
-                    CachedPropertyValueNode::List(completed.split_off(first))
-                }
-                Op::Visit(PropertyValue::String(value)) => {
-                    CachedPropertyValueNode::String(value.to_string())
-                }
-                Op::Visit(PropertyValue::Int(value)) => CachedPropertyValueNode::Int(*value),
-                Op::Visit(PropertyValue::Uint(value)) => CachedPropertyValueNode::Uint(*value),
-                Op::Visit(PropertyValue::Bool(value)) => CachedPropertyValueNode::Bool(*value),
-                Op::Visit(PropertyValue::Float(value)) => {
-                    CachedPropertyValueNode::FloatBits(value.to_bits())
-                }
-                Op::Visit(PropertyValue::Null) => CachedPropertyValueNode::Null,
-            };
-
-            let index = u32::try_from(nodes.len())
-                .map_err(|_| "property-value arena exceeds u32::MAX nodes".to_owned())?;
-            nodes.push(node);
-            completed.push(index);
-        }
-
-        if completed.len() != 1 {
-            return Err(format!(
-                "property-value PDA finished with {} roots instead of one",
-                completed.len()
-            ));
-        }
-        Ok(Self {
-            root: completed[0],
-            nodes,
-        })
-    }
-
-    fn into_value(self) -> Result<PropertyValue, String> {
-        self.validate()?;
-        let mut values = Vec::<Option<PropertyValue>>::with_capacity(self.nodes.len());
-        for node in self.nodes {
-            let value = match node {
-                CachedPropertyValueNode::String(value) => PropertyValue::String(value.into()),
-                CachedPropertyValueNode::Int(value) => PropertyValue::Int(value),
-                CachedPropertyValueNode::Uint(value) => PropertyValue::Uint(value),
-                CachedPropertyValueNode::Bool(value) => PropertyValue::Bool(value),
-                CachedPropertyValueNode::FloatBits(bits) => {
-                    PropertyValue::Float(f64::from_bits(bits))
-                }
-                CachedPropertyValueNode::List(children) => {
-                    let mut list = Vec::with_capacity(children.len());
-                    for child in children {
-                        let value = values
-                            .get_mut(child as usize)
-                            .and_then(Option::take)
-                            .ok_or_else(|| {
-                                format!("property-value child index {child} was already consumed")
-                            })?;
-                        list.push(value);
-                    }
-                    PropertyValue::List(list)
-                }
-                CachedPropertyValueNode::Null => PropertyValue::Null,
-            };
-            values.push(Some(value));
-        }
-
-        values
-            .get_mut(self.root as usize)
-            .and_then(Option::take)
-            .ok_or_else(|| "property-value root was not reconstructed".to_owned())
-    }
-
-    fn validate(&self) -> Result<(), String> {
-        let expected_root = self
-            .nodes
-            .len()
-            .checked_sub(1)
-            .ok_or_else(|| "property-value arena is empty".to_owned())?;
-        if self.root as usize != expected_root {
-            return Err(format!(
-                "property-value root {} is not the final post-order node {}",
-                self.root, expected_root
-            ));
-        }
-
-        let mut parents = vec![0u8; self.nodes.len()];
-        for (parent, node) in self.nodes.iter().enumerate() {
-            let CachedPropertyValueNode::List(children) = node else {
-                continue;
-            };
-            let mut previous = None;
-            for &child in children {
-                let child = child as usize;
-                if child >= parent {
-                    return Err(format!(
-                        "property-value child {child} does not precede parent {parent}"
-                    ));
-                }
-                if previous.is_some_and(|previous| child <= previous) {
-                    return Err(format!(
-                        "property-value children of node {parent} are not strictly ordered"
-                    ));
-                }
-                previous = Some(child);
-                parents[child] = parents[child]
-                    .checked_add(1)
-                    .ok_or_else(|| format!("property-value child {child} has too many parents"))?;
-            }
-        }
-
-        for (index, parent_count) in parents.into_iter().enumerate() {
-            let expected = u8::from(index != expected_root);
-            if parent_count != expected {
-                return Err(format!(
-                    "property-value node {index} has {parent_count} parents; expected {expected}"
-                ));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -343,7 +183,7 @@ fn property_key_sort_key(key: &PropertyKey) -> (u8, &str) {
     }
 }
 
-impl CpgCacheWireV1 {
+impl CpgCacheWireV2 {
     fn from_cpg(cpg: &CodePropertyGraph) -> Result<Self, String> {
         let mut nodes: Vec<_> = cpg
             .nodes()
@@ -497,7 +337,7 @@ impl CachedNode {
         }
         for (_, value) in &self.properties {
             value
-                .validate()
+                .validate_with_limits(Default::default())
                 .map_err(|error| format!("node {}: {error}", self.id.as_u32()))?;
         }
 
@@ -607,9 +447,9 @@ fn validate_blob_len(len: usize) -> Result<(), McpError> {
     Ok(())
 }
 
-/// Encodes a CPG in the canonical version-1 cache envelope.
+/// Encodes a CPG in the canonical version-2 cache envelope.
 pub fn serialize_cpg(cpg: &CodePropertyGraph) -> Result<Vec<u8>, McpError> {
-    let wire = CpgCacheWireV1::from_cpg(cpg)
+    let wire = CpgCacheWireV2::from_cpg(cpg)
         .map_err(|e| McpError::internal_error(format!("CPG serialize failed: {e}"), None))?;
     wire.validate()
         .map_err(|e| McpError::internal_error(format!("CPG serialize failed: {e}"), None))?;
@@ -627,13 +467,13 @@ pub fn serialize_cpg(cpg: &CodePropertyGraph) -> Result<Vec<u8>, McpError> {
     Ok(blob)
 }
 
-/// Decodes and validates a version-1 CPG cache envelope.
+/// Decodes and validates a version-2 CPG cache envelope.
 pub fn deserialize_cpg(bytes: &[u8]) -> Result<CodePropertyGraph, McpError> {
     validate_blob_len(bytes.len())?;
     let payload = bytes.strip_prefix(CPG_CACHE_WIRE_PREFIX).ok_or_else(|| {
         McpError::internal_error("CPG deserialize failed: unknown cache wire prefix", None)
     })?;
-    let wire: CpgCacheWireV1 = serde_json::from_slice(payload)
+    let wire: CpgCacheWireV2 = serde_json::from_slice(payload)
         .map_err(|e| McpError::internal_error(format!("CPG deserialize failed: {e}"), None))?;
     wire.into_cpg()
         .map_err(|e| McpError::internal_error(format!("CPG deserialize failed: {e}"), None))
@@ -643,13 +483,13 @@ pub fn deserialize_cpg(bytes: &[u8]) -> Result<CodePropertyGraph, McpError> {
 mod tests {
     use super::*;
     use crate::cpg::build::build_rust;
-    use libcpg::{CpgEdgeKind, EdgeId, LiteralKind};
+    use libcpg::{CpgEdgeKind, EdgeId, LiteralKind, PropertyValueKind};
     use proptest::prelude::*;
 
     fn assert_graph_identity(actual: &CodePropertyGraph, expected: &CodePropertyGraph) {
         assert_eq!(
-            CpgCacheWireV1::from_cpg(actual).expect("actual graph must be cacheable"),
-            CpgCacheWireV1::from_cpg(expected).expect("expected graph must be cacheable")
+            CpgCacheWireV2::from_cpg(actual).expect("actual graph must be cacheable"),
+            CpgCacheWireV2::from_cpg(expected).expect("expected graph must be cacheable")
         );
     }
 
@@ -659,7 +499,7 @@ mod tests {
             build_rust("fn g() { let a = 1; let b = a; h(b); }").expect("build should succeed");
         let blob = serialize_cpg(&cpg).expect("serialize should succeed");
         assert!(!blob.is_empty());
-        let payload = serde_json::to_vec(&CpgCacheWireV1::from_cpg(&cpg).expect("wire"))
+        let payload = serde_json::to_vec(&CpgCacheWireV2::from_cpg(&cpg).expect("wire"))
             .expect("JSON payload");
         assert_eq!(blob.len(), CPG_CACHE_WIRE_PREFIX.len() + payload.len());
 
@@ -745,32 +585,51 @@ mod tests {
     }
 
     #[test]
-    fn recursive_properties_use_a_flat_stack_safe_arena() {
-        let mut value = PropertyValue::Null;
-        for _ in 0..512 {
-            value = PropertyValue::List(vec![value]);
-        }
+    fn flat_properties_round_trip_at_depth_100k_on_a_small_stack() {
+        const DEPTH: usize = 100_000;
+        let handle = std::thread::Builder::new()
+            .name("pgmcp-property-cache-small-stack".into())
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut value = PropertyValue::Null;
+                for _ in 0..DEPTH {
+                    value = PropertyValue::List(vec![value]);
+                }
 
-        let mut cpg = CodePropertyGraph::new(Language::Rust);
-        let mut root = CpgNode::new(NodeId::new(0), CpgNodeKind::Root, SourceRange::default());
-        root.properties
-            .insert(PropertyKey::Custom("deep".into()), value);
-        cpg.add_node(root);
+                let mut cpg = CodePropertyGraph::new(Language::Rust);
+                let mut root =
+                    CpgNode::new(NodeId::new(0), CpgNodeKind::Root, SourceRange::default());
+                root.properties
+                    .insert(PropertyKey::Custom("deep".into()), value);
+                cpg.add_node(root);
 
-        let blob = serialize_cpg(&cpg).expect("deep property should encode iteratively");
-        let restored = deserialize_cpg(&blob).expect("deep property should decode iteratively");
-        let mut value = restored
-            .node(NodeId::new(0))
-            .and_then(|node| node.properties.get(&PropertyKey::Custom("deep".into())))
-            .expect("deep property");
-        let mut depth = 0;
-        while let PropertyValue::List(children) = value {
-            assert_eq!(children.len(), 1);
-            value = &children[0];
-            depth += 1;
-        }
-        assert_eq!(depth, 512);
-        assert!(matches!(value, PropertyValue::Null));
+                let blob = serialize_cpg(&cpg).expect("deep property should encode iteratively");
+                let restored =
+                    deserialize_cpg(&blob).expect("deep property should decode iteratively");
+                let value = restored
+                    .node(NodeId::new(0))
+                    .and_then(|node| node.properties.get(&PropertyKey::Custom("deep".into())))
+                    .expect("deep property");
+                let mut cursor = value.as_ref();
+                let mut depth = 0;
+                loop {
+                    match cursor.kind() {
+                        PropertyValueKind::List(children) => {
+                            assert_eq!(children.len(), 1);
+                            cursor = children.get(0).expect("unary child");
+                            depth += 1;
+                        }
+                        PropertyValueKind::Null => break,
+                        _ => panic!("deep property shape changed"),
+                    }
+                }
+                assert_eq!(depth, DEPTH);
+            })
+            .expect("spawn pgmcp property-cache small-stack test");
+
+        handle
+            .join()
+            .expect("pgmcp property cache remains stack-safe at depth 100k");
     }
 
     #[test]
@@ -813,20 +672,16 @@ mod tests {
         };
         assert_eq!(literal.to_bits(), literal_bits);
 
-        let PropertyValue::List(values) = node
+        let values = node
             .properties
             .get(&PropertyKey::Custom("floats".into()))
             .expect("float property")
-        else {
-            panic!("float property shape changed");
-        };
+            .as_list()
+            .expect("float property shape changed");
         assert_eq!(
             values
                 .iter()
-                .map(|value| match value {
-                    PropertyValue::Float(value) => value.to_bits(),
-                    _ => panic!("float property variant changed"),
-                })
+                .map(|value| value.as_float().expect("float property variant").to_bits())
                 .collect::<Vec<_>>(),
             property_bits
         );
@@ -851,8 +706,32 @@ mod tests {
     }
 
     #[test]
+    fn invalid_inner_property_version_is_rejected() {
+        let mut cpg = CodePropertyGraph::new(Language::Rust);
+        let mut root = CpgNode::new(NodeId::new(0), CpgNodeKind::Root, SourceRange::default());
+        root.properties
+            .insert(PropertyKey::Name, PropertyValue::Bool(true));
+        cpg.add_node(root);
+
+        let wire = CpgCacheWireV2::from_cpg(&cpg).expect("wire");
+        let mut payload = serde_json::to_value(wire).expect("JSON value");
+        let encoded_property = payload["nodes"][0]["properties"][0][1]
+            .as_array_mut()
+            .expect("PropertyValue serializes as CPV1 bytes");
+        assert_eq!(encoded_property[0], serde_json::json!(b'C'));
+        assert_eq!(encoded_property[1], serde_json::json!(b'P'));
+        assert_eq!(encoded_property[2], serde_json::json!(b'V'));
+        assert_eq!(encoded_property[3], serde_json::json!(1));
+        encoded_property[3] = serde_json::json!(2);
+
+        let mut blob = CPG_CACHE_WIRE_PREFIX.to_vec();
+        blob.extend_from_slice(&serde_json::to_vec(&payload).expect("mutated JSON payload"));
+        assert!(deserialize_cpg(&blob).is_err());
+    }
+
+    #[test]
     fn invalid_wire_invariants_are_rejected() {
-        let empty = CpgCacheWireV1 {
+        let empty = CpgCacheWireV2 {
             language: Language::Rust,
             source_path: None,
             source_code: None,
@@ -870,40 +749,12 @@ mod tests {
             SourceRange::default(),
         ))
         .expect("cache node");
-        let duplicate = CpgCacheWireV1 {
+        let duplicate = CpgCacheWireV2 {
             root: Some(NodeId::new(1)),
             nodes: vec![node.clone(), node],
             ..empty
         };
         assert!(duplicate.into_cpg().is_err());
-    }
-
-    #[test]
-    fn malformed_property_arenas_are_rejected() {
-        let empty = CachedPropertyValue {
-            root: 0,
-            nodes: Vec::new(),
-        };
-        assert!(empty.validate().is_err());
-
-        let forward_reference = CachedPropertyValue {
-            root: 1,
-            nodes: vec![
-                CachedPropertyValueNode::List(vec![1]),
-                CachedPropertyValueNode::Null,
-            ],
-        };
-        assert!(forward_reference.validate().is_err());
-
-        let shared_child = CachedPropertyValue {
-            root: 2,
-            nodes: vec![
-                CachedPropertyValueNode::Null,
-                CachedPropertyValueNode::List(vec![0]),
-                CachedPropertyValueNode::List(vec![0, 1]),
-            ],
-        };
-        assert!(shared_child.validate().is_err());
     }
 
     #[test]
@@ -917,7 +768,8 @@ mod tests {
         // An empty or placeholder signature would silently disable the guard.
         assert!(!CPG_BUILDER_SIGNATURE.is_empty());
         assert!(CPG_BUILDER_SIGNATURE.contains("libcpg"));
-        assert!(CPG_BUILDER_SIGNATURE.contains("cache-wire-v1"));
+        assert!(CPG_BUILDER_SIGNATURE.contains("cache-wire-v2"));
+        assert!(CPG_BUILDER_SIGNATURE.contains("property-cpv1"));
         assert!(CPG_BUILDER_SIGNATURE.contains("resolved-calls-dfg"));
     }
 
@@ -993,8 +845,8 @@ mod tests {
             let blob = serialize_cpg(&cpg).expect("generated graph should encode");
             let restored = deserialize_cpg(&blob).expect("generated graph should decode");
             prop_assert_eq!(
-                CpgCacheWireV1::from_cpg(&restored).expect("restored wire"),
-                CpgCacheWireV1::from_cpg(&cpg).expect("source wire")
+                CpgCacheWireV2::from_cpg(&restored).expect("restored wire"),
+                CpgCacheWireV2::from_cpg(&cpg).expect("source wire")
             );
             prop_assert_eq!(serialize_cpg(&restored).expect("canonical re-encode"), blob);
         }

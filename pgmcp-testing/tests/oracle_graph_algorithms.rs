@@ -643,7 +643,7 @@ fn martin_metrics_two_module_dependency() {
     add_import(&mut g, a_impl, b_trait);
     let cg = into_code_graph(g);
 
-    let mut metrics = compute_module_metrics(&cg, 1);
+    let mut metrics = compute_module_metrics(&cg, 1).expect("two-module projection is well formed");
     // Mark B/trait.rs as abstract (it's the trait definition).
     let mut abstractions = HashMap::new();
     abstractions.insert("A/impl.rs".to_string(), false);
@@ -728,7 +728,8 @@ fn martin_metrics_three_module_cycle() {
     add_import(&mut g, b, c);
     add_import(&mut g, c, a);
     let cg = into_code_graph(g);
-    let mut metrics = compute_module_metrics(&cg, 1);
+    let mut metrics =
+        compute_module_metrics(&cg, 1).expect("three-module projection is well formed");
     // No abstractions — every file is concrete.
     let abstractions: HashMap<String, bool> = HashMap::new();
     update_abstractness(&mut metrics, &abstractions);

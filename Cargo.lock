@@ -4286,6 +4286,7 @@ dependencies = [
  "dashmap",
  "dirs 6.0.0",
  "libc",
+ "libcpg",
  "libdictenstein",
  "liblevenshtein",
  "ndarray 0.16.1",

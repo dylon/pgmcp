@@ -20,6 +20,9 @@ autotests = false
 # testing is dev-only on the parent side.
 [dependencies]
 pgmcp = { path = ".." }
+# Direct type access for public CPG-cache integration fixtures. Cargo unifies
+# this with pgmcp's libcpg package; pgmcp retains ownership of the feature set.
+libcpg = { path = "/home/dylon/Workspace/f1r3fly.io/libcpg-ax-epic" }
 
 # Sibling-crate path deps used by Phase 3+ tests (integration plan
 # `~/.claude/plans/pgmcp-is-already-partially-glittery-graham.md`).
