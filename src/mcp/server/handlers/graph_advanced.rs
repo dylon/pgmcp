@@ -120,8 +120,9 @@ DO NOT USE: as a betweenness substitute — constraint measures redundancy, not 
     }
 
     #[tool(
-        description = "Motif / graphlet census (Milo et al. Science 2002, Pržulj GDD 2007). \
-USE WHEN: characterizing architecture-signature — high 030T = clean layering, high 030C = circular deps, high cliques = god-cluster."
+        description = "Deterministic libcpg census of all sixteen Davis–Leinhardt directed triads plus complete bidirected four-cliques and directed out-stars. Returns a complete result or an explicit node-budget error; it never silently omits graphlets. \
+USE WHEN: comparing bounded import-topology signatures or locating transitive, cyclic, and dense local structures. \
+DO NOT USE: as proof of architectural quality or as a replacement for circular_dependencies, which returns concrete cycle witnesses."
     )]
     async fn motif_census(
         &self,

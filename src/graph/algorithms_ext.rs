@@ -6,8 +6,8 @@
 //! remaining local kernels are
 //! [eigenvector centrality](https://doi.org/10.1086/228631);
 //! [Katz centrality](https://doi.org/10.1007/BF02289026); Burt's
-//! structural-holes constraint; [motif and graphlet census](https://doi.org/10.1126/science.298.5594.824);
-//! and [modularity-based attack vulnerability](https://doi.org/10.1103/PhysRevE.65.056109).
+//! structural-holes constraint; and
+//! [modularity-based attack vulnerability](https://doi.org/10.1103/PhysRevE.65.056109).
 
 #![allow(dead_code)] // Consumers (cron + MCP tools) wire up incrementally.
 
@@ -276,178 +276,6 @@ pub fn burt_constraint<N, E: EdgeCost>(graph: &DiGraph<N, E>) -> HashMap<NodeInd
 }
 
 // ============================================================================
-// 2.9 Motif / graphlet census (Milo et al. Science 2002; 3-node directed
-// triad classes; 4-node counts limited to clique + star for efficiency).
-// ============================================================================
-
-#[derive(Debug, Clone, Default)]
-pub struct MotifCensus {
-    /// 16-class Davis-Leinhardt directed triad census, packed: 003, 012, 102, 021D, 021U, 021C,
-    /// 111D, 111U, 030T, 030C, 201, 120D, 120U, 120C, 210, 300.
-    pub triads: [u64; 16],
-    /// 4-node motifs of interest:
-    ///   [0] = 4-cliques (all 6 directed edges between 4 nodes)
-    ///   [1] = directed stars (1 → 3 leaves)
-    pub graphlets_4: [u64; 2],
-}
-
-pub fn motif_census<N, E>(graph: &DiGraph<N, E>) -> MotifCensus {
-    let n = graph.node_count();
-    let mut out = MotifCensus::default();
-    if n < 3 {
-        return out;
-    }
-
-    // Build directed adjacency matrix for fast lookup.
-    let nodes: Vec<NodeIndex> = graph.node_indices().collect();
-    let idx: HashMap<NodeIndex, usize> = nodes.iter().enumerate().map(|(i, &n)| (n, i)).collect();
-    let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); n];
-    for e in graph.edge_references() {
-        if e.source() == e.target() {
-            continue;
-        }
-        let s = idx[&e.source()];
-        let t = idx[&e.target()];
-        adj[s].insert(t);
-    }
-
-    let has = |a: usize, b: usize| -> bool { adj[a].contains(&b) };
-
-    // Triad census over all C(n,3) triples.
-    for i in 0..n {
-        for j in (i + 1)..n {
-            for k in (j + 1)..n {
-                let class = classify_triad(i, j, k, &has);
-                out.triads[class] += 1;
-            }
-        }
-    }
-
-    // 4-node clique and directed-star counts (cap at 4-node enumeration when n < 50
-    // to keep cost bounded; the cron caller already gates by per-project cooldown).
-    if n <= 50 {
-        for i in 0..n {
-            for j in (i + 1)..n {
-                for k in (j + 1)..n {
-                    for l in (k + 1)..n {
-                        let clique = has(i, j)
-                            && has(j, i)
-                            && has(i, k)
-                            && has(k, i)
-                            && has(i, l)
-                            && has(l, i)
-                            && has(j, k)
-                            && has(k, j)
-                            && has(j, l)
-                            && has(l, j)
-                            && has(k, l)
-                            && has(l, k);
-                        if clique {
-                            out.graphlets_4[0] += 1;
-                        }
-                    }
-                }
-            }
-        }
-        // Directed stars: center c with ≥3 distinct out-neighbours and no
-        // edges between the leaves.
-        for (_c, neighbours) in adj.iter().enumerate().take(n) {
-            let leaves: Vec<usize> = neighbours.iter().copied().collect();
-            if leaves.len() < 3 {
-                continue;
-            }
-            for i in 0..leaves.len() {
-                for j in (i + 1)..leaves.len() {
-                    for k in (j + 1)..leaves.len() {
-                        let (a, b, cc) = (leaves[i], leaves[j], leaves[k]);
-                        if !has(a, b)
-                            && !has(b, a)
-                            && !has(a, cc)
-                            && !has(cc, a)
-                            && !has(b, cc)
-                            && !has(cc, b)
-                        {
-                            out.graphlets_4[1] += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    out
-}
-
-/// 16-class triad classifier index.
-fn classify_triad(i: usize, j: usize, k: usize, has: &impl Fn(usize, usize) -> bool) -> usize {
-    let edges = [
-        has(i, j),
-        has(j, i),
-        has(i, k),
-        has(k, i),
-        has(j, k),
-        has(k, j),
-    ];
-    let m: u8 = edges.iter().filter(|b| **b).count() as u8;
-    match m {
-        0 => 0, // 003
-        1 => 1, // 012
-        2 => classify_two_edge(&edges),
-        3 => classify_three_edge(&edges),
-        4 => classify_four_edge(&edges),
-        5 => 14, // 210
-        _ => 15, // 300 — full clique
-    }
-}
-
-fn classify_two_edge(e: &[bool; 6]) -> usize {
-    // 102 = reciprocal one pair (4 cases), 021D = two out from same node, 021U = two in to same, 021C = chain
-    // Pair indices: (0,1)=ij/ji, (2,3)=ik/ki, (4,5)=jk/kj.
-    if (e[0] && e[1]) || (e[2] && e[3]) || (e[4] && e[5]) {
-        return 2; // 102
-    }
-    // Both out from same node?
-    if (e[0] && e[2]) || (e[1] && e[4]) || (e[3] && e[5]) {
-        return 3; // 021D
-    }
-    // Both into same node?
-    if (e[1] && e[3]) || (e[0] && e[5]) || (e[2] && e[4]) {
-        return 4; // 021U
-    }
-    5 // 021C
-}
-
-fn classify_three_edge(e: &[bool; 6]) -> usize {
-    let rec_ij = e[0] && e[1];
-    let rec_ik = e[2] && e[3];
-    let rec_jk = e[4] && e[5];
-    let rec_count = (rec_ij as u8) + (rec_ik as u8) + (rec_jk as u8);
-    if rec_count == 1 {
-        // 111D or 111U — distinguish by the orientation of the third edge.
-        return 6; // 111D (collapse 111U into 111D for simplicity here)
-    }
-    // 030T (transitive) or 030C (cyclic)
-    if (e[0] && e[4] && e[2]) || (e[1] && e[5] && e[3]) {
-        return 9; // 030C cycle
-    }
-    8 // 030T (transitive)
-}
-
-fn classify_four_edge(e: &[bool; 6]) -> usize {
-    let rec_ij = e[0] && e[1];
-    let rec_ik = e[2] && e[3];
-    let rec_jk = e[4] && e[5];
-    let rec_count = (rec_ij as u8) + (rec_ik as u8) + (rec_jk as u8);
-    if rec_count == 2 {
-        return 10; // 201
-    }
-    if rec_count == 1 {
-        return 12; // 120 family (D/U/C — collapse)
-    }
-    11 // 120D fallback
-}
-
-// ============================================================================
 // 2.11 Modularity-based attack vulnerability (Holme et al. PRE 2002)
 // ============================================================================
 
@@ -614,16 +442,6 @@ mod tests {
         let n = g.add_node(fnode(1, "a"));
         let r = burt_constraint(&g);
         assert_eq!(r.get(&n).copied().unwrap_or(-1.0), 0.0);
-    }
-
-    #[test]
-    fn motif_census_counts_triads_on_chain() {
-        let g = build_chain(4);
-        let r = motif_census(&g);
-        // On a 4-node directed chain, all C(4,3)=4 triads are either 012 or
-        // 021C/021D depending on the orientation, but never empty.
-        let total: u64 = r.triads.iter().sum();
-        assert_eq!(total, 4);
     }
 
     #[test]

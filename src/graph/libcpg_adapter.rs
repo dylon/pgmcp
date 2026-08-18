@@ -11,10 +11,14 @@ use libcpg::{
     AnalysisError, CentralityBudget, CentralityKind, CentralityScores,
     CommunityAssignment as LibcpgCommunityAssignment, CommunityKind, CycleSet as LibcpgCycleSet,
     EdgeCentralityScores, IterationOptions, KTrussDecomposition as LibcpgKTrussDecomposition,
-    KatzOptions, NodeId, Spectral as LibcpgSpectral, SpectralOptions,
+    KatzOptions, MotifCensus as LibcpgMotifCensus, NodeId, Spectral as LibcpgSpectral,
+    SpectralOptions,
     analysis::{GraphProjection, ProjectionKind},
 };
-pub use libcpg::{BetweennessOptions, CycleOptions, LouvainOptions, PageRankOptions};
+pub use libcpg::{
+    BetweennessOptions, CycleOptions, LouvainOptions, MAX_GRAPHLET_NODES, MAX_TRIAD_NODES,
+    MotifOptions, PageRankOptions, TRIAD_NAMES,
+};
 use petgraph::{
     graph::{DiGraph, NodeIndex},
     visit::EdgeRef,
@@ -419,6 +423,58 @@ pub enum CycleEnumerationError {
     InvalidTruncationEnvelope {
         /// Stable diagnostic for the violated envelope invariant.
         reason: &'static str,
+    },
+}
+
+/// Complete libcpg motif census over pgmcp's directed projection.
+///
+/// Triad indices use [`TRIAD_NAMES`]. Four-node index zero is the complete
+/// bidirected clique count; index one is the directed out-star count.
+pub type ProjectedMotifCensus = LibcpgMotifCensus;
+
+/// Failure at the checked petgraph-to-libcpg motif-census boundary.
+#[derive(Debug, Error)]
+pub enum MotifCensusError {
+    /// Libcpg rejected the projection or an effective vertex budget.
+    #[error("libcpg motif census failed: {source}")]
+    Analysis {
+        /// Structured libcpg failure.
+        #[source]
+        source: AnalysisError,
+    },
+    /// The returned triads do not classify every projected vertex triple.
+    #[error("libcpg motif census returned {actual} triads for {nodes} nodes; expected {expected}")]
+    InvalidTriadTotal {
+        /// Number of projected nodes.
+        nodes: usize,
+        /// Binomial coefficient choosing three projected nodes.
+        expected: u64,
+        /// Sum of the sixteen returned class counts.
+        actual: u64,
+    },
+    /// More complete bidirected cliques were returned than vertex quadruples.
+    #[error(
+        "libcpg motif census returned {actual} four-cliques for {nodes} nodes; maximum is {maximum}"
+    )]
+    InvalidCliqueCount {
+        /// Number of projected nodes.
+        nodes: usize,
+        /// Number of returned complete bidirected cliques.
+        actual: u64,
+        /// Number of projected vertex quadruples.
+        maximum: u64,
+    },
+    /// More out-star embeddings were returned than possible centered quadruples.
+    #[error(
+        "libcpg motif census returned {actual} out-stars for {nodes} nodes; maximum is {maximum}"
+    )]
+    InvalidOutStarCount {
+        /// Number of projected nodes.
+        nodes: usize,
+        /// Number of returned out-star embeddings.
+        actual: u64,
+        /// Projected vertex quadruples, each admitting at most one center.
+        maximum: u64,
     },
 }
 
@@ -1094,6 +1150,76 @@ pub fn cyclic_component_count<N, E>(graph: &DiGraph<N, E>) -> usize {
     libcpg::projection_sccs(&projection)
         .cyclic_components()
         .count()
+}
+
+/// Computes the complete directed motif census with libcpg.
+///
+/// Directions are preserved while edge weights, parallel-edge multiplicity,
+/// and self-loops are analytically inert. Libcpg checks both effective vertex
+/// ceilings before allocating adjacency rows or beginning combinatorial work;
+/// success therefore never means a silently partial census. This adapter also
+/// checks the triad conservation law and upper bounds for both four-node
+/// graphlets before exposing the result to pgmcp.
+///
+/// Projection, dense-bit adjacency construction, and enumeration are all
+/// iterative. Graph depth therefore does not consume the native call stack.
+pub fn motif_census<N, E>(
+    graph: &DiGraph<N, E>,
+    options: &MotifOptions,
+) -> Result<ProjectedMotifCensus, MotifCensusError> {
+    let (projection, _) = to_projection(graph, |_| 1.0);
+    let census = libcpg::motif_census(&projection, options)
+        .map_err(|source| MotifCensusError::Analysis { source })?;
+    validate_motif_census(&census, graph.node_count())?;
+    Ok(census)
+}
+
+fn validate_motif_census(
+    census: &LibcpgMotifCensus,
+    node_count: usize,
+) -> Result<(), MotifCensusError> {
+    let expected_triads = binomial(node_count, 3);
+    let actual_triads = census.triads.iter().sum();
+    if actual_triads != expected_triads {
+        return Err(MotifCensusError::InvalidTriadTotal {
+            nodes: node_count,
+            expected: expected_triads,
+            actual: actual_triads,
+        });
+    }
+
+    let quadruples = binomial(node_count, 4);
+    if census.graphlets_4[0] > quadruples {
+        return Err(MotifCensusError::InvalidCliqueCount {
+            nodes: node_count,
+            actual: census.graphlets_4[0],
+            maximum: quadruples,
+        });
+    }
+    let maximum_out_stars = quadruples;
+    if census.graphlets_4[1] > maximum_out_stars {
+        return Err(MotifCensusError::InvalidOutStarCount {
+            nodes: node_count,
+            actual: census.graphlets_4[1],
+            maximum: maximum_out_stars,
+        });
+    }
+    Ok(())
+}
+
+fn binomial(n: usize, k: usize) -> u64 {
+    if n < k {
+        return 0;
+    }
+    let mut value = 1_u64;
+    for divisor in 1..=k {
+        let factor = n - k + divisor;
+        value = value
+            .checked_mul(factor as u64)
+            .expect("libcpg motif hard ceilings keep binomial coefficients in u64")
+            / divisor as u64;
+    }
+    value
 }
 
 fn remap_cycle_set(
@@ -2589,6 +2715,167 @@ mod tests {
     }
 
     #[test]
+    fn motif_adapter_preserves_all_sixteen_directed_triad_classes() {
+        const FIXTURES: [(&str, &[(usize, usize)]); 16] = [
+            ("003", &[]),
+            ("012", &[(0, 1)]),
+            ("102", &[(0, 1), (1, 0)]),
+            ("021D", &[(0, 1), (0, 2)]),
+            ("021U", &[(1, 0), (2, 0)]),
+            ("021C", &[(1, 0), (0, 2)]),
+            ("111D", &[(0, 1), (1, 0), (2, 0)]),
+            ("111U", &[(0, 1), (1, 0), (0, 2)]),
+            ("030T", &[(0, 1), (0, 2), (1, 2)]),
+            ("030C", &[(0, 1), (1, 2), (2, 0)]),
+            ("201", &[(0, 1), (1, 0), (0, 2), (2, 0)]),
+            ("120D", &[(1, 0), (0, 2), (2, 0), (1, 2)]),
+            ("120U", &[(0, 1), (1, 0), (0, 2), (1, 2)]),
+            ("120C", &[(0, 1), (1, 0), (2, 0), (1, 2)]),
+            ("210", &[(0, 1), (1, 0), (0, 2), (2, 0), (1, 2)]),
+            ("300", &[(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)]),
+        ];
+
+        assert_eq!(
+            TRIAD_NAMES.map(str::to_owned),
+            FIXTURES.map(|item| item.0.to_owned())
+        );
+        for (expected_class, (name, edges)) in FIXTURES.iter().enumerate() {
+            let mut graph = DiGraph::<(), ()>::new();
+            let nodes: Vec<_> = (0..3).map(|_| graph.add_node(())).collect();
+            for &(source, target) in *edges {
+                graph.add_edge(nodes[source], nodes[target], ());
+            }
+            let result = motif_census(&graph, &MotifOptions::default())
+                .expect("three-node fixture fits both motif budgets");
+            let mut expected = [0; 16];
+            expected[expected_class] = 1;
+            assert_eq!(result.triads, expected, "fixture {name}");
+            assert_eq!(result.graphlets_4, [0, 0], "fixture {name}");
+        }
+    }
+
+    #[test]
+    fn motif_adapter_counts_graphlets_and_ignores_loops_and_multiplicity() {
+        let mut graph = DiGraph::<(), i32>::new();
+        let nodes: Vec<_> = (0..8).map(|_| graph.add_node(())).collect();
+        for source in 0..4 {
+            for target in 0..4 {
+                if source != target {
+                    graph.add_edge(nodes[source], nodes[target], 1);
+                }
+            }
+        }
+        for leaf in 5..8 {
+            graph.add_edge(nodes[4], nodes[leaf], 1);
+        }
+        graph.add_edge(nodes[4], nodes[4], 7);
+        graph.add_edge(nodes[4], nodes[5], 9);
+
+        let result = motif_census(&graph, &MotifOptions::default())
+            .expect("eight-node fixture fits both motif budgets");
+        assert_eq!(result.triads.iter().sum::<u64>(), 56);
+        assert_eq!(result.graphlets_4, [1, 1]);
+    }
+
+    #[test]
+    fn motif_adapter_fails_closed_on_budgets_and_malformed_result_totals() {
+        let mut graph = DiGraph::<(), ()>::new();
+        for _ in 0..4 {
+            graph.add_node(());
+        }
+        assert!(matches!(
+            motif_census(
+                &graph,
+                &MotifOptions {
+                    max_nodes_triads: 3,
+                    max_nodes_graphlets: libcpg::MAX_GRAPHLET_NODES,
+                },
+            ),
+            Err(MotifCensusError::Analysis {
+                source: AnalysisError::BudgetExceeded {
+                    analysis: "motif_census",
+                    unit: "triad nodes",
+                    needed: 4,
+                    cap: 3,
+                },
+            })
+        ));
+
+        assert!(matches!(
+            validate_motif_census(
+                &LibcpgMotifCensus {
+                    triads: [0; 16],
+                    graphlets_4: [0, 0],
+                },
+                3,
+            ),
+            Err(MotifCensusError::InvalidTriadTotal {
+                nodes: 3,
+                expected: 1,
+                actual: 0,
+            })
+        ));
+        let valid_triads = {
+            let mut counts = [0; 16];
+            counts[0] = 4;
+            counts
+        };
+        assert!(matches!(
+            validate_motif_census(
+                &LibcpgMotifCensus {
+                    triads: valid_triads,
+                    graphlets_4: [2, 0],
+                },
+                4,
+            ),
+            Err(MotifCensusError::InvalidCliqueCount {
+                nodes: 4,
+                actual: 2,
+                maximum: 1,
+            })
+        ));
+        assert!(matches!(
+            validate_motif_census(
+                &LibcpgMotifCensus {
+                    triads: valid_triads,
+                    graphlets_4: [0, 2],
+                },
+                4,
+            ),
+            Err(MotifCensusError::InvalidOutStarCount {
+                nodes: 4,
+                actual: 2,
+                maximum: 1,
+            })
+        ));
+    }
+
+    #[test]
+    fn motif_adapter_is_stack_safe_at_the_complete_census_ceiling() {
+        std::thread::Builder::new()
+            .name("bounded-libcpg-motif-adapter".into())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let mut graph = DiGraph::<(), ()>::new();
+                let nodes: Vec<_> = (0..libcpg::MAX_GRAPHLET_NODES)
+                    .map(|_| graph.add_node(()))
+                    .collect();
+                for edge in nodes.windows(2) {
+                    graph.add_edge(edge[0], edge[1], ());
+                }
+                let result = motif_census(&graph, &MotifOptions::default())
+                    .expect("ceiling-sized path is enumerated with heap-backed state");
+                assert_eq!(
+                    result.triads.iter().sum::<u64>(),
+                    binomial(libcpg::MAX_GRAPHLET_NODES, 3),
+                );
+            })
+            .expect("small-stack motif test thread")
+            .join()
+            .expect("adapter and libcpg motif enumeration remain stack safe");
+    }
+
+    #[test]
     fn distance_score_remapping_rejects_misalignment_unknowns_and_duplicates() {
         let back_map = [NodeIndex::new(8), NodeIndex::new(3)];
         assert!(matches!(
@@ -3346,6 +3633,51 @@ mod tests {
                         .map(|cycle| cycle.iter().map(|node| node.index()).collect::<Vec<_>>()),
                 ))
                 .expect("deterministic cycle projection tuple is serializable")
+            };
+            prop_assert_eq!(bytes(&first), bytes(&repeated));
+            prop_assert_eq!(bytes(&first), bytes(&permuted));
+        }
+
+        #[test]
+        fn motif_adapter_matches_libcpg_and_is_permutation_invariant_and_byte_stable(
+            node_count in 0usize..=8,
+            edge_specs in vec((0usize..8, 0usize..8), 0..64),
+        ) {
+            let edges = edge_specs
+                .into_iter()
+                .filter(|&(source, target)| source < node_count && target < node_count)
+                .collect::<Vec<_>>();
+            let build = |ordered: &[(usize, usize)]| {
+                let mut graph = DiGraph::<(), ()>::new();
+                let nodes: Vec<_> = (0..node_count).map(|_| graph.add_node(())).collect();
+                for &(source, target) in ordered {
+                    graph.add_edge(nodes[source], nodes[target], ());
+                }
+                graph
+            };
+            let forward = build(&edges);
+            let mut reversed_edges = edges.clone();
+            reversed_edges.reverse();
+            let reversed = build(&reversed_edges);
+
+            let first = motif_census(&forward, &MotifOptions::default())
+                .expect("generated graph fits both motif budgets");
+            let repeated = motif_census(&forward, &MotifOptions::default())
+                .expect("repeated generated graph remains bounded");
+            let permuted = motif_census(&reversed, &MotifOptions::default())
+                .expect("edge-order permutation remains bounded");
+            prop_assert_eq!(&first, &repeated);
+            prop_assert_eq!(&first, &permuted);
+            prop_assert_eq!(first.triads.iter().sum::<u64>(), binomial(node_count, 3));
+
+            let (projection, _) = to_projection(&forward, |_| 1.0);
+            let direct = libcpg::motif_census(&projection, &MotifOptions::default())
+                .expect("adapter projection is a valid direct libcpg input");
+            prop_assert_eq!(&first, &direct);
+
+            let bytes = |census: &ProjectedMotifCensus| {
+                serde_json::to_vec(&(census.triads, census.graphlets_4))
+                    .expect("fixed-array motif result is serializable")
             };
             prop_assert_eq!(bytes(&first), bytes(&repeated));
             prop_assert_eq!(bytes(&first), bytes(&permuted));

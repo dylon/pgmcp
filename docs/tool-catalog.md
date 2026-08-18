@@ -91,12 +91,15 @@ Discover semantic code patterns using Fuzzy C-Means clustering with c-TF-IDF key
 | `suggest_merges`      | Files covering overlapping topics that should be consolidated          |
 | `suggest_splits`      | Files spanning too many topics, with suggested split points            |
 
-### Dependency Graph Analysis (5 tools)
+### Dependency Graph Analysis (6 tools)
 
 Build and query the import dependency graph using PageRank, Louvain, and
 libcpg's deterministic graph kernels. The complete cycle contract, bounds,
 examples, and verification evidence are documented in
 [Circular Dependencies: Semantics, Architecture, and Verification](formal/circular-dependencies-traceability.md).
+The complete sixteen-class topology contract and intentional output
+re-baseline are documented in
+[Motif Census: Semantics, Re-baseline, and Verification](formal/motif-census-traceability.md).
 
 | Tool                     | Description                                                                |
 |--------------------------|----------------------------------------------------------------------------|
@@ -104,6 +107,7 @@ examples, and verification evidence are documented in
 | `centrality_analysis`    | Rank files by PageRank, betweenness centrality, or degree                  |
 | `community_detection`    | Louvain community detection vs. directory structure alignment              |
 | `circular_dependencies`  | Canonical bounded simple import cycles, including self-loops and explicit first-dropped truncation evidence |
+| `motif_census`           | Complete bounded sixteen-class directed-triad census plus selected four-node graphlets; oversized projects fail explicitly |
 | `change_impact_analysis` | Predict affected files from import graph + co-change + semantic similarity |
 
 ### Stack-safety and asymptotic analysis

@@ -148,6 +148,7 @@ mod oracle_hot_path_audit;
 mod oracle_hybrid_search_rrf;
 mod oracle_invariant_mining;
 mod oracle_memory_open_nodes;
+mod oracle_motif_census;
 mod oracle_multi_resolution_pagerank;
 mod oracle_ontology_build;
 mod oracle_ontology_digest;

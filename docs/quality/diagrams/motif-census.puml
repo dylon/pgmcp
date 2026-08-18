@@ -1,0 +1,57 @@
+@startuml
+left to right direction
+
+skinparam backgroundColor #ffffff
+skinparam shadowing false
+skinparam defaultFontName "Inter"
+skinparam ArrowColor #334155
+skinparam rectangle {
+  BorderColor #334155
+  FontColor #0f172a
+  RoundCorner 8
+}
+skinparam note {
+  BackgroundColor #f8fafc
+  BorderColor #64748b
+  FontColor #0f172a
+}
+
+title Complete directed motif census with fail-closed budgets
+
+rectangle "Project name" as Request #dbeafe
+rectangle "Exact project resolution\n0 or >1 matches reject" as Resolve #fee2e2
+rectangle "Project-local files + imports\nstable database-id order" as Database #dbeafe
+rectangle "pgmcp CodeGraph\npayloads retained" as CodeGraph #e0f2fe
+rectangle "Checked libcpg adapter\ndeterministic CSR projection" as Adapter #dcfce7
+rectangle "Validate limits before work\ntriads <= 512; graphlets <= 50" as Budgets #fef3c7
+rectangle "Heap-backed adjacency bits\nloops and multiplicity ignored" as Bits #dcfce7
+rectangle "Enumerate every triple\ncomplete 64-entry tricode table" as Triads #dcfce7
+rectangle "Enumerate every quadruple\nbidirected clique + out-star" as Graphlets #dcfce7
+rectangle "Checked result envelope\nconservation + graphlet bounds" as Envelope #fef3c7
+rectangle "motif_census response\n16 named counts + 2 graphlets" as Report #ede9fe
+rectangle "Typed MCP error\nno partial census" as Error #fee2e2
+
+Request --> Resolve
+Resolve --> Database : exactly one id
+Resolve --> Error : missing or ambiguous
+Database --> CodeGraph
+CodeGraph --> Adapter
+Adapter --> Budgets
+Budgets --> Error : either ceiling exceeded
+Budgets --> Bits : both ceilings satisfied
+Bits --> Triads
+Bits --> Graphlets
+Triads --> Envelope
+Graphlets --> Envelope
+Envelope --> Report
+
+note bottom of Triads
+  Every unordered triple contributes once:
+  <latex>\sum_{i=0}^{15} c_i = {n \choose 3}</latex>
+end note
+
+note bottom of Bits
+  Native-stack usage is independent of graph depth.
+  Dense rows and all enumeration state live on the heap.
+end note
+@enduml
