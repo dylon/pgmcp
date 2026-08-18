@@ -21,8 +21,6 @@ use syn::{
 
 #[path = "rust/helpers.rs"]
 mod helpers;
-#[path = "rust/dataflow.rs"]
-pub mod rust_dataflow;
 #[path = "rust/sync_ops.rs"]
 pub mod rust_sync_ops;
 #[path = "rust/type_mapper.rs"]
@@ -116,10 +114,6 @@ impl LanguageBackend for RustBackend {
         let mut v = ComplexityVisitor::default();
         v.visit_file(&file);
         v.into_metrics()
-    }
-
-    fn extract_dataflow(&self, content: &str) -> Vec<crate::parsing::dataflow::FunctionDataflow> {
-        rust_dataflow::extract(content)
     }
 
     fn extract_sync_ops(&self, content: &str) -> Vec<crate::parsing::sync_ops::FunctionSyncOps> {

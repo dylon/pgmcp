@@ -1,4 +1,3 @@
-use super::dataflow::FunctionDataflow;
 use super::function_metrics::FunctionMetrics;
 use super::symbols::{Import, Symbol, SymbolReference};
 
@@ -39,18 +38,6 @@ pub trait LanguageBackend: Send + Sync {
         Vec::new()
     }
 
-    /// Extract per-function intraprocedural data-flow facts (def-use edges +
-    /// taint source/sink/sanitizer tags) for the taint engine
-    /// (`crate::code_analysis::taint_dataflow`).
-    ///
-    /// Default returns `Vec::new()` so backends roll out incrementally (exactly
-    /// like `extract_function_metrics`); until a language's def-use pass lands,
-    /// `tool_taint_analysis` falls back to its regex co-occurrence heuristic for
-    /// that language. Rust ships first (richest AST via `syn`).
-    fn extract_dataflow(&self, _content: &str) -> Vec<FunctionDataflow> {
-        Vec::new()
-    }
-
     /// Extract the ordered intra-function synchronization skeleton (lock
     /// acquire/release, channel send/recv, spawn/await/select) for static
     /// deadlock + bottleneck analysis (`sync_ops`, migration `v21_sync_ops`).
@@ -58,7 +45,7 @@ pub trait LanguageBackend: Send + Sync {
     /// symbol-extraction cron keys to `file_symbols`.
     ///
     /// Default returns `Vec::new()` so backends roll out incrementally (exactly
-    /// like `extract_dataflow`); a language with no sync-op pass keeps only its
+    /// like `extract_function_metrics`); a language with no sync-op pass keeps only its
     /// coarse `symbol_effects` membership and the analyzers' regex fallback.
     /// Rust + Rholang ship in v1.
     fn extract_sync_ops(&self, _content: &str) -> Vec<super::sync_ops::FunctionSyncOps> {

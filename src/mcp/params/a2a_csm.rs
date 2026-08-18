@@ -62,7 +62,9 @@ pub struct ShotgunSurgeryParams {
 pub struct Lcom4Params {
     #[schemars(description = "Project name (required)")]
     pub project: String,
-    #[schemars(description = "Max containers (default: 30)")]
+    #[schemars(
+        description = "Max live-CPG nominal types with exact Hitz-Montazeri LCOM4 >= 2 (default: 30)"
+    )]
     pub limit: Option<i32>,
 }
 

@@ -1,21 +1,27 @@
-//! `tool_lcom4` — Hitz-Montazeri 1995 (corrected LCOM) per class/module
-//! (SOTA Phase 10.4). LCOM4 = number of connected components in the
-//! method-field-access graph.
+//! Exact Hitz–Montazeri LCOM4 over live libcpg method-field graphs.
 //!
-//! Approximation: per file, count distinct call-graph SCC-mate clusters of
-//! functions sharing common call targets. High LCOM4 = god-class candidate.
+//! A nominal type's method graph joins two methods when typed CPG evidence
+//! shows that they access a common owned field or a resolved internal call
+//! connects them. LCOM4 is the number of connected components in that graph.
+//! The tool reports only types with at least two methods and at least two
+//! components: review candidates whose behavior remains split after both
+//! field-access and method-call cohesion are considered.
 
-#![allow(unused_imports)]
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 
 use rmcp::ErrorData as McpError;
 use rmcp::model::CallToolResult;
 use serde_json::json;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::Ordering;
 
 use crate::context::SystemContext;
+use crate::cpg::live::LiveProject;
 use crate::mcp::server::Lcom4Params;
+use crate::mcp::tools::sema_helpers::effects::effect_counts;
 use crate::mcp::tools::sota_helpers::{json_result, pool_or_err, project_id_or_err};
+
+const DEFAULT_LCOM4_LIMIT: i32 = 30;
+const MAX_LCOM4_LIMIT: i32 = 500;
 
 pub async fn tool_lcom4(
     ctx: &SystemContext,
@@ -23,137 +29,42 @@ pub async fn tool_lcom4(
 ) -> Result<CallToolResult, McpError> {
     tracing::debug!(tool = "lcom4", "MCP tool invoked");
     ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
-    let project_id = project_id_or_err(ctx, &params.project).await?;
+    let project = params.project.trim();
+    let project_id = project_id_or_err(ctx, project).await?;
     let pool = pool_or_err(ctx)?;
-    let limit = params.limit.unwrap_or(30);
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_LCOM4_LIMIT)
+        .clamp(1, MAX_LCOM4_LIMIT) as usize;
 
-    // For each container (class/struct/trait/interface), collect the call
-    // targets of its functions and count connected components of those
-    // functions in the shared-target graph.
-    let rows: Vec<(i64, String, String, String)> =
-        sqlx::query_as::<_, (i64, String, String, String)>(
-            "SELECT fs.id, fs.name AS container, f.relative_path, COALESCE(child.target_raws, '')
-         FROM file_symbols fs
-         JOIN indexed_files f ON fs.file_id = f.id
-         JOIN LATERAL (
-            SELECT STRING_AGG(DISTINCT sr.target_raw, '|') AS target_raws,
-                   ARRAY_AGG(DISTINCT fs2.id) AS member_ids
-            FROM file_symbols fs2
-            LEFT JOIN symbol_references sr
-                ON sr.source_symbol_id = fs2.id AND sr.ref_kind = 'call'
-            WHERE fs2.parent_id = fs.id AND fs2.kind = 'function'
-         ) child ON TRUE
-         WHERE f.project_id = $1
-           AND fs.kind IN ('class','struct','trait','interface')",
-        )
-        .bind(project_id)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| McpError::internal_error(format!("LCOM4 query failed: {}", e), None))?;
+    let live = LiveProject::load(pool, project_id).await?;
+    let total_nodes = live.total_nodes;
+    let total_edges = live.total_edges;
+    let mut analysis = live.lcom4();
+    let matching_containers = analysis.containers.len();
+    analysis.containers.truncate(limit);
 
-    // For each container, compute number of components by partitioning member
-    // functions on shared call targets.
-    let mut findings: Vec<(String, String, u32, u32)> = Vec::new();
-    for (cid, container, path, _targets) in rows {
-        // Fetch members + their call targets.
-        let members: Vec<(i64, String, Vec<String>)> = sqlx::query_as::<_, (i64, String, Vec<String>)>(
-            "SELECT fs.id, fs.name,
-                    COALESCE(ARRAY_AGG(sr.target_raw) FILTER (WHERE sr.target_raw IS NOT NULL), '{}')::text[]
-             FROM file_symbols fs
-             LEFT JOIN symbol_references sr ON sr.source_symbol_id = fs.id AND sr.ref_kind = 'call'
-             WHERE fs.parent_id = $1 AND fs.kind = 'function'
-             GROUP BY fs.id, fs.name",
-        )
-        .bind(cid)
-        .fetch_all(pool)
+    let effect_breakdown = effect_counts(pool, project_id)
         .await
-        .map_err(|e| McpError::internal_error(format!("Member fetch failed: {}", e), None))?;
-        if members.len() < 2 {
-            continue;
-        }
-        // Build adjacency on shared target.
-        let mut adj: HashMap<i64, HashSet<i64>> = HashMap::new();
-        for (a_id, _, a_targets) in &members {
-            adj.entry(*a_id).or_default();
-            let a_set: HashSet<&str> = a_targets.iter().map(|s| s.as_str()).collect();
-            for (b_id, _, b_targets) in &members {
-                if a_id == b_id {
-                    continue;
-                }
-                if b_targets.iter().any(|t| a_set.contains(t.as_str())) {
-                    adj.entry(*a_id).or_default().insert(*b_id);
-                }
-            }
-        }
-        // Count components via BFS.
-        let mut visited: HashSet<i64> = HashSet::new();
-        let mut components: u32 = 0;
-        for (id, _, _) in &members {
-            if visited.contains(id) {
-                continue;
-            }
-            components += 1;
-            let mut q: VecDeque<i64> = VecDeque::new();
-            q.push_back(*id);
-            visited.insert(*id);
-            while let Some(v) = q.pop_front() {
-                if let Some(nbrs) = adj.get(&v) {
-                    for &nb in nbrs {
-                        if visited.insert(nb) {
-                            q.push_back(nb);
-                        }
-                    }
-                }
-            }
-        }
-        if components >= 2 {
-            findings.push((path, container, members.len() as u32, components));
-        }
-    }
-    findings.sort_by_key(|a| std::cmp::Reverse(a.3));
-    findings.truncate(limit.max(0) as usize);
-    let rows_json: Vec<_> = findings
-        .iter()
-        .map(|(p, c, n, lc)| {
-            json!({
-                "file": p,
-                "container": c,
-                "members": n,
-                "lcom4": lc,
-            })
-        })
-        .collect();
-    // Shadow-ASR channel (Phase D2b): per-effect symbol-count breakdown
-    // for the project. Universal enrichment — every tool benefits from
-    // surfacing the effect distribution alongside its primary output.
-    // Gracefully degrades to empty when the project lookup or
-    // shadow-ASR data isn't populated.
-    let effect_breakdown: Vec<serde_json::Value> = (async {
-        let Some(pool) = ctx.db().pool() else {
-            return Vec::new();
-        };
-        let project_id_opt: Option<i32> =
-            sqlx::query_scalar("SELECT id FROM projects WHERE name = $1")
-                .bind(&params.project)
-                .fetch_optional(pool)
-                .await
-                .unwrap_or(None);
-        match project_id_opt {
-            Some(pid) => crate::mcp::tools::sema_helpers::effects::effect_counts(pool, pid)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(eff, count)| serde_json::json!({ "effect": eff, "count": count }))
-                .collect(),
-            None => Vec::new(),
-        }
-    })
-    .await;
+        .map_err(|error| {
+            McpError::internal_error(format!("LCOM4 effect query failed: {error}"), None)
+        })?
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
 
     json_result(&json!({
+        "project": project,
+        "analysis": "hitz_montazeri_lcom4",
+        "evidence": "libcpg_typed_method_field_graph",
+        "limit": limit,
+        "analyzed_files": analysis.analyzed_files,
+        "analyzed_cpg_nodes": total_nodes,
+        "analyzed_cpg_edges": total_edges,
+        "unsupported_by_language": analysis.unsupported_by_language,
+        "matching_containers": matching_containers,
+        "containers_truncated": matching_containers > analysis.containers.len(),
+        "containers": analysis.containers,
         "effect_breakdown": effect_breakdown,
-        "project": params.project,
-        "containers": rows_json,
-        "guidance": "LCOM4 = connected-component count in the member-method shared-target graph. ≥2 indicates a class doing multiple unrelated things — god-class candidate."
+        "guidance": "LCOM4 is the exact connected-component count over owned methods. A typed field read/write joins methods that access the same field; a uniquely resolved internal call also joins its caller and callee. Values >=2 identify cohesion boundaries worth reviewing. This is live CPG evidence, not the former SQL shared-call-target approximation."
     }))
 }

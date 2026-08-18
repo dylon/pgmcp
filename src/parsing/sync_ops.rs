@@ -57,8 +57,7 @@ pub struct SyncOp {
 
 /// One function/contract's ordered synchronization skeleton. `function` +
 /// `start_line` are the join key to `file_symbols` (the same identity the
-/// metrics and dataflow passes use). Mirrors
-/// [`crate::parsing::dataflow::FunctionDataflow`].
+/// function-metrics pass uses).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FunctionSyncOps {
     pub function: String,

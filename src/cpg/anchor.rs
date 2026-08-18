@@ -225,31 +225,6 @@ pub fn find_criterion(
         .map(|n| n.id)
 }
 
-/// Joins a `file_symbols` row (`name`, `[start_line, end_line]`) to the enclosing
-/// `libcpg` `Function` node — the P7c interprocedural anchor (design §2.3).
-///
-/// `libcpg` records only byte offsets on parsed nodes (leaving `SourceRange`'s
-/// line fields `0`; see this module's header), so the function's 1-based start
-/// line is derived from its byte offset via the [`LineIndex`]. Among functions
-/// whose signature name equals `name`, the one whose derived start line is
-/// nearest `start_line` wins (exact when the parse and the index agree; the
-/// name-only fallback of design D5 when a same-named function is the only match).
-pub fn function_node(cpg: &Cpg, name: &str, start_line: u32, _end_line: u32) -> Option<NodeId> {
-    let mut best: Option<(NodeId, u64)> = None;
-    for f in cpg.graph.functions() {
-        if f.name() != Some(name) {
-            continue;
-        }
-        let (fl, _) = cpg.line_index.line_col(&cpg.source, f.range.start);
-        let dist = (fl as i64 - start_line as i64).unsigned_abs();
-        match best {
-            Some((_, best_dist)) if best_dist <= dist => {}
-            _ => best = Some((f.id, dist)),
-        }
-    }
-    best.map(|(id, _)| id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

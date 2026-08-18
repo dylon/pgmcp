@@ -34,6 +34,7 @@ pub mod anchor;
 pub mod build;
 pub mod cache;
 pub mod dataflow;
+pub mod live;
 pub mod pattern;
 pub mod slice;
 

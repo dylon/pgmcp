@@ -7,7 +7,7 @@
 //! - **WL structural clones** (Weisfeiler-Lehman, JMLR 2011): nodes with
 //!   identical refined neighborhood structure — call-graph shapes that repeat
 //!   despite renamed identifiers, complementing the text-level
-//!   `lsh_clone_detection`.
+//!   `lsh_clone_detection`'s exact Type-1–4 and embedding clone evidence.
 
 use std::sync::atomic::Ordering;
 
@@ -117,7 +117,7 @@ pub async fn tool_spectral_analysis(
             disconnected or near-bottlenecked; the Fiedler bisection (sign sides) is a natural balanced \
             module boundary to consider for a split. structural_clone_classes group nodes whose \
             Weisfeiler-Lehman neighborhood structure is identical — repeated call/import shapes even after \
-            renaming (extract a shared abstraction). Complements text-level `lsh_clone_detection` and the \
+            renaming (extract a shared abstraction). Complements syntax/PDG and embedding `lsh_clone_detection` evidence and the \
             min-cut in `graph_connectivity`."
     }))
 }

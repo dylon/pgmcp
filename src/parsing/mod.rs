@@ -25,7 +25,6 @@ pub mod c_cpp;
 pub mod clojure;
 pub mod complexity;
 pub mod coq;
-pub mod dataflow;
 pub mod extraction_signature;
 pub mod function_metrics;
 pub mod isabelle;

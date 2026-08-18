@@ -409,13 +409,12 @@ pub struct TaintAnalysisParams {
     #[schemars(description = "Max findings (default: 30)")]
     pub limit: Option<i32>,
     #[schemars(
-        description = "Analysis scope: \"file\" (within-file interproc, default) or \"project\" \
-            (whole-project IFDS across the resolved call graph, adding `cross_file_findings`)"
+        description = "Analysis scope: \"file\" (one bounded libcpg IFDS run per file, default) \
+            or \"project\" (one import-aware composed-program IFDS run)"
     )]
     pub scope: Option<String>,
     #[schemars(
-        description = "Min call-edge resolution confidence for the project spine (default 0.7); \
-            only consulted when scope=\"project\""
+        description = "Minimum end-to-end libcpg flow-evidence confidence in [0,1] (default: 0.5)"
     )]
     pub min_confidence: Option<f32>,
 }
@@ -450,6 +449,10 @@ pub struct InjectionCandidatesParams {
     pub kind: Option<String>,
     #[schemars(description = "Max matches (default: 50)")]
     pub limit: Option<i32>,
+    #[schemars(
+        description = "Minimum end-to-end libcpg flow-evidence confidence in [0,1] (default: 0.5)"
+    )]
+    pub min_confidence: Option<f32>,
 }
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct UnprotectedRoutesParams {
@@ -511,9 +514,11 @@ pub struct ApiStabilityParams {
 pub struct LshCloneDetectionParams {
     #[schemars(description = "Project name (required)")]
     pub project: String,
-    #[schemars(description = "Approximate-cosine threshold (default: 0.85)")]
+    #[schemars(
+        description = "Minimum exact cosine for embedding pairs and Type-3 multiset similarity for libcpg clone classes (default: 0.85; finite 0..=1)"
+    )]
     pub min_similarity: Option<f64>,
-    #[schemars(description = "Max pairs (default: 50)")]
+    #[schemars(description = "Max exact classes and embedding pairs per result (default: 50)")]
     pub limit: Option<i32>,
 }
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

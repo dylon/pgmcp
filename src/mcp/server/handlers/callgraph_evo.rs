@@ -73,7 +73,7 @@ impl McpServer {
         .await
     }
     #[tool(
-        description = "LCOM4 (Hitz-Montazeri 1995): per-container connected components in the member-method shared-target graph."
+        description = "Exact Hitz-Montazeri LCOM4 from live libcpg typed field-access and resolved internal-call evidence."
     )]
     async fn lcom4(
         &self,

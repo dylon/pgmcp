@@ -16,7 +16,7 @@ use rmcp::{ErrorData as McpError, RoleServer};
 #[rmcp::tool_router(router = router_ml_embedding, vis = "pub(crate)")]
 impl McpServer {
     #[tool(
-        description = "LSH clone detection on 384-d embeddings (Indyk-Motwani STOC 1998). SimHash + banded LSH gives O(1) candidate retrieval; rerank by exact cosine."
+        description = "Live libcpg Type-1–4 clone classes plus deterministic SimHash-LSH candidates reranked by exact embedding cosine."
     )]
     async fn lsh_clone_detection(
         &self,

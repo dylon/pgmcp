@@ -16,8 +16,7 @@ use rmcp::{ErrorData as McpError, RoleServer};
 #[rmcp::tool_router(router = router_security, vis = "pub(crate)")]
 impl McpServer {
     #[tool(
-        description = "Surface co-located taint sources (env/request/stdin) and sinks (exec/eval/SQL) per file. \
-Newsome-Song NDSS 2005 audit aid."
+        description = "Run bounded libcpg source-to-sink taint analysis over typed CPG data flow, resolved summaries, and optional import-aware project composition; returns witnesses plus completeness/cap evidence."
     )]
     async fn taint_analysis(
         &self,
@@ -92,7 +91,7 @@ Newsome-Song NDSS 2005 audit aid."
         .await
     }
     #[tool(
-        description = "SQL / shell injection candidates: string concatenation into exec/query calls."
+        description = "Filter import-aware libcpg taint witnesses to SQL, shell-command, and evaluation injection sinks with explicit completeness and resolution evidence."
     )]
     async fn injection_candidates(
         &self,
