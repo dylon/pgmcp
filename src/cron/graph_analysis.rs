@@ -25,7 +25,9 @@ use crate::graph::algorithms::ParallelBetweennessError;
 use crate::graph::builder::{FileMetaRow, GraphEdgeRow};
 use crate::graph::cargo_layout::CrateLayout;
 use crate::graph::import_extractor::{self, RawImport};
-use crate::graph::libcpg_adapter::{NodeCentralityError, betweenness_centrality, pagerank};
+use crate::graph::libcpg_adapter::{
+    NodeCentralityError, ProjectedGraphAnalysisError, betweenness_centrality, pagerank,
+};
 use crate::graph::metrics::{self, ModuleBucketer};
 use crate::graph::workspace_crate_map::WorkspaceCrateMap;
 use crate::stats::tracker::StatsTracker;
@@ -44,6 +46,8 @@ enum GraphAnalysisError {
     Database(#[from] sqlx::Error),
     #[error(transparent)]
     Centrality(#[from] NodeCentralityError),
+    #[error(transparent)]
+    StructuralAnalysis(#[from] ProjectedGraphAnalysisError),
     #[error(transparent)]
     ParallelBetweenness(#[from] ParallelBetweennessError),
     #[error("{analysis} did not converge within {iterations} iterations")]
@@ -406,7 +410,7 @@ async fn analyze_project(
         Some(l) if !l.is_empty() => ModuleBucketer::crate_aware(l, 2, 0),
         _ => ModuleBucketer::by_depth(2),
     };
-    let mut module_metrics = metrics::compute_module_metrics_with(&code_graph, &bucketer);
+    let mut module_metrics = metrics::compute_module_metrics_with(&code_graph, &bucketer)?;
 
     // Per-file abstractness from symbols (content-independent — survives the
     // content=NULL disk policy). A file is abstract iff it declares ≥1

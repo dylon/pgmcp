@@ -11,15 +11,15 @@
 //! (the per-language follow-up); WMC/CBO/RFC populate from existing data for any
 //! parsed language.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 
 use rmcp::ErrorData as McpError;
 use rmcp::model::CallToolResult;
 use serde_json::json;
 
-use crate::code_analysis::ck_metrics::dit_noc;
 use crate::context::SystemContext;
+use crate::graph::libcpg_adapter::hierarchy_metrics;
 use crate::mcp::server::CkMetricsParams;
 use crate::mcp::tools::sota_helpers::{json_result, pool_or_err, project_id_or_err};
 
@@ -54,19 +54,37 @@ pub async fn tool_ck_metrics(
         child_to_parents.entry(child).or_default().push(parent);
     }
     let class_ids: Vec<i64> = classes.iter().map(|c| c.symbol_id).collect();
-    let dn = dit_noc(&class_ids, &child_to_parents);
+    let mut hierarchy_nodes: BTreeSet<i64> = class_ids.iter().copied().collect();
+    let mut inheritance = Vec::new();
+    for (&child, parents) in &child_to_parents {
+        hierarchy_nodes.insert(child);
+        for &parent in parents {
+            hierarchy_nodes.insert(parent);
+            inheritance.push((child, parent));
+        }
+    }
+    let hierarchy_nodes = hierarchy_nodes.into_iter().collect::<Vec<_>>();
+    let dn = hierarchy_metrics(&hierarchy_nodes, &inheritance).map_err(|error| {
+        McpError::internal_error(
+            format!("libcpg CK hierarchy analysis failed: {error}"),
+            None,
+        )
+    })?;
 
     let mut rows: Vec<serde_json::Value> = classes
         .iter()
         .map(|c| {
-            let d = dn.get(&c.symbol_id).cloned().unwrap_or_default();
+            let (dit, noc) = dn
+                .get(&c.symbol_id)
+                .map(|metrics| (metrics.depth, metrics.direct_children))
+                .unwrap_or((0, 0));
             let rfc = c.method_count + c.distinct_callees;
             json!({
                 "class": c.name,
                 "file": c.relative_path,
                 "wmc": c.wmc,
-                "dit": d.dit,
-                "noc": d.noc,
+                "dit": dit,
+                "noc": noc,
                 "cbo": c.cbo,
                 "rfc": rfc,
                 "methods": c.method_count,

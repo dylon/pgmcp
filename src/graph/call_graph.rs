@@ -20,15 +20,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use libcpg::{AnalysisError, BetweennessOptions, PageRankOptions, analysis::k_core_decomposition};
+use libcpg::{BetweennessOptions, PageRankOptions};
 use petgraph::graph::{DiGraph, NodeIndex};
 use thiserror::Error;
 
 use crate::graph::algorithms::ParallelBetweennessError;
 use crate::graph::libcpg_adapter::{
     CommunityDetectionError, DistanceCentrality, DistanceCentralityError, NodeCentralityError,
-    ProjectedNodeCentrality, betweenness_centrality, distance_centrality, louvain_communities,
-    pagerank, to_projection,
+    ProjectedGraphAnalysisError, ProjectedNodeCentrality, betweenness_centrality,
+    distance_centrality, k_core_numbers, louvain_communities, pagerank,
+    strongly_connected_components,
 };
 use crate::graph::types::EdgeCost;
 use crate::work_pool::pool::WorkPool;
@@ -120,13 +121,9 @@ pub enum CallGraphError {
     /// The checked libcpg Louvain adapter rejected input or output.
     #[error(transparent)]
     CommunityDetection(#[from] CommunityDetectionError),
-    /// Libcpg rejected the call-graph projection for k-core decomposition.
-    #[error("libcpg k-core analysis failed: {source}")]
-    KCore {
-        /// Structured libcpg failure.
-        #[source]
-        source: AnalysisError,
-    },
+    /// A checked libcpg structural adapter rejected input or output.
+    #[error(transparent)]
+    StructuralAnalysis(#[from] ProjectedGraphAnalysisError),
     /// A graph analysis omitted one of the call graph's nodes.
     #[error("{analysis} omitted call-graph symbol {symbol_id}")]
     MissingScore {
@@ -247,8 +244,8 @@ impl CallGraph {
 
     /// Tarjan strongly-connected components. SCCs of size ≥ 2 indicate mutual
     /// recursion; single-node SCCs with a self-loop indicate direct recursion.
-    pub fn sccs(&self) -> Vec<Vec<NodeIndex>> {
-        petgraph::algo::tarjan_scc(&self.graph)
+    pub fn sccs(&self) -> Result<Vec<Vec<NodeIndex>>, CallGraphError> {
+        Ok(strongly_connected_components(&self.graph)?)
     }
 
     /// Number of nodes (functions) in the graph.
@@ -364,13 +361,7 @@ impl CallGraph {
     /// K-core coreness over the call graph, keyed by `symbol_id` — functions in
     /// the densely interconnected execution core (hard to remove/refactor).
     pub fn kcore(&self) -> Result<HashMap<i64, u32>, CallGraphError> {
-        let (projection, back_map) = to_projection(&self.graph, |_| 1.0);
-        let decomposition =
-            k_core_decomposition(&projection).map_err(|source| CallGraphError::KCore { source })?;
-        let scores = back_map
-            .into_iter()
-            .zip(decomposition.coreness)
-            .collect::<HashMap<_, _>>();
+        let scores = k_core_numbers(&self.graph)?;
         self.remap("k-core", &scores)
     }
 
@@ -502,7 +493,7 @@ mod tests {
             vec![node(1, "a"), node(2, "b")],
             vec![edge(1, Some(2)), edge(2, Some(1))],
         );
-        let sccs = g.sccs();
+        let sccs = g.sccs().expect("valid call-graph SCC projection");
         assert!(sccs.iter().any(|c| c.len() == 2));
     }
 
@@ -513,7 +504,7 @@ mod tests {
             vec![node(1, "a"), node(2, "b"), node(3, "c")],
             vec![edge(1, Some(2)), edge(2, Some(3))],
         );
-        let sccs = g.sccs();
+        let sccs = g.sccs().expect("valid call-graph SCC projection");
         // All SCCs are singletons.
         assert!(sccs.iter().all(|c| c.len() == 1));
         assert_eq!(sccs.len(), 3);

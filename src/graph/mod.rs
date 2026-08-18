@@ -1,9 +1,7 @@
 pub mod algorithms;
-pub mod algorithms_ext;
 pub mod builder;
 pub mod call_graph;
 pub mod cargo_layout;
-pub mod connectivity;
 pub mod import_extractor;
 pub mod info_theory;
 /// Shared, checked projection boundary for libcpg-backed graph analyses.

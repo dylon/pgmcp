@@ -11,6 +11,28 @@ use crate::context::SystemContext;
 use crate::mcp::server::*;
 use crate::mcp::tools::sota_helpers::{pool_or_err, project_id_or_err};
 
+fn reflexion_rules(rules: &crate::config::ArchitectureRules) -> libcpg::ReflexionRules {
+    libcpg::ReflexionRules {
+        layers: rules
+            .layers
+            .iter()
+            .map(|layer| libcpg::LayerSpec {
+                name: layer.name.as_str().into(),
+                prefixes: layer
+                    .paths
+                    .iter()
+                    .map(|path| path.as_str().into())
+                    .collect(),
+            })
+            .collect(),
+        allow: rules
+            .allow
+            .iter()
+            .map(|rule| (rule.from.as_str().into(), rule.to.as_str().into()))
+            .collect(),
+    }
+}
+
 pub async fn tool_architecture_violations(
     ctx: &SystemContext,
     params: ArchitectureViolationsParams,
@@ -161,7 +183,12 @@ pub async fn tool_architecture_violations(
     let code_graph = build_graph(&graph_edges, &metas);
 
     // Dependency cycles
-    let sccs = find_cycles(&code_graph.graph);
+    let sccs = find_cycles(&code_graph.graph).map_err(|error| {
+        McpError::internal_error(
+            format!("libcpg dependency-cycle analysis failed: {error}"),
+            None,
+        )
+    })?;
     for scc in &sccs {
         let files: Vec<&str> = scc
             .iter()
@@ -231,7 +258,9 @@ pub async fn tool_architecture_violations(
     }
 
     // 4. SDP violations: unstable module depends on more unstable module
-    let module_metrics = compute_module_metrics(&code_graph, 2);
+    let module_metrics = compute_module_metrics(&code_graph, 2).map_err(|error| {
+        McpError::internal_error(format!("libcpg Martin metrics failed: {error}"), None)
+    })?;
     let module_instability: std::collections::HashMap<&str, f64> = module_metrics
         .iter()
         .map(|m| (m.module_path.as_str(), m.instability))
@@ -320,13 +349,16 @@ pub async fn tool_architecture_violations(
             && let Some(po) = crate::config::ProjectOverride::load(std::path::Path::new(&root))
             && let Some(arch) = po.architecture
         {
-            let model = crate::code_analysis::reflexion::LayerModel::from_rules(&arch);
-            if !model.is_empty() {
-                let summary = model.summarize(db_edges.iter().filter_map(|e| {
-                    e.target_relative_path
-                        .as_deref()
-                        .map(|t| (e.source_relative_path.as_str(), t))
-                }));
+            let rules = reflexion_rules(&arch);
+            if !rules.is_empty() {
+                let summary = libcpg::reflexion(
+                    &rules,
+                    db_edges.iter().filter_map(|e| {
+                        e.target_relative_path
+                            .as_deref()
+                            .map(|target| (e.source_relative_path.as_str().into(), target.into()))
+                    }),
+                );
                 // Push divergences as layer_violation entries (capped so a badly
                 // mis-layered project can't flood the response).
                 const MAX_LAYER_VIOLATIONS: usize = 100;
@@ -344,7 +376,7 @@ pub async fn tool_architecture_violations(
                         "target_file": d.dst_path,
                     }));
                 }
-                let absences = model.absences(&summary.realized_pairs);
+                let absences = rules.absences(&summary.realized_pairs);
                 reflexion_json = serde_json::json!({
                     "convergences": summary.convergences,
                     "divergence_count": summary.divergences.len(),
@@ -468,4 +500,46 @@ pub async fn tool_architecture_violations(
     );
 
     Ok(CallToolResult::success(vec![Content::text(json)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AllowRule, LayerDef};
+
+    #[test]
+    fn architecture_config_maps_exactly_to_libcpg_reflexion_rules() {
+        let rules = crate::config::ArchitectureRules {
+            layers: vec![
+                LayerDef {
+                    name: "api".into(),
+                    paths: vec!["src/api/".into(), "src/mcp/".into()],
+                },
+                LayerDef {
+                    name: "data".into(),
+                    paths: vec!["src/db/".into()],
+                },
+            ],
+            allow: vec![AllowRule {
+                from: "api".into(),
+                to: "data".into(),
+            }],
+        };
+        let converted = reflexion_rules(&rules);
+        let summary = libcpg::reflexion(
+            &converted,
+            [
+                ("src/api/http.rs".into(), "src/db/query.rs".into()),
+                ("src/db/query.rs".into(), "src/api/http.rs".into()),
+                ("src/util.rs".into(), "src/db/query.rs".into()),
+            ],
+        );
+
+        assert_eq!(summary.convergences, 1);
+        assert_eq!(summary.divergences.len(), 1);
+        assert_eq!(summary.divergences[0].from_layer.as_ref(), "data");
+        assert_eq!(summary.divergences[0].to_layer.as_ref(), "api");
+        assert_eq!(summary.unlayered, 1);
+        assert!(converted.absences(&summary.realized_pairs).is_empty());
+    }
 }

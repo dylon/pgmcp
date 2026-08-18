@@ -1,8 +1,9 @@
 //! Remaining pgmcp-native graph algorithms.
 //!
-//! Deterministic multi-level Louvain, PageRank, and Brandes centrality are
-//! owned by libcpg and cross the checked adapter boundary. This module retains
-//! only pgmcp's WorkPool orchestration for source-parallel Brandes.
+//! Deterministic multi-level Louvain, PageRank, strongly connected components,
+//! degree calculation, and Brandes centrality are owned by libcpg and cross
+//! the checked adapter boundary. This module retains thin compatibility
+//! delegates plus pgmcp's WorkPool orchestration for source-parallel Brandes.
 
 // Kept as the source-compatible public path while the implementation and
 // ownership live entirely in `libcpg_adapter`/libcpg.
@@ -19,14 +20,15 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, bounded};
 use libcpg::{
     AnalysisError, BetweennessOptions, CentralityKind, CentralityScores, analysis::GraphProjection,
 };
-use petgraph::Direction;
-use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use thiserror::Error;
 
 use crate::graph::libcpg_adapter::{
-    NodeCentralityError, remap_betweenness_centrality, to_projection,
+    NodeCentralityError, ProjectedGraphAnalysisError, remap_betweenness_centrality,
+    strongly_connected_components, to_projection,
 };
+
+pub use crate::graph::libcpg_adapter::degrees as compute_degrees;
 
 const BRANDES_ANALYSIS: &str = "betweenness";
 const RESULT_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -255,21 +257,14 @@ fn receive_source_result(
     }
 }
 
-/// Find strongly connected components with more than one node (dependency cycles).
-pub fn find_cycles<N, E>(graph: &DiGraph<N, E>) -> Vec<Vec<NodeIndex>> {
-    let sccs = tarjan_scc(graph);
-    sccs.into_iter().filter(|scc| scc.len() > 1).collect()
-}
-
-/// Compute in-degree and out-degree for each node.
-pub fn compute_degrees<N, E>(graph: &DiGraph<N, E>) -> HashMap<NodeIndex, (usize, usize)> {
-    let mut degrees: HashMap<NodeIndex, (usize, usize)> = HashMap::new();
-    for node in graph.node_indices() {
-        let in_deg = graph.neighbors_directed(node, Direction::Incoming).count();
-        let out_deg = graph.neighbors_directed(node, Direction::Outgoing).count();
-        degrees.insert(node, (in_deg, out_deg));
-    }
-    degrees
+/// Finds multi-node dependency cycles through libcpg's iterative SCC engine.
+pub fn find_cycles<N, E>(
+    graph: &DiGraph<N, E>,
+) -> Result<Vec<Vec<NodeIndex>>, ProjectedGraphAnalysisError> {
+    Ok(strongly_connected_components(graph)?
+        .into_iter()
+        .filter(|component| component.len() > 1)
+        .collect())
 }
 
 #[cfg(test)]
@@ -281,6 +276,7 @@ mod tests {
     use crate::graph::{CodeGraph, EdgeType, EdgeWeight, FileNode};
     use crate::work_pool::pool::WorkPool;
     use libcpg::{BetweennessOptions, PageRankOptions};
+    use petgraph::{Direction, algo::tarjan_scc};
     use std::sync::atomic::AtomicBool;
 
     fn make_test_graph(n: usize) -> DiGraph<FileNode, EdgeWeight> {
@@ -479,7 +475,7 @@ mod tests {
         #[test]
         fn prop_find_cycles_returns_nontrivial_sccs(n in 1usize..30) {
             let graph = make_test_graph(n);
-            let cycles = find_cycles(&graph);
+            let cycles = find_cycles(&graph).expect("valid generated SCC projection");
             for scc in &cycles {
                 prop_assert!(scc.len() >= 2, "find_cycles returned singleton SCC");
             }
@@ -664,7 +660,7 @@ mod tests {
         assert_eq!(sccs.len(), 1);
         assert_eq!(sccs[0].len(), 1);
         // …but find_cycles filters it out (returns only scc.len() >= 2).
-        let cycles = find_cycles(&g);
+        let cycles = find_cycles(&g).expect("valid self-loop SCC projection");
         assert!(
             cycles.is_empty(),
             "self-loop must not be reported as a cycle"

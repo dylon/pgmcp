@@ -1,24 +1,17 @@
-//! `tool_recommend_layering` — propose a layered architecture; flag every cross-layer import.
+//! `tool_recommend_layering` — infer architectural layers from the import DAG.
 //!
-//! Algorithm (regex-only, pre-Tier-0e):
-//! 1. Run Louvain on the import graph to get communities.
-//! 2. Compute median instability per community.
-//! 3. Sort communities by median instability ascending; equal-mass quantile-bin
-//!    into N layers (default 4).
-//! 4. Walk every edge; flag downward-skip-N (>1 layer down) and upward edges.
-//! 5. Per violation, dispatch action: `add_anti_corruption_layer` for skip-N,
-//!    `invert_dependency` for upward, `move_function` for short-leaf moves.
-//!
-//! Layer naming: when `layer_names` is supplied (length = num_layers, top→bottom),
-//! use those. Otherwise, label by instability percentile heuristically.
+//! Libcpg contracts strongly connected components, computes longest-path
+//! condensation levels, reverses them into bottom-first architectural layers,
+//! and classifies cyclic and skip-layer dependencies. The requested layer
+//! count only coarsens adjacent canonical levels for bounded presentation; it
+//! never changes SCC membership or invents a different dependency ordering.
 
-#![allow(unused_imports)]
-
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use petgraph::graph::NodeIndex;
+use libcpg::LayeringViolationKind;
+use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef;
 use rmcp::ErrorData as McpError;
 use rmcp::model::{CallToolResult, Content};
@@ -26,16 +19,14 @@ use serde_json::json;
 use tracing::debug;
 
 use crate::context::SystemContext;
-use crate::graph::CodeGraph;
-use crate::graph::libcpg_adapter::louvain_communities;
-use crate::graph::metrics::{ModuleMetrics, compute_module_metrics};
+use crate::graph::libcpg_adapter::{ProjectedLayeringReport, infer_layering};
 use crate::mcp::server::*;
 use crate::mcp::tools::fix_actions::{
     EstimatedEffort, FixAction, PathRange, RecommendedFix, TargetPath,
 };
 use crate::mcp::tools::fix_helpers::{load_import_graph, lookup_project_id};
 
-const DEFAULT_LAYER_NAMES_4: &[&str] = &["api", "service", "domain", "data"];
+const DEFAULT_LAYER_NAMES_4: &[&str] = &["data", "domain", "service", "api"];
 
 pub async fn tool_recommend_layering(
     ctx: &SystemContext,
@@ -45,14 +36,22 @@ pub async fn tool_recommend_layering(
     ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
     ctx.stats().layering_scans.fetch_add(1, Ordering::Relaxed);
 
-    let num_layers = params.num_layers.unwrap_or(4).max(2);
+    let requested_layers = params.num_layers.unwrap_or(4).max(2);
     let severity_threshold = params.severity_threshold.as_deref().unwrap_or("medium");
-    let limit = params.limit.unwrap_or(50).max(1) as usize;
+    if !matches!(severity_threshold, "low" | "medium" | "high" | "critical") {
+        return Err(McpError::invalid_params(
+            format!(
+                "Unknown severity_threshold '{severity_threshold}': expected low | medium | high | critical"
+            ),
+            None,
+        ));
+    }
+    let limit = params.limit.unwrap_or(50).clamp(1, 500) as usize;
 
     debug!(
         tool = "recommend_layering",
         project = %params.project,
-        num_layers,
+        requested_layers,
         severity_threshold,
         limit,
         "MCP tool invoked",
@@ -64,382 +63,304 @@ pub async fn tool_recommend_layering(
             McpError::invalid_params(format!("Project not found: {}", params.project), None)
         })?;
     let bundle = load_import_graph(ctx, project_id).await?;
-
     if bundle.graph.node_count() == 0 {
-        return Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string_pretty(&json!({
-                "proposed_layers": [],
-                "violation_count": 0,
-                "violations": [],
-                "parameters": parameters_echo(&params, num_layers, severity_threshold, limit),
-                "guidance": "Empty import graph — nothing to layer.",
-                "health": health_envelope(false, false),
-            }))
-            .map_err(|e| McpError::internal_error(format!("Serialization failed: {}", e), None))?,
-        )]));
-    }
-
-    let louvain = louvain_communities(&bundle.graph.graph, 1.0).map_err(|error| {
-        McpError::internal_error(
-            format!("libcpg Louvain layering analysis failed: {error}"),
-            None,
-        )
-    })?;
-    if louvain.num_communities < num_layers {
-        // Not enough communities to bucket distinctly — collapse to actual count
-        // and flag as a low-confidence run.
-        debug!(
-            communities = louvain.num_communities,
-            requested_layers = num_layers,
-            "fewer communities than requested layers; collapsing"
-        );
-    }
-    let effective_layers = num_layers.min(louvain.num_communities.max(1));
-
-    // Module metrics for instability lookup (used to bucket communities).
-    let module_metrics = compute_module_metrics(&bundle.graph, 2);
-    let module_instability: HashMap<&str, f64> = module_metrics
-        .iter()
-        .map(|m| (m.module_path.as_str(), m.instability))
-        .collect();
-
-    // Compute median instability per community.
-    let mut by_community: HashMap<usize, Vec<NodeIndex>> = HashMap::new();
-    for (node, &comm) in &louvain.communities {
-        by_community.entry(comm).or_default().push(*node);
-    }
-    let mut community_score: Vec<(usize, f64, Vec<NodeIndex>)> = by_community
-        .into_iter()
-        .map(|(comm, nodes)| {
-            let mut instabilities: Vec<f64> = nodes
-                .iter()
-                .filter_map(|n| {
-                    bundle
-                        .graph
-                        .graph
-                        .node_weight(*n)
-                        .map(|f| f.module.as_str())
-                        .and_then(|m| module_instability.get(m).copied())
-                })
-                .collect();
-            instabilities.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let median = if instabilities.is_empty() {
-                0.5
-            } else {
-                instabilities[instabilities.len() / 2]
-            };
-            (comm, median, nodes)
-        })
-        .collect();
-    // Sort communities by ascending median instability (most stable first → bottom layer).
-    community_score.sort_by(|a, b| {
-        a.1.partial_cmp(&b.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
-    // Bucket communities into layers (equal-count bins). Layer 0 = most stable
-    // (data); layer N-1 = most unstable (UI).
-    let n_comms = community_score.len().max(1);
-    let mut community_to_layer: HashMap<usize, usize> = HashMap::new();
-    for (rank, (comm, _, _)) in community_score.iter().enumerate() {
-        let layer = (rank * effective_layers) / n_comms;
-        community_to_layer.insert(*comm, layer.min(effective_layers.saturating_sub(1)));
-    }
-
-    // Resolve layer names. User override > heuristic.
-    let layer_names: Vec<String> = params
-        .layer_names
-        .as_ref()
-        .filter(|v| v.len() == effective_layers)
-        .cloned()
-        .unwrap_or_else(|| {
-            // Heuristic: layer 0 is "data" (most stable), top is "ui". For 4 layers, use
-            // the canonical web stack; for other Ns, just number them.
-            if effective_layers == 4 {
-                DEFAULT_LAYER_NAMES_4
-                    .iter()
-                    .rev()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect()
-            } else {
-                (0..effective_layers)
-                    .map(|i| format!("layer_{}", i))
-                    .collect()
-            }
-        });
-
-    // Build per-layer summary.
-    let mut proposed_layers: Vec<serde_json::Value> = Vec::new();
-    for (layer, layer_name) in layer_names.iter().enumerate().take(effective_layers) {
-        let comms_in_layer: Vec<usize> = community_to_layer
-            .iter()
-            .filter(|&(_, &l)| l == layer)
-            .map(|(&c, _)| c)
-            .collect();
-        let median_instability = community_score
-            .iter()
-            .filter(|(c, _, _)| comms_in_layer.contains(c))
-            .map(|(_, m, _)| *m)
-            .sum::<f64>()
-            / comms_in_layer.len().max(1) as f64;
-        let module_paths: Vec<String> = community_score
-            .iter()
-            .filter(|(c, _, _)| comms_in_layer.contains(c))
-            .flat_map(|(_, _, nodes)| {
-                nodes
-                    .iter()
-                    .filter_map(|n| bundle.graph.graph.node_weight(*n).map(|f| f.module.clone()))
-                    .collect::<HashSet<_>>()
-            })
-            .collect();
-        let mut sorted_paths: Vec<String> = module_paths.into_iter().collect();
-        sorted_paths.sort();
-        sorted_paths.dedup();
-
-        proposed_layers.push(json!({
-            "layer_index": layer,
-            "name": layer_name,
-            "communities": comms_in_layer,
-            "modules": sorted_paths,
-            "median_instability": format!("{:.4}", median_instability),
+        return json_response(json!({
+            "proposed_layers": [],
+            "violation_count": 0,
+            "total_violation_count": 0,
+            "violations": [],
+            "parameters": parameters_echo(&params, requested_layers, 0, 0, severity_threshold, limit),
+            "guidance": "Empty import graph — nothing to layer.",
+            "health": health_envelope(false, false),
         }));
     }
 
-    // Walk every edge; flag violations.
-    let mut violations: Vec<serde_json::Value> = Vec::new();
-    let severity_order = |s: &str| -> i32 {
-        ["low", "medium", "high", "critical"]
-            .iter()
-            .position(|&x| x == s)
-            .unwrap_or(0) as i32
-    };
-    let threshold = severity_order(severity_threshold);
+    let report = infer_layering(&bundle.graph.graph).map_err(|error| {
+        McpError::internal_error(format!("libcpg layering analysis failed: {error}"), None)
+    })?;
+    let inferred_layers = report.layers.len();
+    let display_layers = requested_layers.min(inferred_layers.max(1));
+    let component_layer = report
+        .layer_of
+        .iter()
+        .map(|&layer| coarsen_layer(layer, inferred_layers, display_layers))
+        .collect::<Vec<_>>();
+    let layer_names = layer_names(&params, display_layers);
 
-    for edge in bundle.graph.graph.edge_references() {
-        let u = edge.source();
-        let v = edge.target();
-        let u_comm = match louvain.communities.get(&u) {
-            Some(&c) => c,
-            None => continue,
-        };
-        let v_comm = match louvain.communities.get(&v) {
-            Some(&c) => c,
-            None => continue,
-        };
-        let u_layer = community_to_layer.get(&u_comm).copied().unwrap_or(0) as i32;
-        let v_layer = community_to_layer.get(&v_comm).copied().unwrap_or(0) as i32;
-        // Convention: higher layer number = upper layer (UI). Downward = source layer > target layer.
-        // Allowed: source layer == target layer + 1 (one step down). One-step-up calls are fine
-        // *if* the abstraction is a trait — we can't tell here, so we flag every upward edge.
-        let layers_crossed = u_layer - v_layer;
-        let (severity, action_kind, description) = if layers_crossed > 1 {
-            // Skip-N downward.
-            let sev = match layers_crossed {
-                2 => "medium",
-                3 => "high",
-                _ => "critical",
-            };
-            (
-                sev,
+    let mut components_by_layer = vec![Vec::new(); display_layers];
+    for (component, &layer) in component_layer.iter().enumerate() {
+        components_by_layer[layer].push(component);
+    }
+    let proposed_layers = components_by_layer
+        .iter()
+        .enumerate()
+        .map(|(layer, components)| {
+            let mut modules = BTreeSet::new();
+            let mut file_count = 0usize;
+            for &component in components {
+                for &node in &report.components[component] {
+                    if let Some(file) = bundle.graph.graph.node_weight(node) {
+                        modules.insert(file.module.clone());
+                        file_count += 1;
+                    }
+                }
+            }
+            json!({
+                "layer_index": layer,
+                "name": layer_names[layer],
+                "components": components,
+                "modules": modules,
+                "file_count": file_count,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let threshold = severity_rank(severity_threshold);
+    let mut violations = Vec::new();
+    for violation in &report.violations {
+        let source_layer = component_layer[violation.source_component];
+        let target_layer = component_layer[violation.target_component];
+        let (kind, severity, action) = match violation.kind {
+            LayeringViolationKind::CyclicComponent => {
+                ("cyclic_component", "critical", FixAction::RemoveDependency)
+            }
+            LayeringViolationKind::SkipLayer if source_layer > target_layer.saturating_add(1) => (
+                "downward_skip_layer",
+                skip_severity(source_layer - target_layer),
                 FixAction::AddAntiCorruptionLayer,
-                "downward skip-layer",
-            )
-        } else if layers_crossed < 0 {
-            ("high", FixAction::InvertDependency, "upward dependency")
-        } else {
-            continue; // healthy: same layer or one step down
+            ),
+            LayeringViolationKind::Upward if source_layer < target_layer => {
+                ("upward_dependency", "high", FixAction::InvertDependency)
+            }
+            LayeringViolationKind::SkipLayer | LayeringViolationKind::Upward => continue,
         };
-        if severity_order(severity) < threshold {
+        if severity_rank(severity) < threshold {
             continue;
         }
-        let source_path = bundle
-            .graph
-            .graph
-            .node_weight(u)
-            .map(|f| f.relative_path.clone())
-            .unwrap_or_default();
-        let target_path = bundle
-            .graph
-            .graph
-            .node_weight(v)
-            .map(|f| f.relative_path.clone())
-            .unwrap_or_default();
 
-        let source_layer_name = layer_names
-            .get(u_layer.max(0) as usize)
-            .cloned()
-            .unwrap_or_default();
-        let target_layer_name = layer_names
-            .get(v_layer.max(0) as usize)
-            .cloned()
-            .unwrap_or_default();
-
-        let mut fix = RecommendedFix::new(action_kind, params.project.clone())
-            .with_confidence(0.50)
+        let (source_node, target_node) = component_witness(
+            &bundle.graph.graph,
+            &report,
+            violation.source_component,
+            violation.target_component,
+        )
+        .ok_or_else(|| {
+            McpError::internal_error(
+                "libcpg layering witness has no corresponding import-graph component edge",
+                None,
+            )
+        })?;
+        let source_path = bundle.graph.graph[source_node].relative_path.clone();
+        let target_path = bundle.graph.graph[target_node].relative_path.clone();
+        let source_layer_name = layer_names[source_layer].clone();
+        let target_layer_name = layer_names[target_layer].clone();
+        let mut fix = RecommendedFix::new(action, params.project.clone())
+            .with_confidence(0.75)
             .with_effort(EstimatedEffort::Medium)
             .add_location(PathRange {
                 path: source_path.clone(),
                 start_line: 1,
                 end_line: 1,
             });
-
-        match action_kind {
+        fix = match action {
             FixAction::AddAntiCorruptionLayer => {
                 let acl_path = derive_acl_filename(&target_path, &source_layer_name);
-                fix = fix
-                    .add_target(TargetPath {
-                        suggested_new_path: Some(acl_path.clone()),
-                        ..Default::default()
-                    })
-                    .add_step(format!(
-                        "Insert an anti-corruption layer at {} so {} doesn't reach into {} \
-                         directly. The ACL exposes a layer-appropriate API; {} talks to it; \
-                         it forwards to {}.",
-                        acl_path, source_path, target_path, source_path, target_path
-                    ));
+                fix.add_target(TargetPath {
+                    suggested_new_path: Some(acl_path.clone()),
+                    ..Default::default()
+                })
+                .add_step(format!(
+                    "Insert an anti-corruption layer at {acl_path}; {source_path} depends on that boundary instead of reaching directly into {target_path}."
+                ))
             }
-            FixAction::InvertDependency => {
-                fix = fix.add_step(format!(
-                    "Upward dependency: {} (layer '{}') imports from {} (layer '{}'). \
-                     Invert by introducing a trait/interface in the lower layer that the upper \
-                     layer implements (or owns); the import direction now goes downward.",
-                    source_path, source_layer_name, target_path, target_layer_name,
-                ));
-            }
-            _ => {}
-        }
-        let fix_json = serde_json::to_value(&fix).map_err(|e| {
-            McpError::internal_error(format!("Fix serialization failed: {}", e), None)
-        })?;
-
+            FixAction::InvertDependency => fix.add_step(format!(
+                "Invert the dependency from {source_path} to {target_path} by declaring the abstraction in the lower layer and implementing it in the upper layer."
+            )),
+            FixAction::RemoveDependency => fix.add_step(format!(
+                "Break the cyclic SCC by removing or inverting the dependency from {source_path} to {target_path}."
+            )),
+            _ => unreachable!("layering selects only three fix actions"),
+        };
         violations.push(json!({
             "source": source_path,
             "target": target_path,
+            "source_component": violation.source_component,
+            "target_component": violation.target_component,
             "source_layer": source_layer_name,
             "target_layer": target_layer_name,
-            "layers_crossed": layers_crossed.abs(),
+            "layers_crossed": source_layer.abs_diff(target_layer),
             "severity": severity,
-            "kind": description,
-            "why_it_matters": format!(
-                "{}: blurs layer boundaries and inflates change blast-radius.",
-                description
-            ),
-            "recommended_fix": fix_json,
+            "kind": kind,
+            "recommended_fix": serde_json::to_value(fix).map_err(|error| {
+                McpError::internal_error(format!("Fix serialization failed: {error}"), None)
+            })?,
         }));
-        if violations.len() >= limit {
-            break;
-        }
     }
+    let total_violation_count = violations.len();
+    let truncated = total_violation_count > limit;
+    violations.truncate(limit);
 
-    // Shadow-ASR channel (Phase D2b): per-effect symbol-count breakdown
-    // for the project. Universal enrichment — every tool benefits from
-    // surfacing the effect distribution alongside its primary output.
-    // Gracefully degrades to empty when the project lookup or
-    // shadow-ASR data isn't populated.
-    let effect_breakdown: Vec<serde_json::Value> = (async {
-        let Some(pool) = ctx.db().pool() else {
-            return Vec::new();
-        };
-        let project_id_opt: Option<i32> =
-            sqlx::query_scalar("SELECT id FROM projects WHERE name = $1")
-                .bind(&params.project)
-                .fetch_optional(pool)
-                .await
-                .unwrap_or(None);
-        match project_id_opt {
-            Some(pid) => crate::mcp::tools::sema_helpers::effects::effect_counts(pool, pid)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(eff, count)| serde_json::json!({ "effect": eff, "count": count }))
-                .collect(),
-            None => Vec::new(),
-        }
-    })
-    .await;
+    let effect_breakdown = match ctx.db().pool() {
+        Some(pool) => crate::mcp::tools::sema_helpers::effects::effect_counts(pool, project_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(effect, count)| json!({ "effect": effect, "count": count }))
+            .collect::<Vec<_>>(),
+        None => Vec::new(),
+    };
 
     let result = json!({
         "effect_breakdown": effect_breakdown,
         "proposed_layers": proposed_layers,
         "violation_count": violations.len(),
+        "total_violation_count": total_violation_count,
+        "truncated": truncated,
         "violations": violations,
-        "parameters": parameters_echo(&params, num_layers, severity_threshold, limit),
-        "guidance": format!(
-            "Inferred {} layers via Louvain + median-instability quantile binning. \
-             {} cross-layer violations at severity >= '{}'. Layer-naming is heuristic; pass \
-             `layer_names` to override.",
-            effective_layers,
-            violations.len(),
-            severity_threshold
+        "parameters": parameters_echo(
+            &params,
+            requested_layers,
+            inferred_layers,
+            display_layers,
+            severity_threshold,
+            limit,
         ),
-        "health": health_envelope(true, !module_metrics.is_empty()),
+        "guidance": format!(
+            "Libcpg inferred {inferred_layers} exact SCC-condensation levels and coarsened adjacent levels into {display_layers} displayed layers. Cyclic SCCs and dependencies that still skip displayed layers require repair."
+        ),
+        "health": health_envelope(true, true),
     });
-    let json_str = serde_json::to_string_pretty(&result)
-        .map_err(|e| McpError::internal_error(format!("Serialization failed: {}", e), None))?;
-
     debug!(
         tool = "recommend_layering",
-        layers = effective_layers,
+        inferred_layers,
+        display_layers,
         violations = violations.len(),
         duration_ms = start.elapsed().as_millis() as u64,
         "MCP tool completed",
     );
-
-    Ok(CallToolResult::success(vec![Content::text(json_str)]))
+    json_response(result)
 }
 
-// ============================================================================
-// Helpers
-// ============================================================================
+fn component_witness<N, E>(
+    graph: &DiGraph<N, E>,
+    report: &ProjectedLayeringReport,
+    source_component: usize,
+    target_component: usize,
+) -> Option<(NodeIndex, NodeIndex)> {
+    graph
+        .edge_references()
+        .filter_map(|edge| {
+            let source = edge.source();
+            let target = edge.target();
+            (report.component_by_node.get(&source) == Some(&source_component)
+                && report.component_by_node.get(&target) == Some(&target_component))
+            .then_some((source, target))
+        })
+        .min_by_key(|(source, target)| (source.index(), target.index()))
+}
+
+fn coarsen_layer(layer: u32, inferred_layers: usize, display_layers: usize) -> usize {
+    if inferred_layers == 0 || display_layers == 0 {
+        return 0;
+    }
+    (layer as usize * display_layers / inferred_layers).min(display_layers - 1)
+}
+
+fn layer_names(params: &RecommendLayeringParams, display_layers: usize) -> Vec<String> {
+    params
+        .layer_names
+        .as_ref()
+        .filter(|names| names.len() == display_layers)
+        .cloned()
+        .unwrap_or_else(|| {
+            if display_layers == DEFAULT_LAYER_NAMES_4.len() {
+                DEFAULT_LAYER_NAMES_4
+                    .iter()
+                    .map(|name| (*name).to_string())
+                    .collect()
+            } else {
+                (0..display_layers)
+                    .map(|layer| format!("layer_{layer}"))
+                    .collect()
+            }
+        })
+}
+
+fn skip_severity(layers_crossed: usize) -> &'static str {
+    match layers_crossed {
+        0 | 1 => "low",
+        2 => "medium",
+        3 => "high",
+        _ => "critical",
+    }
+}
+
+fn severity_rank(severity: &str) -> u8 {
+    match severity {
+        "critical" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
 
 fn derive_acl_filename(target_path: &str, source_layer_name: &str) -> String {
     let basename = target_path.rsplit('/').next().unwrap_or(target_path);
-    let (stem, ext) = match basename.rsplit_once('.') {
-        Some((s, e)) => (s, e),
-        None => (basename, ""),
-    };
-    let dir = target_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    let new_basename = if ext.is_empty() {
-        format!("{}_{}_acl", source_layer_name, stem)
+    let (stem, extension) = basename.rsplit_once('.').unwrap_or((basename, ""));
+    let directory = target_path
+        .rsplit_once('/')
+        .map(|(path, _)| path)
+        .unwrap_or("");
+    let basename = if extension.is_empty() {
+        format!("{source_layer_name}_{stem}_acl")
     } else {
-        format!("{}_{}_acl.{}", source_layer_name, stem, ext)
+        format!("{source_layer_name}_{stem}_acl.{extension}")
     };
-    if dir.is_empty() {
-        new_basename
+    if directory.is_empty() {
+        basename
     } else {
-        format!("{}/{}", dir, new_basename)
+        format!("{directory}/{basename}")
     }
 }
 
 fn parameters_echo(
     params: &RecommendLayeringParams,
-    num_layers: usize,
+    requested_layers: usize,
+    inferred_layers: usize,
+    display_layers: usize,
     severity_threshold: &str,
     limit: usize,
 ) -> serde_json::Value {
     json!({
         "project": params.project,
-        "num_layers": num_layers,
+        "requested_layers": requested_layers,
+        "inferred_layers": inferred_layers,
+        "display_layers": display_layers,
         "severity_threshold": severity_threshold,
         "limit": limit,
         "layer_names": params.layer_names,
     })
 }
 
-fn health_envelope(graph_present: bool, metrics_present: bool) -> serde_json::Value {
+fn health_envelope(graph_present: bool, layering_complete: bool) -> serde_json::Value {
     json!({
         "graph_stale": !graph_present,
-        "metrics_present": metrics_present,
+        "layering_complete": layering_complete,
     })
+}
+
+fn json_response(value: serde_json::Value) -> Result<CallToolResult, McpError> {
+    let json = serde_json::to_string_pretty(&value).map_err(|error| {
+        McpError::internal_error(format!("Serialization failed: {error}"), None)
+    })?;
+    Ok(CallToolResult::success(vec![Content::text(json)]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn derive_acl_filename_inserts_layer_and_acl() {
@@ -451,7 +372,29 @@ mod tests {
     }
 
     #[test]
-    fn derive_acl_filename_no_directory() {
-        assert_eq!(derive_acl_filename("foo.py", "api"), "api_foo_acl.py");
+    fn coarsening_is_bottom_first_and_uses_every_display_bucket() {
+        assert_eq!(
+            (0..5)
+                .map(|layer| coarsen_layer(layer, 5, 3))
+                .collect::<Vec<_>>(),
+            vec![0, 0, 1, 1, 2]
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn coarsening_is_monotone_and_bounded(
+            inferred in 1usize..200,
+            requested in 1usize..200,
+        ) {
+            let displayed = requested.min(inferred);
+            let layers = (0..inferred)
+                .map(|layer| coarsen_layer(layer as u32, inferred, displayed))
+                .collect::<Vec<_>>();
+            prop_assert_eq!(layers[0], 0);
+            prop_assert_eq!(*layers.last().expect("non-empty"), displayed - 1);
+            prop_assert!(layers.windows(2).all(|pair| pair[0] <= pair[1]));
+            prop_assert!(layers.iter().all(|&layer| layer < displayed));
+        }
     }
 }

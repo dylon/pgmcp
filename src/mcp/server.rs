@@ -1542,8 +1542,8 @@ impl ServerHandler for McpServer {
              refactoring_report), pattern_abstraction_candidates (medium-similarity → \
              trait/interface/protocol), boilerplate_clusters (codegen-worthy near-identical \
              chunks → macros/generics), recommend_module_split (god-file → multiple files \
-             via FCM topic grouping), recommend_layering (Louvain + SDP layered \
-             architecture proposal), shotgun_surgery_fix (consolidate scattered \
+             via FCM topic grouping), recommend_layering (exact libcpg SCC-condensation \
+             levels with deterministic adjacent-level coarsening), shotgun_surgery_fix (consolidate scattered \
              hub-and-spoke logic), fix_circular_dependency (canonical per-cycle edge-break \
              recommendation via global PageRank L1 delta), stale_zombie_detector (low PageRank + low \
              in-degree + author abandonment → delete or move), naming_consistency \

@@ -1,0 +1,71 @@
+@startuml
+left to right direction
+
+skinparam backgroundColor #ffffff
+skinparam shadowing false
+skinparam defaultFontName "Inter"
+skinparam ArrowColor #334155
+skinparam rectangle {
+  BorderColor #334155
+  FontColor #0f172a
+  RoundCorner 8
+}
+skinparam note {
+  BackgroundColor #f8fafc
+  BorderColor #64748b
+  FontColor #0f172a
+}
+
+title Checked pgmcp-to-libcpg graph-analysis ownership
+
+rectangle "pgmcp project + scope\nDB rows / petgraph / policy" as Input #dbeafe
+rectangle "Checked adapter\nstable NodeIndex ↔ dense NodeId" as Adapter #dcfce7
+rectangle "Deterministic libcpg CSR\ncanonical vertices + edges" as Projection #dcfce7
+
+package "libcpg-owned analysis" #ecfccb {
+  rectangle "Connectivity + cohesion\nmin-cut · attack · Burt · refinement" as Cohesion #fef3c7
+  rectangle "Structure\nSCC · condensation · degree · k-core" as Structure #fef3c7
+  rectangle "Architecture\nDIT/NOC · Martin · reflexion · layering" as Architecture #fef3c7
+}
+
+rectangle "Invariant validation\ncomplete · canonical · finite · in-domain" as Validate #dcfce7
+rectangle "Exact identity remap\nreal graph-edge witnesses" as Remap #ede9fe
+rectangle "pgmcp-owned presentation\nlabels · limits · JSON · persistence" as Output #dbeafe
+rectangle "Typed failure\nno partial or synthetic result" as Failure #fee2e2
+
+Input --> Adapter
+Adapter --> Projection
+Projection --> Cohesion
+Projection --> Structure
+Projection --> Architecture
+Cohesion --> Validate
+Structure --> Validate
+Architecture --> Validate
+Validate --> Remap
+Remap --> Output
+
+Adapter --> Failure : invalid input / budget
+Cohesion --> Failure : analysis error
+Structure --> Failure : analysis error
+Architecture --> Failure : incomplete / capped
+Validate --> Failure : invariant violation
+Remap --> Failure : unknown identity / missing witness
+
+note bottom of Projection
+  Heap-backed CSR, queues, vectors, and explicit
+  traversal stacks make native-stack use independent
+  of graph depth and SCC size.
+end note
+
+note bottom of Architecture
+  <latex>I=\frac{Ce}{Ca+Ce}</latex>
+  <latex>D=\left|A+I-1\right|</latex>
+  SCC condensation makes cyclic hierarchy depth finite.
+end note
+
+note bottom of Output
+  Database loading, Cargo/module bucketing, topic
+  cohesion, response policy, and WorkPool scheduling
+  remain pgmcp responsibilities.
+end note
+@enduml

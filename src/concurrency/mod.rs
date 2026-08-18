@@ -18,6 +18,7 @@ use sqlx::PgPool;
 use thiserror::Error;
 
 use crate::db::queries::{self, SymbolMeta, SyncOpRow};
+use crate::graph::libcpg_adapter::ProjectedGraphAnalysisError;
 use crate::graph::lock_order::{self, AcqMode, LockCycle, LockEdge, LockEvent, ReachAcq};
 use crate::graph::petri::{self, ChannelEvent, ChannelFinding, MsgKind};
 use crate::parsing::sync_ops::SyncOpKind;
@@ -77,6 +78,15 @@ pub enum LockOrderAnalysisError {
     Database(#[from] sqlx::Error),
     #[error(transparent)]
     Cycles(#[from] lock_order::LockCycleError),
+}
+
+/// Database or checked SCC failure during message-channel analysis.
+#[derive(Debug, Error)]
+pub enum ChannelAnalysisError {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    StructuralAnalysis(#[from] ProjectedGraphAnalysisError),
 }
 
 /// Map a lock-paradigm `sync_ops` row to a [`LockEvent`] (skips non-lock ops and
@@ -316,7 +326,7 @@ fn msg_kind_from_str(s: &str) -> Option<MsgKind> {
 pub async fn analyze_channels(
     pool: &PgPool,
     project_id: i32,
-) -> Result<(Vec<ChannelFinding>, HashMap<i64, SymbolMeta>), sqlx::Error> {
+) -> Result<(Vec<ChannelFinding>, HashMap<i64, SymbolMeta>), ChannelAnalysisError> {
     let rows = queries::sync_skeleton_for_project(pool, project_id, Some("message")).await?;
     // rows arrive ordered by (symbol_id, seq), so each process's events are in
     // program order — the cyclic-wait analysis relies on "first op".
@@ -331,7 +341,7 @@ pub async fn analyze_channels(
         });
     }
 
-    let findings = petri::analyze_channels(&by_proc);
+    let findings = petri::analyze_channels(&by_proc)?;
 
     let mut ids: HashSet<i64> = HashSet::new();
     for f in &findings {

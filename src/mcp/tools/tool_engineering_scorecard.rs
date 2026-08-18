@@ -67,7 +67,11 @@ pub(crate) async fn collect_engineering_analysis(
     let size_score = (1.0 - (stats.avg_file_lines - 200.0).abs().max(0.0) / 800.0).max(0.0) * 100.0;
 
     // === Dimension 2: Dependency Health ===
-    let cycle_file_count: i64 = import_cycle_file_count(pool, project_id).await.unwrap_or(0);
+    let cycle_file_count = import_cycle_file_count(pool, project_id)
+        .await
+        .map_err(|error| {
+            McpError::internal_error(format!("import-cycle analysis failed: {error}"), None)
+        })?;
     let dep_score = if stats.file_count > 0 {
         (1.0 - cycle_file_count as f64 / stats.file_count as f64).max(0.0) * 100.0
     } else {

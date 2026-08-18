@@ -19,14 +19,12 @@
 //! operated on inline agent-supplied code with no index linkage.
 
 pub mod ast_rules;
-pub mod ck_metrics;
 pub mod coverage;
 pub mod defect_model;
 pub mod findings;
 pub mod isolation_forest;
 pub mod language_detect;
 pub mod lof;
-pub mod reflexion;
 pub mod taint_dataflow;
 pub mod taint_interproc;
 pub mod taint_spec;

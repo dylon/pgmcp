@@ -1,12 +1,14 @@
 //! Module-level metrics: coupling, cohesion, instability, abstractness.
 //!
-//! Computes Robert C. Martin's package metrics at a configurable directory depth.
+//! Pgmcp defines configurable module buckets and presentation data, then
+//! delegates Robert C. Martin's structural package metrics to libcpg through a
+//! checked stable-identifier adapter.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::cargo_layout::CrateLayout;
-use super::types::{CodeGraph, EdgeType, FileNode};
-use petgraph::Direction;
+use super::types::{CodeGraph, FileNode};
+use crate::graph::libcpg_adapter::{ProjectedGraphAnalysisError, martin_metrics};
 
 /// Metrics for a single module (directory grouping).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -108,7 +110,10 @@ impl<'a> ModuleBucketer<'a> {
 /// `module_depth`: how many directory levels to use for module grouping.
 /// Back-compat shim over [`compute_module_metrics_with`]; existing callers are
 /// unchanged.
-pub fn compute_module_metrics(code_graph: &CodeGraph, module_depth: usize) -> Vec<ModuleMetrics> {
+pub fn compute_module_metrics(
+    code_graph: &CodeGraph,
+    module_depth: usize,
+) -> Result<Vec<ModuleMetrics>, ProjectedGraphAnalysisError> {
     compute_module_metrics_with(code_graph, &ModuleBucketer::by_depth(module_depth))
 }
 
@@ -117,7 +122,7 @@ pub fn compute_module_metrics(code_graph: &CodeGraph, module_depth: usize) -> Ve
 pub fn compute_module_metrics_with(
     code_graph: &CodeGraph,
     bucketer: &ModuleBucketer,
-) -> Vec<ModuleMetrics> {
+) -> Result<Vec<ModuleMetrics>, ProjectedGraphAnalysisError> {
     let graph = &code_graph.graph;
 
     // Group nodes by module bucket.
@@ -128,67 +133,31 @@ pub fn compute_module_metrics_with(
         module_nodes.entry(module).or_default().push(node_idx);
     }
 
-    // For each module, compute Ca, Ce
-    let mut results = Vec::new();
-
-    for (module_path, nodes) in &module_nodes {
-        let node_set: HashSet<petgraph::graph::NodeIndex> = nodes.iter().copied().collect();
-        let mut ca_set: HashSet<petgraph::graph::NodeIndex> = HashSet::new(); // external nodes importing us
-        let mut ce_set: HashSet<petgraph::graph::NodeIndex> = HashSet::new(); // external nodes we import
-
-        for &node in nodes {
-            // Incoming edges from outside this module -> Ca
-            for source in graph.neighbors_directed(node, Direction::Incoming) {
-                if !node_set.contains(&source) {
-                    // Check if it's an import edge
-                    if graph
-                        .edges_connecting(source, node)
-                        .any(|e| e.weight().edge_type == EdgeType::Import)
-                    {
-                        ca_set.insert(source);
-                    }
-                }
-            }
-
-            // Outgoing edges to outside this module -> Ce
-            for target in graph.neighbors_directed(node, Direction::Outgoing) {
-                if !node_set.contains(&target)
-                    && graph
-                        .edges_connecting(node, target)
-                        .any(|e| e.weight().edge_type == EdgeType::Import)
-                {
-                    ce_set.insert(target);
-                }
-            }
-        }
-
-        let ca = ca_set.len();
-        let ce = ce_set.len();
-        let instability = if ca + ce > 0 {
-            ce as f64 / (ca + ce) as f64
-        } else {
-            0.0
-        };
-
+    let structural = martin_metrics(graph, |_, node| bucketer.bucket(node))?;
+    let mut results = Vec::with_capacity(structural.len());
+    for metric in structural {
+        let nodes = module_nodes
+            .get(&metric.module)
+            .expect("libcpg returns only caller-defined module buckets");
         let files: Vec<String> = nodes
             .iter()
             .map(|&n| graph[n].relative_path.clone())
             .collect();
 
         results.push(ModuleMetrics {
-            module_path: module_path.clone(),
+            module_path: metric.module,
             file_count: nodes.len(),
-            afferent_coupling: ca,
-            efferent_coupling: ce,
-            instability,
+            afferent_coupling: metric.afferent_coupling,
+            efferent_coupling: metric.efferent_coupling,
+            instability: metric.instability,
             abstractness: 0.0, // Will be computed separately with content access
-            distance_from_main_sequence: instability.abs(), // Placeholder until abstractness is set
+            distance_from_main_sequence: metric.instability.abs(),
             cohesion: None,
             files,
         });
     }
 
-    results
+    Ok(results)
 }
 
 /// The directory portion of a relative path (everything before the last `/`),
@@ -324,8 +293,9 @@ mod tests {
             vec![(1, "a/x.rs", "rust"), (2, "b/y.rs", "rust")],
             vec![(1, 2)],
         );
-        let legacy = compute_module_metrics(&cg, 2);
-        let viaw = compute_module_metrics_with(&cg, &ModuleBucketer::by_depth(2));
+        let legacy = compute_module_metrics(&cg, 2).expect("valid Martin projection");
+        let viaw = compute_module_metrics_with(&cg, &ModuleBucketer::by_depth(2))
+            .expect("valid Martin projection");
         assert_eq!(legacy.len(), viaw.len());
         // a→b is a cross-module edge ⇒ each module has exactly one Ca/Ce side.
         let total_ce: usize = viaw.iter().map(|m| m.efferent_coupling).sum();
@@ -348,7 +318,8 @@ mod tests {
             vec![(1, "foo/src/a.rs", "rust"), (2, "bar/src/b.rs", "rust")],
             vec![(1, 2)],
         );
-        let mm = compute_module_metrics_with(&cg, &ModuleBucketer::crate_aware(&layout, 2, 0));
+        let mm = compute_module_metrics_with(&cg, &ModuleBucketer::crate_aware(&layout, 2, 0))
+            .expect("valid Martin projection");
         let foo = mm
             .iter()
             .find(|m| m.module_path == "crate:foo")
@@ -377,7 +348,7 @@ mod tests {
             vec![(1, "a/foo.rs", "rust"), (2, "b/bar.rs", "rust")],
             vec![(1, 2)],
         );
-        let metrics = compute_module_metrics(&graph, 1);
+        let metrics = compute_module_metrics(&graph, 1).expect("valid Martin projection");
         assert_eq!(metrics.len(), 2);
         let a = metrics.iter().find(|m| m.module_path == "a").expect("a");
         let b = metrics.iter().find(|m| m.module_path == "b").expect("b");
@@ -444,7 +415,8 @@ mod tests {
                 }
             }
             let graph = make_graph(files_refs, edges);
-            let metrics = compute_module_metrics(&graph, 1);
+            let metrics = compute_module_metrics(&graph, 1)
+                .expect("generated Martin projection is valid");
             for m in &metrics {
                 prop_assert!((0.0..=1.0).contains(&m.instability),
                     "instability {} outside [0, 1]", m.instability);
@@ -491,7 +463,8 @@ mod tests {
                 .map(|(id, p)| (*id, p.as_str(), "rust"))
                 .collect();
             let graph = make_graph(files_refs, vec![]);
-            let metrics = compute_module_metrics(&graph, module_depth);
+            let metrics = compute_module_metrics(&graph, module_depth)
+                .expect("generated Martin projection is valid");
             let total_files: usize = metrics.iter().map(|m| m.file_count).sum();
             prop_assert_eq!(total_files, num_files);
         }

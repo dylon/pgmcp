@@ -12,8 +12,19 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use rmcp::ErrorData as McpError;
 use rmcp::model::{CallToolResult, Content};
 use sqlx::PgPool;
+use thiserror::Error;
 
 use crate::context::SystemContext;
+use crate::graph::libcpg_adapter::ProjectedGraphAnalysisError;
+
+/// Database or checked libcpg SCC failure while counting cyclic import files.
+#[derive(Debug, Error)]
+pub enum ImportCycleCountError {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    StructuralAnalysis(#[from] ProjectedGraphAnalysisError),
+}
 
 /// Look up `projects.id` by display name; returns a McpError if not found.
 /// Duplicate names fail closed because most SOTA tools scope every downstream
@@ -79,7 +90,10 @@ pub fn text_result(s: impl Into<String>) -> CallToolResult {
 /// project id. Uses Tarjan SCC over the materialized import graph, so detection
 /// is O(files + edges) and catches cycles of any length without recursive SQL
 /// path explosion.
-pub async fn import_cycle_file_count(pool: &PgPool, project_id: i32) -> Result<i64, sqlx::Error> {
+pub async fn import_cycle_file_count(
+    pool: &PgPool,
+    project_id: i32,
+) -> Result<i64, ImportCycleCountError> {
     #[derive(sqlx::FromRow)]
     struct ImportEdge {
         source_file_id: i64,
@@ -113,7 +127,7 @@ pub async fn import_cycle_file_count(pool: &PgPool, project_id: i32) -> Result<i
         }
     }
 
-    Ok(crate::graph::algorithms::find_cycles(&graph)
+    Ok(crate::graph::algorithms::find_cycles(&graph)?
         .into_iter()
         .map(|scc| scc.len() as i64)
         .sum())

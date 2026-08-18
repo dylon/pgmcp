@@ -20,14 +20,15 @@ use rmcp::model::CallToolResult;
 use serde_json::json;
 
 use crate::context::SystemContext;
-use crate::graph::connectivity::{global_min_cut, refine_communities_connected};
-use crate::graph::libcpg_adapter::{louvain_communities, to_projection};
+use crate::graph::libcpg_adapter::{
+    global_min_cut, louvain_communities, refine_communities_connected, to_projection,
+};
 use crate::mcp::server::GraphConnectivityParams;
 use crate::mcp::tools::graph_scope::load_scoped_graph;
 use crate::mcp::tools::sota_helpers::{json_result, project_id_or_err};
 
 /// Stoer-Wagner is O(V³); skip the global min-cut above this many nodes.
-const MAX_MINCUT_NODES: usize = 2000;
+const MAX_MINCUT_NODES: usize = libcpg::MAX_MIN_CUT_NODES;
 
 fn remap_components(
     components: Vec<Vec<NodeId>>,
@@ -118,20 +119,27 @@ pub async fn tool_graph_connectivity(
 
     // Global min-cut (gated on node count).
     let mincut = if n <= MAX_MINCUT_NODES {
-        global_min_cut(&g).map(|c| {
-            let side: Vec<&str> = c
-                .partition
-                .iter()
-                .take(limit)
-                .filter_map(|&ni| g.node_weight(ni).map(|m| m.label.as_str()))
-                .collect();
-            json!({
-                "weight": format!("{:.3}", c.weight),
-                "partition_size": c.partition.len(),
-                "other_size": n - c.partition.len(),
-                "partition_sample": side,
+        global_min_cut(&g, |_| 1.0)
+            .map_err(|error| {
+                McpError::internal_error(
+                    format!("libcpg global minimum-cut analysis failed: {error}"),
+                    None,
+                )
+            })?
+            .map(|c| {
+                let side: Vec<&str> = c
+                    .partition
+                    .iter()
+                    .take(limit)
+                    .filter_map(|&ni| g.node_weight(ni).map(|m| m.label.as_str()))
+                    .collect();
+                json!({
+                    "weight": format!("{:.3}", c.weight),
+                    "partition_size": c.partition.len(),
+                    "other_size": n - c.partition.len(),
+                    "partition_sample": side,
+                })
             })
-        })
     } else {
         None
     };
@@ -143,12 +151,13 @@ pub async fn tool_graph_connectivity(
             None,
         )
     })?;
-    let community_lookup = louvain
-        .communities
-        .iter()
-        .map(|(&node, &community)| (node, community))
-        .collect();
-    let (_refined, refined_k) = refine_communities_connected(&g, &community_lookup);
+    let refined = refine_communities_connected(&g, &louvain, 1.0).map_err(|error| {
+        McpError::internal_error(
+            format!("libcpg connected-community refinement failed: {error}"),
+            None,
+        )
+    })?;
+    let refined_k = refined.num_communities;
     let split_count = refined_k.saturating_sub(louvain.num_communities);
 
     json_result(&json!({

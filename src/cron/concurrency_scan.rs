@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 
 use serde_json::json;
 use sqlx::PgPool;
+use thiserror::Error;
 use tracing::{error, info};
 
 use crate::concurrency::findings::ConcurrencyFindingKind;
@@ -22,6 +23,16 @@ use crate::graph::lock_order::AcqMode;
 use crate::graph::petri::ChannelFindingKind;
 use crate::stats::tracker::StatsTracker;
 use crate::tracker::git_link::FindingSource;
+
+#[derive(Debug, Error)]
+enum ScanProjectError {
+    #[error(transparent)]
+    LockOrder(#[from] concurrency::LockOrderAnalysisError),
+    #[error(transparent)]
+    Channel(#[from] concurrency::ChannelAnalysisError),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
 
 fn mode_str(m: AcqMode) -> &'static str {
     match m {
@@ -112,7 +123,7 @@ async fn scan_project(
     pool: &PgPool,
     project_id: i32,
     auto_promote: bool,
-) -> Result<u64, concurrency::LockOrderAnalysisError> {
+) -> Result<u64, ScanProjectError> {
     let lock_analysis =
         concurrency::analyze_lock_order(pool, project_id, LockOrderOptions::default()).await?;
     let (chan_findings, _meta) = concurrency::analyze_channels(pool, project_id).await?;

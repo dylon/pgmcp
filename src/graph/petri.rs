@@ -167,7 +167,9 @@ pub fn channel_matching(
 
 /// Cyclic-wait analysis: processes that are *initially blocked* on a receive
 /// only another initially-blocked process produces, forming a wait-for cycle.
-pub fn channel_cycles(events_by_process: &HashMap<i64, Vec<ChannelEvent>>) -> Vec<ChannelFinding> {
+pub fn channel_cycles(
+    events_by_process: &HashMap<i64, Vec<ChannelEvent>>,
+) -> Result<Vec<ChannelFinding>, crate::graph::libcpg_adapter::ProjectedGraphAnalysisError> {
     // first_recv[p] = channel of p's FIRST linear receive, if p's first channel
     // op is such a receive (i.e. p blocks immediately).
     let mut first_recv: HashMap<i64, String> = HashMap::new();
@@ -214,7 +216,7 @@ pub fn channel_cycles(events_by_process: &HashMap<i64, Vec<ChannelEvent>>) -> Ve
 
     let mut out = Vec::new();
     let mut seen: HashSet<Vec<i64>> = HashSet::new();
-    for scc in find_cycles(&g) {
+    for scc in find_cycles(&g)? {
         let mut procs: Vec<i64> = scc.iter().map(|n| g[*n]).collect();
         procs.sort_unstable();
         if !seen.insert(procs.clone()) {
@@ -242,16 +244,16 @@ pub fn channel_cycles(events_by_process: &HashMap<i64, Vec<ChannelEvent>>) -> Ve
                 .to_string(),
         });
     }
-    out
+    Ok(out)
 }
 
 /// Run all channel-deadlock signals.
 pub fn analyze_channels(
     events_by_process: &HashMap<i64, Vec<ChannelEvent>>,
-) -> Vec<ChannelFinding> {
-    let mut out = channel_cycles(events_by_process);
+) -> Result<Vec<ChannelFinding>, crate::graph::libcpg_adapter::ProjectedGraphAnalysisError> {
+    let mut out = channel_cycles(events_by_process)?;
     out.extend(channel_matching(events_by_process));
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -298,7 +300,7 @@ mod tests {
         let mut m = HashMap::new();
         m.insert(1i64, vec![ev(MsgKind::Recv, "c1"), ev(MsgKind::Send, "c2")]);
         m.insert(2i64, vec![ev(MsgKind::Recv, "c2"), ev(MsgKind::Send, "c1")]);
-        let cycles = channel_cycles(&m);
+        let cycles = channel_cycles(&m).expect("valid wait-for SCC projection");
         assert_eq!(cycles.len(), 1, "one mutual-wait cycle: {cycles:?}");
         assert_eq!(cycles[0].kind, ChannelFindingKind::ChannelCycle);
         assert_eq!(cycles[0].processes, vec![1, 2]);
@@ -311,7 +313,9 @@ mod tests {
         m.insert(1i64, vec![ev(MsgKind::Send, "c1"), ev(MsgKind::Recv, "c2")]);
         m.insert(2i64, vec![ev(MsgKind::Recv, "c1"), ev(MsgKind::Send, "c2")]);
         assert!(
-            channel_cycles(&m).is_empty(),
+            channel_cycles(&m)
+                .expect("valid acyclic wait-for SCC projection")
+                .is_empty(),
             "P1 sends first, so the cycle is broken"
         );
     }

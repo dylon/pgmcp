@@ -1,14 +1,12 @@
 //! `tool_structural_holes` — Burt 1992 constraint index (SOTA Phase 2.8).
 
-#![allow(unused_imports)]
-
 use rmcp::ErrorData as McpError;
 use rmcp::model::CallToolResult;
 use serde_json::json;
 use std::sync::atomic::Ordering;
 
 use crate::context::SystemContext;
-use crate::graph::algorithms_ext::burt_constraint;
+use crate::graph::libcpg_adapter::burt_constraint;
 use crate::mcp::server::StructuralHolesParams;
 use crate::mcp::tools::fix_helpers::load_import_graph;
 use crate::mcp::tools::sota_helpers::{json_result, project_id_or_err};
@@ -25,15 +23,26 @@ pub async fn tool_structural_holes(
     let limit = params.limit.unwrap_or(30);
     let sort = params.sort.as_deref().unwrap_or("constraint_asc");
 
-    let scores = burt_constraint(&bundle.graph.graph);
+    let scores = burt_constraint(
+        &bundle.graph.graph,
+        |edge| edge.weight,
+        libcpg::CentralityBudget::default(),
+    )
+    .map_err(|error| {
+        McpError::internal_error(
+            format!("libcpg structural-holes analysis failed: {error}"),
+            None,
+        )
+    })?;
     let mut rows: Vec<(String, f64)> = scores
+        .scores
         .iter()
-        .filter_map(|(ni, &c)| {
+        .filter_map(|(ni, c)| {
             bundle
                 .graph
                 .graph
                 .node_weight(*ni)
-                .map(|n| (n.relative_path.clone(), c))
+                .map(|n| (n.relative_path.clone(), *c))
         })
         .collect();
     rows.sort_by(|a, b| match sort {

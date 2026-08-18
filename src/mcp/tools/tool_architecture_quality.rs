@@ -102,7 +102,11 @@ pub(crate) async fn collect_architecture_dimensions(
             .fetch_one(pool)
             .await
             .unwrap_or(0);
-    let files_in_cycles: i64 = import_cycle_file_count(pool, project_id).await.unwrap_or(0);
+    let files_in_cycles = import_cycle_file_count(pool, project_id)
+        .await
+        .map_err(|error| {
+            McpError::internal_error(format!("import-cycle analysis failed: {error}"), None)
+        })?;
     let acyclicity_score = if total_files > 0 {
         (1.0 - files_in_cycles as f64 / total_files as f64) * 100.0
     } else {

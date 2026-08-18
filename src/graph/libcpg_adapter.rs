@@ -566,6 +566,132 @@ pub enum NodeCentralityError {
     },
 }
 
+/// One checked attack-simulation observation remapped to a petgraph node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectedAttackStep {
+    /// One-based removal number.
+    pub step: u32,
+    /// Petgraph node removed at this step.
+    pub removed: NodeIndex,
+    /// Size of the largest remaining connected component.
+    pub largest_component: usize,
+    /// Number of vertices still present.
+    pub remaining_nodes: usize,
+}
+
+/// Checked libcpg attack simulation in pgmcp node identity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedAttackResult {
+    /// Removal observations in the caller-supplied order.
+    pub trace: Vec<ProjectedAttackStep>,
+    /// Normalized trapezoidal robustness area.
+    pub auc: f64,
+    /// Whether `max_steps` intentionally left an order suffix unprocessed.
+    pub truncated: bool,
+}
+
+/// Checked libcpg global minimum cut in pgmcp node identity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedGlobalMinCut {
+    /// Total crossing weight.
+    pub weight: f64,
+    /// Canonical smaller-or-lexicographically-first side of the cut.
+    pub partition: Vec<NodeIndex>,
+}
+
+/// Failure at a checked non-centrality petgraph-to-libcpg boundary.
+#[derive(Debug, Error)]
+pub enum ProjectedGraphAnalysisError {
+    /// Libcpg rejected the projection, options, or work budget.
+    #[error("libcpg {analysis} analysis failed: {source}")]
+    Analysis {
+        /// Analysis that failed.
+        analysis: &'static str,
+        /// Structured libcpg failure.
+        #[source]
+        source: AnalysisError,
+    },
+    /// A caller-supplied petgraph node was absent from the projection.
+    #[error("{analysis} input node {node} does not belong to the graph")]
+    NodeOutsideGraph {
+        /// Analysis that rejected the node.
+        analysis: &'static str,
+        /// Missing petgraph index.
+        node: usize,
+    },
+    /// Libcpg returned a stable identifier outside the dense adapter domain.
+    #[error("libcpg {analysis} analysis returned unknown dense node {node}")]
+    UnknownNode {
+        /// Analysis whose result was checked.
+        analysis: &'static str,
+        /// Unknown dense identifier.
+        node: u32,
+    },
+    /// Libcpg repeated a stable identifier where uniqueness is required.
+    #[error("libcpg {analysis} analysis returned duplicate dense node {node}")]
+    DuplicateNode {
+        /// Analysis whose result was checked.
+        analysis: &'static str,
+        /// Repeated dense identifier.
+        node: u32,
+    },
+    /// A numeric result cannot be ranked or serialized reliably.
+    #[error("libcpg {analysis} analysis returned non-finite {field} {value}")]
+    NonFinite {
+        /// Analysis whose result was checked.
+        analysis: &'static str,
+        /// Invalid numeric field.
+        field: &'static str,
+        /// Non-finite value.
+        value: f64,
+    },
+    /// A libcpg result envelope violated an adapter invariant.
+    #[error("libcpg {analysis} analysis returned an invalid result: {reason}")]
+    InvalidResult {
+        /// Analysis whose result was checked.
+        analysis: &'static str,
+        /// Stable invariant description.
+        reason: &'static str,
+    },
+}
+
+/// General hierarchy metrics remapped from libcpg's dense identifier domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectedHierarchyMetrics {
+    /// Longest root-to-node path after cyclic components are condensed.
+    pub depth: u32,
+    /// Number of distinct direct children.
+    pub direct_children: u32,
+}
+
+/// Robert C. Martin package metrics remapped to pgmcp module names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedMartinMetrics {
+    /// Caller-defined module bucket.
+    pub module: String,
+    /// Distinct external nodes depending on this module.
+    pub afferent_coupling: usize,
+    /// Distinct external nodes this module depends on.
+    pub efferent_coupling: usize,
+    /// `Ce / (Ca + Ce)`, with isolated modules defined as zero.
+    pub instability: f64,
+}
+
+/// SCC-condensation layering remapped to pgmcp node identities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedLayeringReport {
+    /// SCC members in libcpg's canonical component order.
+    pub components: Vec<Vec<NodeIndex>>,
+    /// Petgraph node to canonical SCC component identifier.
+    pub component_by_node: BTreeMap<NodeIndex, usize>,
+    /// Bottom-first layers of SCC component identifiers.
+    pub layers: Vec<Vec<usize>>,
+    /// Bottom-first layer index aligned with `components`.
+    pub layer_of: Vec<u32>,
+    /// Canonical cyclic, skip-layer, and upward component witnesses.
+    pub violations: Vec<libcpg::LayeringViolation>,
+}
+
 /// Libcpg edge-betweenness scores remapped to pgmcp's petgraph indices.
 ///
 /// Each edge is undirected and stored in ascending [`NodeIndex`] order. The
@@ -857,6 +983,221 @@ pub fn to_projection<N, E>(
     (projection, back_map)
 }
 
+/// Computes stack-safe hierarchy depth and direct-child counts for arbitrary
+/// ordered identities through libcpg's SCC-condensation engine.
+///
+/// Duplicate nodes and relations are canonicalized by libcpg. Relations with
+/// an endpoint outside `nodes` are inert. The returned map covers every
+/// distinct input node exactly once.
+pub fn hierarchy_metrics<K>(
+    nodes: &[K],
+    child_to_parent: &[(K, K)],
+) -> Result<BTreeMap<K, ProjectedHierarchyMetrics>, ProjectedGraphAnalysisError>
+where
+    K: Copy + Ord,
+{
+    const ANALYSIS: &str = "hierarchy_metrics";
+    let ordered_nodes = nodes.iter().copied().collect::<BTreeSet<_>>();
+    let dense_by_node: BTreeMap<_, _> = ordered_nodes
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(dense, node)| {
+            (
+                node,
+                NodeId::new(
+                    u32::try_from(dense)
+                        .expect("hierarchy node count exceeds libcpg's u32 dense-ID domain"),
+                ),
+            )
+        })
+        .collect();
+    let dense_nodes = dense_by_node.values().copied().collect::<Vec<_>>();
+    let dense_relations = child_to_parent
+        .iter()
+        .filter_map(|(child, parent)| {
+            Some((
+                dense_by_node.get(child).copied()?,
+                dense_by_node.get(parent).copied()?,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let metrics = libcpg::hierarchy_metrics(&dense_nodes, &dense_relations);
+    if metrics.len() != ordered_nodes.len() {
+        return Err(ProjectedGraphAnalysisError::InvalidResult {
+            analysis: ANALYSIS,
+            reason: "result does not cover the canonical hierarchy domain",
+        });
+    }
+
+    let mut output = BTreeMap::new();
+    for (expected_dense, (node, metrics)) in ordered_nodes.into_iter().zip(metrics).enumerate() {
+        let expected_dense = u32::try_from(expected_dense)
+            .expect("hierarchy node count fits libcpg's u32 dense-ID domain");
+        if metrics.node.as_u32() != expected_dense {
+            return Err(ProjectedGraphAnalysisError::InvalidResult {
+                analysis: ANALYSIS,
+                reason: "result nodes are not in canonical dense order",
+            });
+        }
+        output.insert(
+            node,
+            ProjectedHierarchyMetrics {
+                depth: metrics.depth,
+                direct_children: metrics.direct_children,
+            },
+        );
+    }
+    Ok(output)
+}
+
+/// Computes Martin coupling and instability for caller-defined graph buckets.
+///
+/// Each petgraph node is assigned exactly once through `module_of`. Libcpg then
+/// counts distinct cross-module source and target nodes over the deterministic
+/// projection. Abstractness is deliberately left to pgmcp's persisted semantic
+/// evidence; this boundary owns only the structural Martin kernel.
+pub fn martin_metrics<N, E>(
+    graph: &DiGraph<N, E>,
+    module_of: impl Fn(NodeIndex, &N) -> String,
+) -> Result<Vec<ProjectedMartinMetrics>, ProjectedGraphAnalysisError> {
+    const ANALYSIS: &str = "martin_metrics";
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let mut expected_modules = BTreeSet::new();
+    let assignments = back_map
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(dense, node)| {
+            let module = module_of(
+                node,
+                graph
+                    .node_weight(node)
+                    .expect("every projected petgraph node retains its payload"),
+            );
+            expected_modules.insert(module.clone());
+            (
+                NodeId::new(
+                    u32::try_from(dense)
+                        .expect("petgraph node count fits libcpg's dense-ID domain"),
+                ),
+                module,
+            )
+        })
+        .collect::<Vec<_>>();
+    let assignment = libcpg::ModuleAssignment::from_pairs(assignments);
+    let cpg = libcpg::CodePropertyGraph::default();
+    let metrics = libcpg::martin_metrics(&cpg, &assignment, &projection);
+    if metrics.len() != expected_modules.len() {
+        return Err(ProjectedGraphAnalysisError::InvalidResult {
+            analysis: ANALYSIS,
+            reason: "result does not cover every distinct module bucket",
+        });
+    }
+
+    let mut previous = None;
+    let mut output = Vec::with_capacity(metrics.len());
+    for metric in metrics {
+        let module = metric.module.to_string();
+        if !expected_modules.contains(&module)
+            || previous.as_ref().is_some_and(|prior| prior >= &module)
+        {
+            return Err(ProjectedGraphAnalysisError::InvalidResult {
+                analysis: ANALYSIS,
+                reason: "result modules are unknown, duplicated, or non-canonical",
+            });
+        }
+        if !metric.instability.is_finite() || !(0.0..=1.0).contains(&metric.instability) {
+            return Err(ProjectedGraphAnalysisError::InvalidResult {
+                analysis: ANALYSIS,
+                reason: "instability is non-finite or outside [0, 1]",
+            });
+        }
+        previous = Some(module.clone());
+        output.push(ProjectedMartinMetrics {
+            module,
+            afferent_coupling: metric.ca as usize,
+            efferent_coupling: metric.ce as usize,
+            instability: metric.instability,
+        });
+    }
+    Ok(output)
+}
+
+/// Infers bottom-first architectural layers from libcpg's SCC condensation.
+///
+/// SCC discovery, condensation metrics, longest-path layering, and cyclic
+/// witness construction all use libcpg's deterministic stack-safe kernels.
+/// Incomplete or capped results fail closed rather than exposing a partial
+/// architecture.
+pub fn infer_layering<N, E>(
+    graph: &DiGraph<N, E>,
+) -> Result<ProjectedLayeringReport, ProjectedGraphAnalysisError> {
+    const ANALYSIS: &str = "infer_layering";
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let decomposition = libcpg::projection_sccs(&projection);
+    let metrics =
+        libcpg::condensation_metrics(&decomposition, &libcpg::CondensationOptions::default());
+    let report = libcpg::infer_layering(&decomposition, &metrics);
+    if !report.complete || report.capped {
+        return Err(ProjectedGraphAnalysisError::InvalidResult {
+            analysis: ANALYSIS,
+            reason: "SCC condensation or layering was incomplete or capped",
+        });
+    }
+    if report.layer_of.len() != decomposition.components.len()
+        || report.layers.iter().flatten().count() != decomposition.components.len()
+    {
+        return Err(ProjectedGraphAnalysisError::InvalidResult {
+            analysis: ANALYSIS,
+            reason: "layer vectors do not cover the SCC component domain",
+        });
+    }
+
+    let mut component_by_node = BTreeMap::new();
+    let mut components = Vec::with_capacity(decomposition.components.len());
+    for component in &decomposition.components {
+        if component.id != components.len() || component.nodes.is_empty() {
+            return Err(ProjectedGraphAnalysisError::InvalidResult {
+                analysis: ANALYSIS,
+                reason: "SCC components are empty or outside canonical order",
+            });
+        }
+        let mut members = Vec::with_capacity(component.nodes.len());
+        for node in &component.nodes {
+            let dense = node.as_u32();
+            let mapped = back_map.get(dense as usize).copied().ok_or(
+                ProjectedGraphAnalysisError::UnknownNode {
+                    analysis: ANALYSIS,
+                    node: dense,
+                },
+            )?;
+            if component_by_node.insert(mapped, component.id).is_some() {
+                return Err(ProjectedGraphAnalysisError::DuplicateNode {
+                    analysis: ANALYSIS,
+                    node: dense,
+                });
+            }
+            members.push(mapped);
+        }
+        components.push(members);
+    }
+    if component_by_node.len() != back_map.len() {
+        return Err(ProjectedGraphAnalysisError::InvalidResult {
+            analysis: ANALYSIS,
+            reason: "SCC components do not cover every projected node",
+        });
+    }
+
+    Ok(ProjectedLayeringReport {
+        components,
+        component_by_node,
+        layers: report.layers,
+        layer_of: report.layer_of,
+        violations: report.violations,
+    })
+}
+
 /// Computes deterministic multi-level Louvain communities with libcpg.
 ///
 /// Louvain maximizes generalized modularity over a weighted undirected view of
@@ -898,24 +1239,39 @@ pub fn louvain_communities_with_options<N, E: EdgeCost>(
     let (projection, back_map) = to_projection(graph, EdgeCost::cost);
     let assignment = libcpg::louvain(&projection, options)
         .map_err(|source| CommunityDetectionError::Analysis { source })?;
-    remap_community_assignment(&assignment, options.resolution, &back_map)
+    remap_community_assignment(
+        &assignment,
+        options.resolution,
+        ExpectedCommunityKind::Louvain,
+        &back_map,
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ExpectedCommunityKind {
+    Louvain,
+    ConnectedRefinement,
 }
 
 fn remap_community_assignment(
     assignment: &LibcpgCommunityAssignment,
     requested_resolution: f64,
+    expected_kind: ExpectedCommunityKind,
     back_map: &[NodeIndex],
 ) -> Result<ProjectedCommunityAssignment, CommunityDetectionError> {
-    match assignment.kind {
-        CommunityKind::Louvain { resolution }
-            if resolution.to_bits() == requested_resolution.to_bits() => {}
-        CommunityKind::Louvain { resolution } => {
-            return Err(CommunityDetectionError::ResolutionMismatch {
-                requested: requested_resolution,
-                actual: resolution,
-            });
-        }
-        actual => return Err(CommunityDetectionError::UnexpectedKind { actual }),
+    let actual_resolution = match (expected_kind, assignment.kind) {
+        (ExpectedCommunityKind::Louvain, CommunityKind::Louvain { resolution })
+        | (
+            ExpectedCommunityKind::ConnectedRefinement,
+            CommunityKind::ConnectedRefinement { resolution },
+        ) => resolution,
+        (_, actual) => return Err(CommunityDetectionError::UnexpectedKind { actual }),
+    };
+    if actual_resolution.to_bits() != requested_resolution.to_bits() {
+        return Err(CommunityDetectionError::ResolutionMismatch {
+            requested: requested_resolution,
+            actual: actual_resolution,
+        });
     }
     if assignment.nodes.len() != assignment.community.len()
         || assignment.nodes.len() != back_map.len()
@@ -993,6 +1349,58 @@ fn remap_community_assignment(
         num_communities: assignment.num_communities,
         modularity: assignment.modularity,
     })
+}
+
+/// Splits every Louvain community into connected induced components with
+/// libcpg's deterministic refinement kernel.
+///
+/// The supplied assignment must cover the graph exactly and use canonical
+/// contiguous identifiers. Libcpg validates that contract, performs iterative
+/// breadth-first refinement, and recomputes modularity at `resolution`; this
+/// adapter then rechecks and remaps the complete result.
+pub fn refine_communities_connected<N, E: EdgeCost>(
+    graph: &DiGraph<N, E>,
+    assignment: &ProjectedCommunityAssignment,
+    resolution: f64,
+) -> Result<ProjectedCommunityAssignment, CommunityDetectionError> {
+    let (projection, back_map) = to_projection(graph, EdgeCost::cost);
+    if assignment.communities.len() != back_map.len() {
+        return Err(CommunityDetectionError::Misaligned {
+            projected: back_map.len(),
+            nodes: back_map.len(),
+            communities: assignment.communities.len(),
+        });
+    }
+    let communities = back_map
+        .iter()
+        .map(|node| {
+            assignment
+                .communities
+                .get(node)
+                .copied()
+                .and_then(|community| u32::try_from(community).ok())
+                .ok_or(CommunityDetectionError::Misaligned {
+                    projected: back_map.len(),
+                    nodes: back_map.len(),
+                    communities: assignment.communities.len(),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let input = LibcpgCommunityAssignment {
+        kind: CommunityKind::Louvain { resolution },
+        nodes: projection.nodes.clone(),
+        community: communities,
+        num_communities: assignment.num_communities,
+        modularity: assignment.modularity,
+    };
+    let refined = libcpg::try_refine_connected(&projection, &input)
+        .map_err(|source| CommunityDetectionError::Analysis { source })?;
+    remap_community_assignment(
+        &refined,
+        resolution,
+        ExpectedCommunityKind::ConnectedRefinement,
+        &back_map,
+    )
 }
 
 /// Computes deterministic canonical edge trussness with libcpg.
@@ -1116,6 +1524,161 @@ fn remap_k_truss_decomposition(
     })
 }
 
+/// Computes libcpg's bounded deterministic global minimum cut and remaps it.
+pub fn global_min_cut<N, E>(
+    graph: &DiGraph<N, E>,
+    weight: impl Fn(&E) -> f64,
+) -> Result<Option<ProjectedGlobalMinCut>, ProjectedGraphAnalysisError> {
+    const ANALYSIS: &str = "global_min_cut";
+    let (projection, back_map) = to_projection(graph, weight);
+    let Some(cut) = libcpg::global_min_cut(&projection).map_err(|source| {
+        ProjectedGraphAnalysisError::Analysis {
+            analysis: ANALYSIS,
+            source,
+        }
+    })?
+    else {
+        return Ok(None);
+    };
+    if !cut.weight.is_finite() {
+        return Err(ProjectedGraphAnalysisError::NonFinite {
+            analysis: ANALYSIS,
+            field: "weight",
+            value: cut.weight,
+        });
+    }
+    if cut.partition.is_empty() || cut.partition.len() >= back_map.len() {
+        return Err(ProjectedGraphAnalysisError::InvalidResult {
+            analysis: ANALYSIS,
+            reason: "cut partition must be a non-empty proper node subset",
+        });
+    }
+    let mut seen = BTreeSet::new();
+    let mut previous = None;
+    let mut partition = Vec::with_capacity(cut.partition.len());
+    for node in cut.partition {
+        let dense = node.as_u32();
+        if previous.is_some_and(|prior| dense <= prior) {
+            return Err(ProjectedGraphAnalysisError::InvalidResult {
+                analysis: ANALYSIS,
+                reason: "cut partition is not in strict canonical order",
+            });
+        }
+        previous = Some(dense);
+        let mapped = back_map.get(dense as usize).copied().ok_or(
+            ProjectedGraphAnalysisError::UnknownNode {
+                analysis: ANALYSIS,
+                node: dense,
+            },
+        )?;
+        if !seen.insert(mapped) {
+            return Err(ProjectedGraphAnalysisError::DuplicateNode {
+                analysis: ANALYSIS,
+                node: dense,
+            });
+        }
+        partition.push(mapped);
+    }
+    Ok(Some(ProjectedGlobalMinCut {
+        weight: cut.weight,
+        partition,
+    }))
+}
+
+/// Simulates caller-ordered node removal through libcpg's bounded kernel.
+pub fn attack_simulation<N, E>(
+    graph: &DiGraph<N, E>,
+    order: &[NodeIndex],
+    max_steps: usize,
+) -> Result<ProjectedAttackResult, ProjectedGraphAnalysisError> {
+    const ANALYSIS: &str = "attack_simulation";
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let dense_by_node: BTreeMap<_, _> = back_map
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(dense, node)| {
+            (
+                node,
+                NodeId::new(
+                    u32::try_from(dense)
+                        .expect("petgraph node count fits libcpg's dense-ID domain"),
+                ),
+            )
+        })
+        .collect();
+    let dense_order = order
+        .iter()
+        .map(|node| {
+            dense_by_node
+                .get(node)
+                .copied()
+                .ok_or(ProjectedGraphAnalysisError::NodeOutsideGraph {
+                    analysis: ANALYSIS,
+                    node: node.index(),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let result =
+        libcpg::attack_simulation(&projection, &dense_order, max_steps).map_err(|source| {
+            ProjectedGraphAnalysisError::Analysis {
+                analysis: ANALYSIS,
+                source,
+            }
+        })?;
+    if !result.auc.is_finite() {
+        return Err(ProjectedGraphAnalysisError::NonFinite {
+            analysis: ANALYSIS,
+            field: "normalized AUC",
+            value: result.auc,
+        });
+    }
+    if !(0.0..=1.0).contains(&result.auc) {
+        return Err(ProjectedGraphAnalysisError::InvalidResult {
+            analysis: ANALYSIS,
+            reason: "normalized AUC is outside the closed unit interval",
+        });
+    }
+    let expected_steps = order.len().min(max_steps);
+    if result.trace.len() != expected_steps || result.truncated != (expected_steps < order.len()) {
+        return Err(ProjectedGraphAnalysisError::InvalidResult {
+            analysis: ANALYSIS,
+            reason: "trace length or truncation flag disagrees with the requested prefix",
+        });
+    }
+    let mut trace = Vec::with_capacity(result.trace.len());
+    for (index, step) in result.trace.into_iter().enumerate() {
+        let dense = step.removed.as_u32();
+        let removed = back_map.get(dense as usize).copied().ok_or(
+            ProjectedGraphAnalysisError::UnknownNode {
+                analysis: ANALYSIS,
+                node: dense,
+            },
+        )?;
+        if step.step as usize != index + 1
+            || removed != order[index]
+            || step.remaining_nodes != graph.node_count() - index - 1
+            || step.largest_component > step.remaining_nodes
+        {
+            return Err(ProjectedGraphAnalysisError::InvalidResult {
+                analysis: ANALYSIS,
+                reason: "trace order, counters, or component size is inconsistent",
+            });
+        }
+        trace.push(ProjectedAttackStep {
+            step: step.step,
+            removed,
+            largest_component: step.largest_component,
+            remaining_nodes: step.remaining_nodes,
+        });
+    }
+    Ok(ProjectedAttackResult {
+        trace,
+        auc: result.auc,
+        truncated: result.truncated,
+    })
+}
+
 /// Enumerates deterministic bounded simple directed cycles with libcpg.
 ///
 /// Self-loops are length-one cycles, reciprocal edges form length-two cycles,
@@ -1150,6 +1713,105 @@ pub fn cyclic_component_count<N, E>(graph: &DiGraph<N, E>) -> usize {
     libcpg::projection_sccs(&projection)
         .cyclic_components()
         .count()
+}
+
+/// Remaps libcpg's complete iterative SCC decomposition to petgraph nodes.
+pub fn strongly_connected_components<N, E>(
+    graph: &DiGraph<N, E>,
+) -> Result<Vec<Vec<NodeIndex>>, ProjectedGraphAnalysisError> {
+    const ANALYSIS: &str = "strongly_connected_components";
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let decomposition = libcpg::projection_sccs(&projection);
+    let mut seen = BTreeSet::new();
+    let mut components = Vec::with_capacity(decomposition.components.len());
+    for component in decomposition.components {
+        if component.id != components.len() || component.nodes.is_empty() {
+            return Err(ProjectedGraphAnalysisError::InvalidResult {
+                analysis: ANALYSIS,
+                reason: "SCC components are empty or outside canonical order",
+            });
+        }
+        let mut members = Vec::with_capacity(component.nodes.len());
+        for node in component.nodes {
+            let dense = node.as_u32();
+            let mapped = back_map.get(dense as usize).copied().ok_or(
+                ProjectedGraphAnalysisError::UnknownNode {
+                    analysis: ANALYSIS,
+                    node: dense,
+                },
+            )?;
+            if !seen.insert(mapped) {
+                return Err(ProjectedGraphAnalysisError::DuplicateNode {
+                    analysis: ANALYSIS,
+                    node: dense,
+                });
+            }
+            members.push(mapped);
+        }
+        components.push(members);
+    }
+    if seen.len() != back_map.len() {
+        return Err(ProjectedGraphAnalysisError::InvalidResult {
+            analysis: ANALYSIS,
+            reason: "SCC components do not cover every projected node",
+        });
+    }
+    Ok(components)
+}
+
+/// Computes petgraph in/out edge counts at the adapter boundary.
+///
+/// Unlike libcpg's simple or CSR projections, this compatibility view retains
+/// parallel-edge multiplicity because pgmcp's persisted degree contract counts
+/// individual dependency observations.
+pub fn degrees<N, E>(graph: &DiGraph<N, E>) -> HashMap<NodeIndex, (usize, usize)> {
+    graph
+        .node_indices()
+        .map(|node| {
+            (
+                node,
+                (
+                    graph
+                        .neighbors_directed(node, petgraph::Direction::Incoming)
+                        .count(),
+                    graph
+                        .neighbors_directed(node, petgraph::Direction::Outgoing)
+                        .count(),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Computes libcpg k-core numbers and checks complete node alignment.
+pub fn k_core_numbers<N, E>(
+    graph: &DiGraph<N, E>,
+) -> Result<HashMap<NodeIndex, u32>, ProjectedGraphAnalysisError> {
+    const ANALYSIS: &str = "k_core_decomposition";
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    let result = libcpg::k_core_decomposition(&projection).map_err(|source| {
+        ProjectedGraphAnalysisError::Analysis {
+            analysis: ANALYSIS,
+            source,
+        }
+    })?;
+    if result.nodes.len() != back_map.len() || result.coreness.len() != back_map.len() {
+        return Err(ProjectedGraphAnalysisError::InvalidResult {
+            analysis: ANALYSIS,
+            reason: "node and coreness vectors do not cover the projection",
+        });
+    }
+    let mut output = HashMap::with_capacity(back_map.len());
+    for (position, (node, coreness)) in result.nodes.into_iter().zip(result.coreness).enumerate() {
+        if node.as_u32() as usize != position {
+            return Err(ProjectedGraphAnalysisError::InvalidResult {
+                analysis: ANALYSIS,
+                reason: "result nodes are not in canonical dense order",
+            });
+        }
+        output.insert(back_map[position], coreness);
+    }
+    Ok(output)
 }
 
 /// Computes the complete directed motif census with libcpg.
@@ -1618,6 +2280,32 @@ pub fn katz_centrality<N, E>(
     let (projection, back_map) = to_projection(graph, weight);
     let centrality = libcpg::katz_centrality(&projection, options);
     remap_node_centrality(ANALYSIS, CentralityKind::Katz, &centrality, &back_map)
+}
+
+/// Computes Burt's weighted structural-holes constraint with libcpg.
+///
+/// Reciprocal and parallel edge weights are combined in the undirected view,
+/// self-loops are inert, and non-finite weights fail closed. The modeled
+/// neighborhood work is checked before the kernel begins.
+pub fn burt_constraint<N, E>(
+    graph: &DiGraph<N, E>,
+    weight: impl Fn(&E) -> f64,
+    budget: CentralityBudget,
+) -> Result<ProjectedNodeCentrality, NodeCentralityError> {
+    const ANALYSIS: &str = "burt_constraint";
+    let (projection, back_map) = to_projection(graph, weight);
+    let centrality = libcpg::burt_constraint(&projection, budget).map_err(|source| {
+        NodeCentralityError::Analysis {
+            analysis: ANALYSIS,
+            source,
+        }
+    })?;
+    remap_node_centrality(
+        ANALYSIS,
+        CentralityKind::BurtConstraint,
+        &centrality,
+        &back_map,
+    )
 }
 
 /// Computes personalized PageRank with libcpg and remaps every node score.
@@ -2164,6 +2852,7 @@ mod tests {
                     0.0,
                 ),
                 1.0,
+                ExpectedCommunityKind::Louvain,
                 &back_map,
             ),
             Err(CommunityDetectionError::UnexpectedKind { .. })
@@ -2178,6 +2867,7 @@ mod tests {
                     0.0,
                 ),
                 1.0,
+                ExpectedCommunityKind::Louvain,
                 &back_map,
             ),
             Err(CommunityDetectionError::ResolutionMismatch { .. })
@@ -2186,6 +2876,7 @@ mod tests {
             remap_community_assignment(
                 &community_assignment(louvain_kind, vec![NodeId::new(0)], vec![0], 1, 0.0),
                 1.0,
+                ExpectedCommunityKind::Louvain,
                 &back_map,
             ),
             Err(CommunityDetectionError::Misaligned { .. })
@@ -2200,6 +2891,7 @@ mod tests {
                     0.0,
                 ),
                 1.0,
+                ExpectedCommunityKind::Louvain,
                 &back_map,
             ),
             Err(CommunityDetectionError::UnknownNode { node: 7 })
@@ -2214,6 +2906,7 @@ mod tests {
                     0.0,
                 ),
                 1.0,
+                ExpectedCommunityKind::Louvain,
                 &back_map,
             ),
             Err(CommunityDetectionError::DuplicateNode { node: 0 })
@@ -2228,6 +2921,7 @@ mod tests {
                     0.0,
                 ),
                 1.0,
+                ExpectedCommunityKind::Louvain,
                 &back_map,
             ),
             Err(CommunityDetectionError::NonCanonicalNodeOrder {
@@ -2240,6 +2934,7 @@ mod tests {
             remap_community_assignment(
                 &community_assignment(louvain_kind, valid_nodes.clone(), vec![0, 2], 2, 0.0,),
                 1.0,
+                ExpectedCommunityKind::Louvain,
                 &back_map,
             ),
             Err(CommunityDetectionError::InvalidCommunity {
@@ -2252,6 +2947,7 @@ mod tests {
             remap_community_assignment(
                 &community_assignment(louvain_kind, valid_nodes.clone(), vec![1, 0], 2, 0.0,),
                 1.0,
+                ExpectedCommunityKind::Louvain,
                 &back_map,
             ),
             Err(CommunityDetectionError::NonCanonicalCommunity {
@@ -2264,6 +2960,7 @@ mod tests {
             remap_community_assignment(
                 &community_assignment(louvain_kind, valid_nodes.clone(), vec![0, 0], 2, 0.0,),
                 1.0,
+                ExpectedCommunityKind::Louvain,
                 &back_map,
             ),
             Err(CommunityDetectionError::InconsistentCommunityCount {
@@ -2281,11 +2978,183 @@ mod tests {
                     f64::INFINITY,
                 ),
                 1.0,
+                ExpectedCommunityKind::Louvain,
                 &back_map,
             ),
             Err(CommunityDetectionError::NonFiniteModularity { modularity })
                 if modularity.is_infinite()
         ));
+    }
+
+    #[test]
+    fn cohesion_and_structural_hole_adapters_remap_complete_results() {
+        let mut graph = DiGraph::<(), ()>::new();
+        let nodes = (0..5).map(|_| graph.add_node(())).collect::<Vec<_>>();
+        for pair in nodes.windows(2) {
+            graph.add_edge(pair[0], pair[1], ());
+        }
+
+        let cut = global_min_cut(&graph, |_| 1.0)
+            .expect("path weights are valid")
+            .expect("five-node path has a cut");
+        assert_eq!(cut.weight, 1.0);
+        assert!(!cut.partition.is_empty());
+        assert!(cut.partition.len() < graph.node_count());
+
+        let attack = attack_simulation(&graph, &nodes, 3).expect("bounded distinct order");
+        assert_eq!(attack.trace.len(), 3);
+        assert!(attack.truncated);
+        assert_eq!(attack.trace[0].removed, nodes[0]);
+        assert_eq!(attack.trace[2].remaining_nodes, 2);
+        assert!((0.0..=1.0).contains(&attack.auc));
+
+        let constraint = burt_constraint(&graph, |_| 1.0, CentralityBudget::default())
+            .expect("small path fits the default budget");
+        assert_eq!(constraint.scores.len(), graph.node_count());
+        assert!(constraint.scores.iter().all(|(_, score)| score.is_finite()));
+    }
+
+    #[test]
+    fn martin_adapter_counts_distinct_external_nodes_by_caller_bucket() {
+        let mut graph = DiGraph::<&str, ()>::new();
+        let a1 = graph.add_node("a/one.rs");
+        let a2 = graph.add_node("a/two.rs");
+        let b1 = graph.add_node("b/one.rs");
+        graph.add_edge(a1, b1, ());
+        graph.add_edge(a1, b1, ());
+        graph.add_edge(a2, b1, ());
+
+        let metrics = martin_metrics(&graph, |_, path| path.split('/').next().unwrap().into())
+            .expect("canonical projection and module assignment");
+        assert_eq!(metrics.len(), 2);
+        assert_eq!(metrics[0].module, "a");
+        assert_eq!(metrics[0].afferent_coupling, 0);
+        assert_eq!(metrics[0].efferent_coupling, 1);
+        assert_eq!(metrics[0].instability, 1.0);
+        assert_eq!(metrics[1].module, "b");
+        assert_eq!(metrics[1].afferent_coupling, 2);
+        assert_eq!(metrics[1].efferent_coupling, 0);
+        assert_eq!(metrics[1].instability, 0.0);
+    }
+
+    #[test]
+    fn layering_adapter_reports_skip_edges_and_cyclic_components() {
+        let mut dag = DiGraph::<(), ()>::new();
+        let nodes = (0..3).map(|_| dag.add_node(())).collect::<Vec<_>>();
+        dag.add_edge(nodes[0], nodes[1], ());
+        dag.add_edge(nodes[1], nodes[2], ());
+        dag.add_edge(nodes[0], nodes[2], ());
+        let report = infer_layering(&dag).expect("small condensation is complete");
+        assert_eq!(report.components.len(), 3);
+        assert_eq!(report.layers.len(), 3);
+        assert!(report.violations.iter().any(|violation| {
+            violation.kind == libcpg::LayeringViolationKind::SkipLayer
+                && violation.layers_crossed == 2
+        }));
+
+        let mut cycle = DiGraph::<(), ()>::new();
+        let left = cycle.add_node(());
+        let right = cycle.add_node(());
+        cycle.add_edge(left, right, ());
+        cycle.add_edge(right, left, ());
+        let report = infer_layering(&cycle).expect("cyclic SCC still has a complete condensation");
+        assert_eq!(report.components, vec![vec![left, right]]);
+        assert!(
+            report.violations.iter().any(|violation| {
+                violation.kind == libcpg::LayeringViolationKind::CyclicComponent
+            })
+        );
+    }
+
+    #[test]
+    fn layering_adapter_is_stack_safe_on_a_deep_dependency_chain() {
+        std::thread::Builder::new()
+            .name("pgmcp-layering-small-stack".into())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                const NODE_COUNT: usize = 20_000;
+                let mut graph = DiGraph::<(), ()>::new();
+                let nodes = (0..NODE_COUNT)
+                    .map(|_| graph.add_node(()))
+                    .collect::<Vec<_>>();
+                for edge in nodes.windows(2) {
+                    graph.add_edge(edge[0], edge[1], ());
+                }
+                let report = infer_layering(&graph).expect("deep condensation remains complete");
+                assert_eq!(report.components.len(), NODE_COUNT);
+                assert_eq!(report.layers.len(), NODE_COUNT);
+                assert!(report.violations.is_empty());
+            })
+            .expect("spawn constrained-stack layering test")
+            .join()
+            .expect("layering adapter remains stack safe");
+    }
+
+    #[test]
+    fn connected_refinement_delegates_to_libcpg_and_stays_canonical() {
+        let mut graph = DiGraph::<(), ()>::new();
+        let nodes = (0..4).map(|_| graph.add_node(())).collect::<Vec<_>>();
+        graph.add_edge(nodes[0], nodes[1], ());
+        graph.add_edge(nodes[2], nodes[3], ());
+        let assignment = ProjectedCommunityAssignment {
+            communities: nodes.iter().copied().map(|node| (node, 0)).collect(),
+            num_communities: 1,
+            modularity: 0.0,
+        };
+
+        let refined = refine_communities_connected(&graph, &assignment, 1.0)
+            .expect("complete canonical assignment");
+        assert_eq!(refined.num_communities, 2);
+        assert_eq!(
+            refined.communities[&nodes[0]],
+            refined.communities[&nodes[1]]
+        );
+        assert_eq!(
+            refined.communities[&nodes[2]],
+            refined.communities[&nodes[3]]
+        );
+        assert_ne!(
+            refined.communities[&nodes[0]],
+            refined.communities[&nodes[2]]
+        );
+    }
+
+    #[test]
+    fn arbitrary_identity_hierarchy_adapter_preserves_external_ids() {
+        let nodes = [9001_i64, -4, 77, 12];
+        let metrics = hierarchy_metrics(
+            &nodes,
+            &[(77, -4), (12, 77), (9001, 77), (77, -4), (1_000_000, 12)],
+        )
+        .expect("libcpg hierarchy results cover the dense adapter domain");
+
+        assert_eq!(metrics[&-4].depth, 0);
+        assert_eq!(metrics[&-4].direct_children, 1);
+        assert_eq!(metrics[&77].depth, 1);
+        assert_eq!(metrics[&77].direct_children, 2);
+        assert_eq!(metrics[&12].depth, 2);
+        assert_eq!(metrics[&9001].depth, 2);
+    }
+
+    #[test]
+    fn hierarchy_adapter_is_stack_safe_on_a_deep_external_chain() {
+        std::thread::Builder::new()
+            .name("pgmcp-hierarchy-small-stack".into())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                const NODE_COUNT: i64 = 20_000;
+                let nodes = (0..NODE_COUNT).collect::<Vec<_>>();
+                let relations = (1..NODE_COUNT)
+                    .map(|child| (child, child - 1))
+                    .collect::<Vec<_>>();
+                let metrics = hierarchy_metrics(&nodes, &relations)
+                    .expect("deep dense remapping remains aligned");
+                assert_eq!(metrics.len(), NODE_COUNT as usize);
+                assert_eq!(metrics[&(NODE_COUNT - 1)].depth, (NODE_COUNT - 1) as u32);
+            })
+            .expect("spawn constrained-stack adapter test")
+            .join()
+            .expect("adapter and libcpg hierarchy analysis remain stack safe");
     }
 
     #[test]

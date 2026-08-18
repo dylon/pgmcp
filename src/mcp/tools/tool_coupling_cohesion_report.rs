@@ -166,7 +166,10 @@ pub async fn tool_coupling_cohesion_report(
         Some(l) if !l.is_empty() => ModuleBucketer::crate_aware(l, module_depth, 0),
         _ => ModuleBucketer::by_depth(module_depth),
     };
-    let mut module_metrics = compute_module_metrics_with(&code_graph, &bucketer);
+    let mut module_metrics =
+        compute_module_metrics_with(&code_graph, &bucketer).map_err(|error| {
+            McpError::internal_error(format!("libcpg Martin metrics failed: {error}"), None)
+        })?;
 
     // Per-file abstractness from the persisted, symbol-derived metric (computed
     // content-independently by the graph-analysis cron). Bucket-independent, so

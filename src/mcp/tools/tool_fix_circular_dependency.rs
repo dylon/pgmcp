@@ -89,7 +89,9 @@ pub async fn tool_fix_circular_dependency(
         McpError::internal_error(format!("Cycle enumeration failed: {error}"), None)
     })?;
     // Compute module metrics once; needed for SDP-based strategy selection.
-    let module_metrics = compute_module_metrics(&bundle.graph, 2);
+    let module_metrics = compute_module_metrics(&bundle.graph, 2).map_err(|error| {
+        McpError::internal_error(format!("libcpg Martin metrics failed: {error}"), None)
+    })?;
     // Abstractness from the persisted, symbol-derived per-file metric (single
     // source of truth) rather than a file-name heuristic.
     let file_abstractions: HashMap<String, bool> =
