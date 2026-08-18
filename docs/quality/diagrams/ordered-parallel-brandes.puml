@@ -1,0 +1,57 @@
+@startuml
+left to right direction
+
+skinparam backgroundColor #ffffff
+skinparam shadowing false
+skinparam defaultFontName "Inter"
+skinparam ArrowColor #334155
+skinparam rectangle {
+  BorderColor #334155
+  FontColor #0f172a
+  RoundCorner 8
+}
+skinparam note {
+  BackgroundColor #f8fafc
+  BorderColor #64748b
+  FontColor #0f172a
+}
+
+title Bit-exact source-parallel Brandes over libcpg
+
+rectangle "pgmcp petgraph\nnode + edge payloads" as Graph #dbeafe
+rectangle "Checked adapter\none deterministic CSR projection" as Projection #dcfce7
+rectangle "All-source preflight\n<latex>W = |V||E| \le W_{max}</latex>" as Budget #fef3c7
+rectangle "Canonical source order\ndense NodeId 0..n-1" as Sources #e0f2fe
+rectangle "Bounded WorkPool window\nat most 4p source tasks" as Pool #e0f2fe
+rectangle "libcpg source kernel\nraw contribution, normalized=false" as Kernel #dcfce7
+rectangle "Per-source one-result channels\ncompletion order may vary" as Channels #fae8ff
+rectangle "Ordered coordinator reduction\nchunk index 0, 1, ..., n-1" as Reduction #dcfce7
+rectangle "One directed normalization\n<latex>C_B(v)/(n-1)(n-2)</latex>" as Normalize #dcfce7
+rectangle "Checked identity remap\ncomplete finite NodeIndex scores" as Output #ede9fe
+rectangle "Typed failure\nno partial ranking" as Failure #fee2e2
+
+Graph --> Projection
+Projection --> Budget
+Budget --> Sources : within cap
+Budget --> Failure : over cap
+Sources --> Pool
+Pool --> Kernel : one source per indexed task
+Kernel --> Channels
+Channels --> Reduction : read receivers in index order
+Reduction --> Normalize
+Normalize --> Output
+Pool --> Failure : cancellation / shutdown
+Kernel --> Failure : analysis / invariant error
+
+note bottom of Reduction
+  Source granularity reconstructs the sequential
+  IEEE 754 addition order exactly. Sorting larger
+  partial sums would still change parenthesization.
+end note
+
+note bottom of Pool
+  CSR, channels, queues, predecessor lists,
+  and reverse-visit stacks are heap-backed.
+  Native-stack usage is graph-depth independent.
+end note
+@enduml

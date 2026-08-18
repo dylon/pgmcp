@@ -1,9 +1,8 @@
 //! Remaining pgmcp-native graph algorithms.
 //!
-//! Deterministic multi-level Louvain, PageRank, and sequential Brandes
-//! centrality are owned by libcpg and cross the checked adapter boundary. The
-//! parallel Brandes worker remains here until its ordered libcpg
-//! source-partition migration.
+//! Deterministic multi-level Louvain, PageRank, and Brandes centrality are
+//! owned by libcpg and cross the checked adapter boundary. This module retains
+//! only pgmcp's WorkPool orchestration for source-parallel Brandes.
 
 // Kept as the source-compatible public path while the implementation and
 // ownership live entirely in `libcpg_adapter`/libcpg.
@@ -12,238 +11,248 @@ pub use crate::graph::libcpg_adapter::{
     ProjectedCommunityAssignment as LouvainResult, louvain_communities,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
+use crossbeam_channel::{Receiver, RecvTimeoutError, bounded};
+use libcpg::{
+    AnalysisError, BetweennessOptions, CentralityKind, CentralityScores, analysis::GraphProjection,
+};
 use petgraph::Direction;
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
+use thiserror::Error;
+
+use crate::graph::libcpg_adapter::{
+    NodeCentralityError, remap_betweenness_centrality, to_projection,
+};
+
+const BRANDES_ANALYSIS: &str = "betweenness";
+const RESULT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Failure while orchestrating source-parallel libcpg Brandes work.
+#[derive(Debug, Error)]
+pub enum ParallelBetweennessError {
+    /// The checked libcpg projection or result boundary rejected the request.
+    #[error(transparent)]
+    NodeCentrality(#[from] NodeCentralityError),
+    /// The caller requested cancellation before every source was reduced.
+    #[error("parallel betweenness was cancelled before all source chunks completed")]
+    Cancelled,
+    /// The WorkPool shut down while a submitted source was still outstanding.
+    #[error("parallel betweenness WorkPool shut down while source chunk {chunk_index} was pending")]
+    PoolShutdown {
+        /// Canonical zero-based source-chunk index.
+        chunk_index: usize,
+    },
+    /// A worker exited or panicked before publishing its source result.
+    #[error("parallel betweenness worker disconnected before source chunk {chunk_index} completed")]
+    WorkerDisconnected {
+        /// Canonical zero-based source-chunk index.
+        chunk_index: usize,
+    },
+    /// Libcpg returned a result that violated the source-kernel contract.
+    #[error("parallel betweenness source chunk {chunk_index} returned an invalid result: {reason}")]
+    InvalidPartial {
+        /// Canonical zero-based source-chunk index.
+        chunk_index: usize,
+        /// Stable description of the violated invariant.
+        reason: &'static str,
+    },
+}
 
 /// Parallelized Brandes betweenness centrality via the WorkPool.
 ///
-/// Partitions the source-node set into chunks and evaluates each chunk on a
-/// WorkPool worker; partial contributions (`Vec<f64>` indexed by node.index())
-/// are summed into the final centrality. An owned `CompactGraph` snapshot is
-/// shared across workers via `Arc`, so no `Send`/`Sync` bound on `N`/`E` is
-/// required — the workers never touch the node/edge payloads.
+/// The petgraph is projected once into libcpg's immutable compressed-sparse-row
+/// (CSR) kernel. Each WorkPool item evaluates one canonical source with
+/// [`libcpg::accumulate_for_sources`]. Results may complete in any order, but a
+/// bounded coordinator window receives and reduces them in ascending source
+/// order.
 ///
-/// `should_cancel` is checked per chunk — a cancelled run leaves centrality
-/// partially summed (still returned, just not converged on all sources).
+/// Source-granular chunks are intentional. Floating-point addition is not
+/// associative, so combining multi-source partial sums cannot be bit-for-bit
+/// equal to the sequential kernel for every graph. Each worker therefore uses
+/// `normalized: false`; the coordinator reconstructs the sequential source
+/// addition order exactly, then applies directed normalization once. Worker
+/// count and scheduling consequently cannot change any result bit.
 ///
-/// Expected speed-up on n=7513 nodes with 32 threads: ~25×.
+/// Cancellation fails closed with [`ParallelBetweennessError::Cancelled`]; a
+/// partial ranking is never returned as complete. Graph traversal is
+/// stack-safe with respect to graph depth because libcpg uses heap-allocated
+/// queues, vectors, and an explicit reverse-visit stack.
 pub fn betweenness_centrality_parallel<N, E>(
     graph: &DiGraph<N, E>,
     work_pool: &Arc<crate::work_pool::pool::WorkPool>,
+    options: BetweennessOptions,
     should_cancel: Option<&(dyn Fn() -> bool + Sync)>,
-) -> HashMap<NodeIndex, f64> {
-    let nodes: Vec<NodeIndex> = graph.node_indices().collect();
-    let n = nodes.len();
-    let n_vec = max_node_idx(&nodes) + 1;
-
-    if n <= 2 {
-        return centrality_map_from_vec(&nodes, &vec![0.0; n_vec]);
+) -> Result<HashMap<NodeIndex, f64>, ParallelBetweennessError> {
+    if should_cancel.is_some_and(|cancel| cancel()) {
+        return Err(ParallelBetweennessError::Cancelled);
     }
 
-    // Chunk size: 4× active_threads keeps per-task overhead small while
-    // allowing the scaler to see real queue depth and add workers.
-    let active = work_pool.active_workers().max(1);
-    let chunk_size = n.div_ceil(active * 4).max(1);
+    let (projection, back_map) = to_projection(graph, |_| 1.0);
+    enforce_parallel_brandes_budget(&projection, options)?;
 
-    // Channel for partial centrality vectors from worker chunks.
-    let (tx, rx) = crossbeam_channel::unbounded::<Vec<f64>>();
+    let projection = Arc::new(projection);
+    let mut total = vec![0.0; projection.node_count()];
+    let window = projection
+        .node_count()
+        .min(work_pool.active_workers().max(1).saturating_mul(4))
+        .max(1);
+    let mut pending = VecDeque::with_capacity(window);
+    let worker_options = BetweennessOptions {
+        normalized: false,
+        max_work: options.max_work,
+    };
 
-    // Closures captured by WorkPool::submit must be 'static, so we cannot hold
-    // a borrow of `graph`. Instead we build an owned `CompactGraph` (plain
-    // NodeIndex offsets, no `N`/`E` payloads) that workers share via `Arc`.
-    let adj: Arc<CompactGraph> = Arc::new(CompactGraph::from_graph(graph));
-
-    let num_chunks = nodes.len().div_ceil(chunk_size);
-
-    for chunk in nodes.chunks(chunk_size) {
-        let sources: Vec<NodeIndex> = chunk.to_vec();
-        let adj = Arc::clone(&adj);
-        let tx = tx.clone();
-        let cancel_snapshot = should_cancel.is_some();
-
+    for (chunk_index, &source) in projection.nodes.iter().enumerate() {
+        if should_cancel.is_some_and(|cancel| cancel()) {
+            return Err(ParallelBetweennessError::Cancelled);
+        }
+        let (sender, receiver) = bounded(1);
+        let worker_projection = Arc::clone(&projection);
         work_pool.submit(
             move || {
-                if cancel_snapshot {
-                    // Can't thread non-'static fn pointers through the
-                    // work pool; the caller's `should_cancel` is checked
-                    // before chunk submission. A per-task check would
-                    // require boxing into Arc<dyn Fn>, worth doing if
-                    // cancellation latency is critical.
-                }
-                let mut local = vec![0.0_f64; adj.n_vec];
-                adj.accumulate_brandes_into(&sources, &mut local);
-                let _ = tx.send(local);
+                let result =
+                    libcpg::accumulate_for_sources(&worker_projection, &[source], worker_options);
+                let _ = sender.send(result);
             },
             crate::work_pool::pool::Priority::Low,
         );
-    }
+        pending.push_back((chunk_index, receiver));
 
-    drop(tx); // close sender copy; rx sees disconnect after all workers finish
-
-    let mut centrality_vec = vec![0.0_f64; n_vec];
-    let mut received = 0usize;
-    while received < num_chunks {
-        match rx.recv() {
-            Ok(partial) => {
-                for (dst, src) in centrality_vec.iter_mut().zip(partial.iter()) {
-                    *dst += *src;
-                }
-                received += 1;
-                if let Some(cancel) = should_cancel
-                    && cancel()
-                {
-                    // Stop waiting; return what we have so far. Remaining
-                    // workers will still complete but their results are
-                    // discarded via the dropped receiver.
-                    break;
-                }
-            }
-            Err(_) => break, // all senders dropped — everything processed
+        if pending.len() == window {
+            reduce_next_source(
+                &mut pending,
+                &projection,
+                &mut total,
+                work_pool,
+                should_cancel,
+            )?;
         }
     }
 
-    // Normalize for directed graph: divide by (n-1)(n-2)
-    let norm = ((n - 1) * (n - 2)) as f64;
-    for v in centrality_vec.iter_mut() {
-        *v /= norm;
+    while !pending.is_empty() {
+        reduce_next_source(
+            &mut pending,
+            &projection,
+            &mut total,
+            work_pool,
+            should_cancel,
+        )?;
     }
 
-    centrality_map_from_vec(&nodes, &centrality_vec)
+    if options.normalized && projection.node_count() > 2 {
+        let denominator = ((projection.node_count() - 1) * (projection.node_count() - 2)) as f64;
+        total.iter_mut().for_each(|score| *score /= denominator);
+    }
+
+    let centrality = CentralityScores {
+        kind: CentralityKind::Betweenness,
+        nodes: projection.nodes.clone(),
+        scores: total,
+        iterations: projection.node_count(),
+        converged: true,
+    };
+    let projected = remap_betweenness_centrality(&centrality, &back_map)?;
+    Ok(projected.scores.into_iter().collect())
 }
 
-/// Compact representation of the graph for parallel Brandes workers.
-///
-/// Stores outgoing adjacency as flat Vec<NodeIndex> + offsets so workers
-/// can share the graph via `Arc<CompactGraph>` without needing a lifetime
-/// on the original petgraph reference.
-struct CompactGraph {
-    /// For each node index i, `out_neighbors[out_offsets[i]..out_offsets[i+1]]`
-    /// gives its outgoing neighbors.
-    out_neighbors: Vec<NodeIndex>,
-    out_offsets: Vec<usize>,
-    /// Total slots in centrality_vec (max_node_index + 1).
-    n_vec: usize,
-    /// Node count (number of actual nodes).
-    #[allow(dead_code)]
-    n: usize,
+fn enforce_parallel_brandes_budget(
+    projection: &GraphProjection,
+    options: BetweennessOptions,
+) -> Result<(), ParallelBetweennessError> {
+    let needed = (projection.node_count() as u64).saturating_mul(projection.edge_count() as u64);
+    if needed <= options.max_work {
+        return Ok(());
+    }
+    Err(NodeCentralityError::Analysis {
+        analysis: BRANDES_ANALYSIS,
+        source: AnalysisError::BudgetExceeded {
+            analysis: BRANDES_ANALYSIS,
+            unit: "edge visits",
+            needed,
+            cap: options.max_work,
+        },
+    }
+    .into())
 }
 
-impl CompactGraph {
-    fn from_graph<N, E>(graph: &DiGraph<N, E>) -> Self {
-        let nodes: Vec<NodeIndex> = graph.node_indices().collect();
-        let n_vec = nodes.iter().map(|n| n.index()).max().unwrap_or(0) + 1;
+fn reduce_next_source(
+    pending: &mut VecDeque<(usize, Receiver<Result<CentralityScores, AnalysisError>>)>,
+    projection: &GraphProjection,
+    total: &mut [f64],
+    work_pool: &crate::work_pool::pool::WorkPool,
+    should_cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(), ParallelBetweennessError> {
+    let (chunk_index, receiver) = pending
+        .pop_front()
+        .expect("reduce_next_source is called only for a non-empty pending queue");
+    let partial = receive_source_result(chunk_index, &receiver, work_pool, should_cancel)?
+        .map_err(|source| NodeCentralityError::Analysis {
+            analysis: BRANDES_ANALYSIS,
+            source,
+        })?;
 
-        // Build degree count per node, then prefix-sum to offsets.
-        let mut out_count = vec![0usize; n_vec];
-        for node in &nodes {
-            let deg = graph.neighbors_directed(*node, Direction::Outgoing).count();
-            out_count[node.index()] = deg;
-        }
-
-        let mut out_offsets = vec![0usize; n_vec + 1];
-        for i in 0..n_vec {
-            out_offsets[i + 1] = out_offsets[i] + out_count[i];
-        }
-        let total_edges = out_offsets[n_vec];
-        let mut out_neighbors = vec![NodeIndex::new(0); total_edges];
-
-        let mut cursor = out_offsets.clone();
-        for node in &nodes {
-            for nb in graph.neighbors_directed(*node, Direction::Outgoing) {
-                let idx = node.index();
-                out_neighbors[cursor[idx]] = nb;
-                cursor[idx] += 1;
-            }
-        }
-
-        Self {
-            out_neighbors,
-            out_offsets,
-            n_vec,
-            n: nodes.len(),
-        }
+    if partial.kind != CentralityKind::Betweenness {
+        return Err(ParallelBetweennessError::InvalidPartial {
+            chunk_index,
+            reason: "centrality kind is not betweenness",
+        });
+    }
+    if partial.nodes != projection.nodes {
+        return Err(ParallelBetweennessError::InvalidPartial {
+            chunk_index,
+            reason: "node vector is not the canonical projection order",
+        });
+    }
+    if partial.scores.len() != total.len() {
+        return Err(ParallelBetweennessError::InvalidPartial {
+            chunk_index,
+            reason: "score vector is not aligned with the projection",
+        });
+    }
+    if partial.iterations != 1 || !partial.converged {
+        return Err(ParallelBetweennessError::InvalidPartial {
+            chunk_index,
+            reason: "source traversal metadata is incomplete",
+        });
+    }
+    if partial.scores.iter().any(|score| !score.is_finite()) {
+        return Err(ParallelBetweennessError::InvalidPartial {
+            chunk_index,
+            reason: "score vector contains a non-finite value",
+        });
     }
 
-    fn accumulate_brandes_into(&self, sources: &[NodeIndex], centrality_vec: &mut [f64]) {
-        let n_vec = self.n_vec;
-        let mut pred: Vec<Vec<NodeIndex>> = (0..n_vec).map(|_| Vec::new()).collect();
-        let mut sigma: Vec<f64> = vec![0.0; n_vec];
-        let mut dist: Vec<i64> = vec![-1; n_vec];
-        let mut delta: Vec<f64> = vec![0.0; n_vec];
-        let mut stack: Vec<NodeIndex> = Vec::with_capacity(n_vec);
-        let mut queue: std::collections::VecDeque<NodeIndex> =
-            std::collections::VecDeque::with_capacity(n_vec);
-
-        for &s in sources {
-            for p in pred.iter_mut() {
-                p.clear();
-            }
-            for v in sigma.iter_mut() {
-                *v = 0.0;
-            }
-            for v in dist.iter_mut() {
-                *v = -1;
-            }
-            for v in delta.iter_mut() {
-                *v = 0.0;
-            }
-            stack.clear();
-            queue.clear();
-
-            sigma[s.index()] = 1.0;
-            dist[s.index()] = 0;
-            queue.push_back(s);
-
-            while let Some(v) = queue.pop_front() {
-                stack.push(v);
-                let d_v = dist[v.index()];
-                let begin = self.out_offsets[v.index()];
-                let end = self.out_offsets[v.index() + 1];
-                for &w in &self.out_neighbors[begin..end] {
-                    if dist[w.index()] < 0 {
-                        dist[w.index()] = d_v + 1;
-                        queue.push_back(w);
-                    }
-                    if dist[w.index()] == d_v + 1 {
-                        sigma[w.index()] += sigma[v.index()];
-                        pred[w.index()].push(v);
-                    }
-                }
-            }
-
-            while let Some(w) = stack.pop() {
-                let sigma_w = sigma[w.index()];
-                if sigma_w > 0.0 {
-                    let delta_w = delta[w.index()];
-                    let preds = &pred[w.index()];
-                    for &p in preds {
-                        let contrib = (sigma[p.index()] / sigma_w) * (1.0 + delta_w);
-                        delta[p.index()] += contrib;
-                    }
-                }
-                if w != s {
-                    centrality_vec[w.index()] += delta[w.index()];
-                }
-            }
-        }
+    for (aggregate, contribution) in total.iter_mut().zip(partial.scores) {
+        *aggregate += contribution;
     }
+    Ok(())
 }
 
-#[inline]
-fn max_node_idx(nodes: &[NodeIndex]) -> usize {
-    nodes.iter().map(|n| n.index()).max().unwrap_or(0)
-}
-
-fn centrality_map_from_vec(nodes: &[NodeIndex], vec: &[f64]) -> HashMap<NodeIndex, f64> {
-    let mut map = HashMap::with_capacity(nodes.len());
-    for &n in nodes {
-        map.insert(n, vec[n.index()]);
+fn receive_source_result(
+    chunk_index: usize,
+    receiver: &Receiver<Result<CentralityScores, AnalysisError>>,
+    work_pool: &crate::work_pool::pool::WorkPool,
+    should_cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<Result<CentralityScores, AnalysisError>, ParallelBetweennessError> {
+    loop {
+        if should_cancel.is_some_and(|cancel| cancel()) {
+            return Err(ParallelBetweennessError::Cancelled);
+        }
+        match receiver.recv_timeout(RESULT_POLL_INTERVAL) {
+            Ok(result) => return Ok(result),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(ParallelBetweennessError::WorkerDisconnected { chunk_index });
+            }
+            Err(RecvTimeoutError::Timeout) if work_pool.is_shutdown() => {
+                return Err(ParallelBetweennessError::PoolShutdown { chunk_index });
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
     }
-    map
 }
 
 /// Find strongly connected components with more than one node (dependency cycles).
@@ -340,23 +349,14 @@ mod tests {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let pool = Arc::new(WorkPool::new(2, 4, 4, Arc::clone(&shutdown)));
-        let par = betweenness_centrality_parallel(&graph, &pool, None);
+        let par =
+            betweenness_centrality_parallel(&graph, &pool, BetweennessOptions::default(), None)
+                .expect("parallel Brandes fixture is within the default budget");
 
         shutdown.store(true, std::sync::atomic::Ordering::Release);
         // Pool drops; worker threads exit.
 
-        assert_eq!(seq.len(), par.len());
-        for (node, &seq_val) in &seq {
-            let par_val = par[node];
-            assert!(
-                (seq_val - par_val).abs() < 1e-9,
-                "node {:?}: seq={} par={} (diff={})",
-                node,
-                seq_val,
-                par_val,
-                (seq_val - par_val).abs()
-            );
-        }
+        assert_eq!(par, seq, "ordered reduction must be bit-for-bit exact");
     }
 
     #[test]
@@ -373,29 +373,11 @@ mod tests {
         let graph: DiGraph<FileNode, EdgeWeight> = DiGraph::new();
         let shutdown = Arc::new(AtomicBool::new(false));
         let pool = Arc::new(WorkPool::new(2, 2, 2, Arc::clone(&shutdown)));
-        let result = betweenness_centrality_parallel(&graph, &pool, None);
+        let result =
+            betweenness_centrality_parallel(&graph, &pool, BetweennessOptions::default(), None)
+                .expect("empty parallel Brandes fixture is valid");
         assert!(result.is_empty());
         shutdown.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    #[test]
-    fn test_compact_graph_preserves_adjacency() {
-        let graph = make_test_graph(10);
-        let compact = CompactGraph::from_graph(&graph);
-        for node in graph.node_indices() {
-            let original: std::collections::HashSet<NodeIndex> = graph
-                .neighbors_directed(node, Direction::Outgoing)
-                .collect();
-            let begin = compact.out_offsets[node.index()];
-            let end = compact.out_offsets[node.index() + 1];
-            let compact_neighbors: std::collections::HashSet<NodeIndex> =
-                compact.out_neighbors[begin..end].iter().copied().collect();
-            assert_eq!(
-                original, compact_neighbors,
-                "adjacency mismatch for node {:?}",
-                node
-            );
-        }
     }
 
     // ========================================================================
@@ -453,21 +435,22 @@ mod tests {
                 "SCCs do not cover every node");
         }
 
-        /// Parallel Brandes ≈ sequential Brandes on small graphs.
+        /// Ordered parallel Brandes is bit-for-bit equal to sequential Brandes.
         #[test]
         fn prop_brandes_parallel_matches_sequential(n in 4usize..20) {
             let graph = make_test_graph(n);
             let seq = betweenness_scores(&graph);
             let shutdown = Arc::new(AtomicBool::new(false));
             let pool = Arc::new(WorkPool::new(2, 4, 4, Arc::clone(&shutdown)));
-            let par = betweenness_centrality_parallel(&graph, &pool, None);
+            let par = betweenness_centrality_parallel(
+                &graph,
+                &pool,
+                BetweennessOptions::default(),
+                None,
+            )
+            .expect("generated parallel Brandes fixture is within the default budget");
             shutdown.store(true, std::sync::atomic::Ordering::Release);
-            prop_assert_eq!(seq.len(), par.len());
-            for (&node, &seq_val) in &seq {
-                let par_val = par[&node];
-                prop_assert!((seq_val - par_val).abs() < 1e-9,
-                    "node {:?}: seq={} par={}", node, seq_val, par_val);
-            }
+            prop_assert_eq!(par, seq);
         }
 
         /// For small graphs (n ≤ 2) betweenness is all zero.

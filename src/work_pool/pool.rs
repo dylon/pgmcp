@@ -223,6 +223,14 @@ impl WorkPool {
         self.max_threads
     }
 
+    /// Returns whether shutdown has been requested for this pool.
+    ///
+    /// Coordinators waiting on task-owned response channels use this signal to
+    /// fail closed instead of waiting forever after workers have exited.
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
     /// Signal shutdown (non-blocking).
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);

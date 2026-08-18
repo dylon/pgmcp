@@ -1545,6 +1545,23 @@ pub fn betweenness_centrality<N, E>(
     )
 }
 
+/// Checks and remaps an already-computed libcpg Brandes score vector.
+///
+/// This crate-visible seam lets pgmcp's WorkPool coordinator retain the same
+/// identity, alignment, and finite-score checks as the sequential adapter
+/// without duplicating them in its scheduling layer.
+pub(crate) fn remap_betweenness_centrality(
+    centrality: &CentralityScores,
+    back_map: &[NodeIndex],
+) -> Result<ProjectedNodeCentrality, NodeCentralityError> {
+    remap_node_centrality(
+        "betweenness",
+        CentralityKind::Betweenness,
+        centrality,
+        back_map,
+    )
+}
+
 /// Computes reverse PageRank with libcpg and remaps every node score.
 ///
 /// The projection reverses edge direction inside libcpg while retaining

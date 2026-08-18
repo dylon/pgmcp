@@ -24,6 +24,7 @@ use libcpg::{AnalysisError, BetweennessOptions, PageRankOptions, analysis::k_cor
 use petgraph::graph::{DiGraph, NodeIndex};
 use thiserror::Error;
 
+use crate::graph::algorithms::ParallelBetweennessError;
 use crate::graph::libcpg_adapter::{
     CommunityDetectionError, DistanceCentrality, DistanceCentralityError, NodeCentralityError,
     ProjectedNodeCentrality, betweenness_centrality, distance_centrality, louvain_communities,
@@ -110,6 +111,9 @@ pub enum CallGraphError {
     /// A checked libcpg node-centrality adapter rejected input or output.
     #[error(transparent)]
     NodeCentrality(#[from] NodeCentralityError),
+    /// WorkPool orchestration failed before all Brandes sources were reduced.
+    #[error(transparent)]
+    ParallelBetweenness(#[from] ParallelBetweennessError),
     /// A checked libcpg distance-centrality adapter rejected input or output.
     #[error(transparent)]
     DistanceCentrality(#[from] DistanceCentralityError),
@@ -316,8 +320,9 @@ impl CallGraph {
                 let scores = crate::graph::algorithms::betweenness_centrality_parallel(
                     &self.graph,
                     wp,
+                    BetweennessOptions::default(),
                     None,
-                );
+                )?;
                 self.remap("parallel betweenness", &scores)
             }
             None => {

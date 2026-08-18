@@ -21,6 +21,7 @@ use tracing::{error, info};
 use crate::db::DbClient;
 use crate::db::disk_read::{DiskReadOutcome, read_disk_verified};
 use crate::graph::algorithms;
+use crate::graph::algorithms::ParallelBetweennessError;
 use crate::graph::builder::{FileMetaRow, GraphEdgeRow};
 use crate::graph::cargo_layout::CrateLayout;
 use crate::graph::import_extractor::{self, RawImport};
@@ -43,6 +44,8 @@ enum GraphAnalysisError {
     Database(#[from] sqlx::Error),
     #[error(transparent)]
     Centrality(#[from] NodeCentralityError),
+    #[error(transparent)]
+    ParallelBetweenness(#[from] ParallelBetweennessError),
     #[error("{analysis} did not converge within {iterations} iterations")]
     NotConverged {
         analysis: &'static str,
@@ -380,7 +383,12 @@ async fn analyze_project(
 
     // Compute betweenness centrality (parallel when a WorkPool is provided).
     let betweenness = match work_pool {
-        Some(wp) => algorithms::betweenness_centrality_parallel(&code_graph.graph, wp, None),
+        Some(wp) => algorithms::betweenness_centrality_parallel(
+            &code_graph.graph,
+            wp,
+            BetweennessOptions::default(),
+            None,
+        )?,
         None => betweenness_centrality(&code_graph.graph, BetweennessOptions::default())?
             .scores
             .into_iter()
