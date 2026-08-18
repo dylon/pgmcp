@@ -23,8 +23,11 @@
 //!
 //! The builder half of that key is what keeps the cache honest across libcpg and
 //! grammar upgrades: a content-addressed cache is sound only while the function
-//! producing it is fixed (ADR-043 §4). Bump the signature whenever libcpg, its
-//! grammar, or [`build`] changes; the cache then invalidates once and re-warms.
+//! producing it is fixed (ADR-043 §4). The builder enables libcpg's bounded
+//! call-resolution phase before DFG extraction, so cached graphs carry the
+//! resolved targets and interprocedural value edges required by metrics and
+//! taint. Bump the signature whenever libcpg, its grammar, or [`build`] changes;
+//! the cache then invalidates once and re-warms.
 
 pub mod analysis;
 pub mod anchor;

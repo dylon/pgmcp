@@ -4,7 +4,7 @@
 //! pgmcp's persisted language vocabulary onto every libcpg Mode-A frontend
 //! enabled by the `lang-all` feature.
 
-use libcpg::{CodePropertyGraph, CpgBuilder, Language, TreeSitterCpgBuilder};
+use libcpg::{CodePropertyGraph, CpgBuilder, CpgBuilderConfig, Language, TreeSitterCpgBuilder};
 use rmcp::ErrorData as McpError;
 
 pub fn map_language(pgmcp_language: &str) -> Option<Language> {
@@ -30,14 +30,21 @@ pub fn map_language(pgmcp_language: &str) -> Option<Language> {
 }
 
 pub fn build(source: &str, language: Language) -> Result<CodePropertyGraph, McpError> {
-    TreeSitterCpgBuilder::new()
-        .build(source, language)
-        .map_err(|e| {
-            McpError::internal_error(
-                format!("{} CPG construction failed: {e}", language.name()),
-                None,
-            )
-        })
+    TreeSitterCpgBuilder::with_config(CpgBuilderConfig {
+        // Call resolution must precede DFG extraction: libcpg's parameter and
+        // return edges, LCOM4 method-call evidence, and summary-based taint
+        // analysis all consume the uniquely supported targets materialized by
+        // this phase.
+        resolve_imports: true,
+        ..CpgBuilderConfig::default()
+    })
+    .build(source, language)
+    .map_err(|e| {
+        McpError::internal_error(
+            format!("{} CPG construction failed: {e}", language.name()),
+            None,
+        )
+    })
 }
 
 /// Compatibility wrapper retained for callers/tests that explicitly build Rust.
@@ -76,5 +83,28 @@ mod tests {
                 language.name()
             );
         }
+    }
+
+    #[test]
+    fn resolves_supported_calls_before_dataflow_extraction() {
+        let graph = build(
+            "fn helper(value: i32) -> i32 { value }\nfn caller() { let _ = helper(7); }",
+            Language::Rust,
+        )
+        .expect("resolved Rust CPG");
+
+        assert!(graph.calls().any(|call| matches!(
+            call.kind,
+            libcpg::CpgNodeKind::Call {
+                target: Some(_),
+                ..
+            }
+        )));
+        assert!(graph.edges().any(|edge| matches!(
+            edge.kind,
+            libcpg::CpgEdgeKind::DataFlow(
+                libcpg::DfgEdgeKind::Parameter | libcpg::DfgEdgeKind::ReturnValue
+            )
+        )));
     }
 }

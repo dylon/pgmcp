@@ -59,7 +59,7 @@ const MAX_CPG_CACHE_BLOB_BYTES: usize = 256 * 1024 * 1024;
 /// operator reading `cpg_cache` should be able to tell what produced a row —
 /// following the `pgmcp-pattern-embedding-v6` / `pgmcp-topics-v3` idiom.
 pub const CPG_BUILDER_SIGNATURE: &str =
-    "libcpg-0.1.1+petgraph-0.7+cache-wire-v1+ts-0.26.11+lang-all+scc-complexity-locations-v2";
+    "libcpg-0.1.1+petgraph-0.7+cache-wire-v1+ts-0.26.11+lang-all+resolved-calls-dfg-v3";
 
 /// True when a cached row may be served: it must have been built from the same
 /// source **and** by the current builder.
@@ -918,6 +918,7 @@ mod tests {
         assert!(!CPG_BUILDER_SIGNATURE.is_empty());
         assert!(CPG_BUILDER_SIGNATURE.contains("libcpg"));
         assert!(CPG_BUILDER_SIGNATURE.contains("cache-wire-v1"));
+        assert!(CPG_BUILDER_SIGNATURE.contains("resolved-calls-dfg"));
     }
 
     #[test]
