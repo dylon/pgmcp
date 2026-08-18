@@ -33,6 +33,8 @@ The long-form reference docs are organised by purpose under [`docs/`](docs/):
 | REST API endpoints (alongside MCP) | [`docs/rest-api.md`](docs/rest-api.md) |
 | MCP capabilities (Tools, Resources, Completions, Logging, Tasks) | [`docs/mcp-capabilities.md`](docs/mcp-capabilities.md) |
 | Prometheus metrics + adaptive thread pool + pipeline observability | [`docs/monitoring.md`](docs/monitoring.md) |
+| Live libcpg-backed cohesion, clone, taint, and injection analysis | [`docs/quality/live-cpg-analysis.md`](docs/quality/live-cpg-analysis.md) |
+| Code-quality metric semantics and interpretation | [`docs/quality/code-quality-metrics.md`](docs/quality/code-quality-metrics.md) |
 
 Design-track documentation (forward-looking architectural designs):
 

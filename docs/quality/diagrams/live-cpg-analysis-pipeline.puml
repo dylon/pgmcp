@@ -1,0 +1,87 @@
+@startuml
+left to right direction
+
+skinparam backgroundColor #ffffff
+skinparam shadowing false
+skinparam defaultFontName "Inter"
+skinparam ArrowColor #334155
+skinparam rectangle {
+  BorderColor #334155
+  FontColor #0f172a
+  RoundCorner 8
+}
+skinparam note {
+  BackgroundColor #f8fafc
+  BorderColor #64748b
+  FontColor #0f172a
+}
+
+title Live CPG analysis: one typed semantic path
+
+actor "MCP client" as Client #e0e7ff
+rectangle "Validated parameters\nproject · scope · threshold · limit" as Params #e0e7ff
+database "PostgreSQL index\nfile ids · language · content" as Pg #e2e8f0
+rectangle "LiveProject admission\n≤10,000 files\n≤2,000,000 nodes\n≤8,000,000 edges" as Load #dcfce7
+rectangle "CpgService\ncontent hash + builder signature" as Service #dcfce7
+rectangle "libcpg frontends\ntyped AST / CFG / DFG" as Frontend #ccfbf1
+rectangle "Unsupported-language\nordered coverage evidence" as Unsupported #fef3c7
+rectangle "Per-file live CPGs\nstable path/id order" as Files #ccfbf1
+
+package "Per-file route" #eff6ff {
+  rectangle "Exact method-field graph\n<latex>\mathrm{LCOM4}=\kappa(G_C)</latex>" as Lcom #dbeafe
+  rectangle "Resolved per-file calls\n+ bounded IFDS taint" as FileTaint #dbeafe
+}
+
+package "Composed-program route" #f5f3ff {
+  rectangle "Collision-free merge\n+ file scopes" as Merge #ede9fe
+  rectangle "Import overlay\n+ evidence-bounded calls" as Resolve #ede9fe
+  rectangle "Exact Type-1..4\nclone classes" as Clones #fef3c7
+  rectangle "Bounded project IFDS\ntaint summaries + witnesses" as ProjectTaint #fef3c7
+  rectangle "Injection projection\ncommand · SQL · eval" as Injection #fef3c7
+}
+
+rectangle "Stable source anchors\ncoverage · caps · issues · resolution" as Evidence #dcfce7
+rectangle "Bounded canonical JSON\nomitted/truncated evidence" as Json #e0e7ff
+rectangle "Typed failure\nno partial admission or fallback" as Failure #fee2e2
+
+Client --> Params
+Params --> Pg
+Pg --> Load
+Load --> Service
+Service --> Frontend
+Frontend --> Files
+Service --> Unsupported : no frontend
+
+Files --> Lcom
+Files --> FileTaint
+Files --> Merge
+Merge --> Resolve
+Resolve --> Clones
+Resolve --> ProjectTaint
+ProjectTaint --> Injection
+
+Lcom --> Evidence
+FileTaint --> Evidence
+Clones --> Evidence
+ProjectTaint --> Evidence
+Injection --> Evidence
+Unsupported --> Evidence
+Evidence --> Json
+Json --> Client
+
+Params --> Failure : invalid value
+Load --> Failure : admission cap
+Resolve --> Failure : composed-edge cap
+Clones --> Failure : pair / PDG / VF2 cap
+Evidence --> Failure : missing anchor / enrichment error
+
+note bottom of Files
+  pgmcp never reparses source here.
+  The only program IR is libcpg's typed CPG.
+end note
+
+note bottom of Evidence
+  IFDS caps remain response evidence.
+  Admission and clone-search caps fail explicitly.
+end note
+@enduml

@@ -18,6 +18,7 @@ Use this document in three ways:
 | Understand a project's current health      | [Quality report aggregation](#quality-report-aggregation)                 | `pgmcp tool quality_report project=<name> format=markdown`            |
 | Investigate architecture risk              | [Architecture metrics](#architecture-metrics)                             | `architecture_quality`, `architecture_violations`, `architecture_dsm` |
 | Investigate design or maintainability risk | [Design and maintainability metrics](#design-and-maintainability-metrics) | `design_metrics`, `complexity_hotspots`, `code_on_fire`               |
+| Inspect exact cohesion, structural clones, or taint | [Live CPG analysis](live-cpg-analysis.md)                               | `lcom4`, `lsh_clone_detection`, `taint_analysis`                      |
 | Investigate concurrency risk               | [Concurrency and safety metrics](#concurrency-and-safety-metrics)         | `deadlock_candidates`, `panic_paths`, `unsafe_clusters`               |
 
 ## Core vocabulary
@@ -568,13 +569,26 @@ complex methods, or both.
 
 ### LCOM4 cohesion
 
-LCOM4 is a cohesion metric. Conceptually, build a graph whose vertices are
-methods; connect two methods when they share a field or target. Then:
+LCOM4 is the exact Hitz–Montazeri cohesion projection over libcpg's typed
+method-field evidence. For nominal type $`C`$, let $`M_C`$ be its owned methods
+and $`A(m)`$ the owned fields read or written by method $`m`$. Build the
+undirected graph $`G_C=(M_C,E_C)`$ where:
 
-`LCOM4 = connected_component_count(method_graph)`.
+```math
+E_C = \left\{\{m,n\} \mid m,n \in M_C,\;m\ne n,\;
+\left(A(m)\cap A(n)\ne\varnothing\right)
+\lor \operatorname{calls}(m,n)
+\lor \operatorname{calls}(n,m)\right\}.
+```
 
-pgmcp approximates this from function call targets inside a class/struct/trait
-container. `LCOM4 ≥ 2` indicates multiple unrelated responsibilities.
+The call predicate requires a uniquely resolved call between owned methods.
+LCOM4 is the component count $`\operatorname{LCOM4}(C)=\kappa(G_C)`$, computed
+with an iterative disjoint-set forest. The public tool reports only containers
+with at least two methods and LCOM4 at least 2. Such a result is a review signal
+for separable responsibilities, not an automatic refactoring verdict. See
+[Live Code Property Graph analysis](live-cpg-analysis.md#exact-lcom4-cohesion)
+for the complete evidence contract, ordering, limits, examples, and scientific
+reference.
 
 ### Design smells
 

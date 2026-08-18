@@ -1,0 +1,71 @@
+@startuml
+left to right direction
+
+skinparam backgroundColor #ffffff
+skinparam shadowing false
+skinparam defaultFontName "Inter"
+skinparam ArrowColor #334155
+skinparam rectangle {
+  BorderColor #334155
+  FontColor #0f172a
+  RoundCorner 8
+}
+skinparam note {
+  BackgroundColor #f8fafc
+  BorderColor #64748b
+  FontColor #0f172a
+}
+
+title Clone analysis keeps structural proof separate from retrieval candidates
+
+rectangle "Import-aware\nlive program CPG" as Cpg #ccfbf1
+rectangle "Indexed chunk embeddings\nactive model signature" as Embeddings #e2e8f0
+
+package "Exact libcpg channel" #ecfccb {
+  rectangle "Type-1\nretained syntax identity" as T1 #dcfce7
+  rectangle "Type-2\nidentifier/literal abstraction" as T2 #dcfce7
+  rectangle "Type-3\nmultiset Jaccard threshold" as T3 #fef3c7
+  rectangle "Type-4\nWL prefilter + bounded PDG VF2" as T4 #ede9fe
+  rectangle "Deterministic connected classes\nstrongest type + minimum edge score" as Exact #dcfce7
+}
+
+package "Embedding candidate channel" #eff6ff {
+  rectangle "64 seeded Gaussian hyperplanes\n<latex>h_i(x)=\mathbf{1}[r_i\cdot x\ge 0]</latex>" as Hash #dbeafe
+  rectangle "4 × 16-bit bands\nshared band admits candidate" as Bands #dbeafe
+  rectangle "Exact cosine filter + rank\n<latex>\frac{x\cdot y}{\lVert x\rVert_2\lVert y\rVert_2}</latex>" as Cosine #fef3c7
+  rectangle "Semantic inspection candidates" as Candidate #dbeafe
+}
+
+rectangle "exact_clone_classes\nType-1..4 evidence" as ExactOut #dcfce7
+rectangle "embedding_pairs\nretrieval evidence" as EmbedOut #dbeafe
+rectangle "Explicit error\nno silent pair omission" as Error #fee2e2
+
+Cpg --> T1
+Cpg --> T2
+Cpg --> T3
+Cpg --> T4
+T1 --> Exact
+T2 --> Exact
+T3 --> Exact
+T4 --> Exact
+Exact --> ExactOut
+
+Embeddings --> Hash
+Hash --> Bands
+Bands --> Cosine
+Cosine --> Candidate
+Candidate --> EmbedOut
+
+T3 --> Error : pair cap
+T4 --> Error : PDG / VF2 cap
+Bands --> Error : >100,000 pairs
+Embeddings --> Error : >5,000 chunks
+
+note bottom of ExactOut
+  Structural classification is owned by libcpg.
+end note
+
+note bottom of EmbedOut
+  Never relabel an embedding pair as a clone class.
+end note
+@enduml

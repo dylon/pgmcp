@@ -1,0 +1,63 @@
+@startuml
+top to bottom direction
+
+skinparam backgroundColor #ffffff
+skinparam shadowing false
+skinparam defaultFontName "Inter"
+skinparam ArrowColor #334155
+skinparam rectangle {
+  BorderColor #334155
+  FontColor #0f172a
+  RoundCorner 8
+}
+skinparam note {
+  BackgroundColor #f8fafc
+  BorderColor #64748b
+  FontColor #0f172a
+}
+
+title Evidence required before interpreting a taint result
+
+rectangle "Bounded libcpg run(s)\nfindings + witnesses + evidence" as Run #ccfbf1
+rectangle "<<decision>>\nAny solver cap\nor structural/lattice issue?" as Solver #fef3c7
+rectangle "modeled_scope_complete = false\nretain cap_events and issues" as ModeledNo #fee2e2
+rectangle "modeled_scope_complete = true" as ModeledYes #dcfce7
+rectangle "<<decision>>\nAny indexed file\nuses an unsupported language?" as Language #fef3c7
+rectangle "complete = false\nretain solver and/or unsupported evidence" as CompleteNo #fef3c7
+rectangle "complete = true" as CompleteYes #dcfce7
+rectangle "<<decision>>\nMore qualifying findings\nthan response limit?" as Limit #fef3c7
+rectangle "truncated = true\nretain omitted_findings" as Truncated #fef3c7
+rectangle "truncated = false" as Full #dcfce7
+rectangle "<<decision>>\nAt least one finding\nwas returned?" as Positive #fef3c7
+rectangle "Advisory positive evidence\ninspect witness and finding.capped" as Review #dbeafe
+rectangle "No negative claim\nanalysis or coverage is incomplete" as NoClaim #fee2e2
+rectangle "Modeled negative claim allowed\nfor the complete, untruncated request" as Negative #dcfce7
+
+Run --> Solver
+Solver --> ModeledNo : yes
+Solver --> ModeledYes : no
+ModeledNo --> CompleteNo
+ModeledYes --> Language
+Language --> CompleteNo : yes
+Language --> CompleteYes : no
+CompleteNo --> Limit
+CompleteYes --> Limit
+Limit --> Truncated : yes
+Limit --> Full : no
+Truncated --> Positive
+Full --> Positive
+Positive --> Review : yes
+Positive --> NoClaim : no, and complete=false
+Positive --> Negative : no, complete=true,\nuntruncated
+
+note right of Review
+  A positive candidate can remain useful when
+  the wider run is incomplete. It is not an
+  exploitability verdict.
+end note
+
+note right of Negative
+  Also inspect resolution counts and confirm
+  the catalog models the framework in question.
+end note
+@enduml
