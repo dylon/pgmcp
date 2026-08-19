@@ -26,12 +26,20 @@ It also records two pieces of pgmcp/libcpg provenance:
 - libcpg's call-graph strongly connected component analysis identified the
   mutually recursive production families and later verified that conversions
   removed those cycles; the relevant local `../libcpg-ax-epic/` revision is
-  `cdc1f4e54716e244bae498ce560523ef4f087d21`;
+  `6d55d4a05b1583ac75ba6c5af84c902d06b060a7`;
 - pgmcp revision `45d5994f26f5edb31c08da02182c9080b7e49133`
   first applied the discipline to recursive cache data; libcpg revision
   `1132111de532eb2378989229eeac99fadb0c37bf` then moved flat ownership and the
   canonical CPV1 codec into `PropertyValue` itself, allowing pgmcp cache v2 to
   remove its duplicate arena and persist the library type directly.
+
+The requirement-by-requirement campaign inventory, including every production
+repair, bounded recursive oracle, positive control, final commit, and fresh
+parser-backed closure census, lives in the
+[T5.3 stack-safety disposition ledger](stack-safe-pushdown-disposition-ledger.md).
+The guide explains the reusable transformation; the ledger proves where it was
+applied and prevents an unclassified recursive site from disappearing into
+prose.
 
 This is runtime stack-safety guidance. It is related to, but different from,
 [Architecture Decision Record 006 (ADR-006)](../decisions/006-adjacent-tagging-recursive-serde.md),
@@ -640,12 +648,27 @@ Before accepting a conversion:
     the converted region?
 12. Does the selected abstraction remain typed and monomorphic on hot paths?
 
-## 11. Source map
+## 11. Campaign disposition
+
+The [T5.3 stack-safety disposition ledger](stack-safe-pushdown-disposition-ledger.md)
+maps the reference patterns above onto each libcpg and pgmcp boundary. Its
+production rows cover tree-sitter construction, property and expression
+ownership, effect and interval evaluation, VF2 search, DFG reaching state,
+induction traversal, CFG extraction, and pgmcp cache persistence. Its bounded
+rows retain shallow recursive specifications only under `cfg(test)`, with the
+generator bound and corresponding deep production gate stated explicitly.
+
+![Every recursive site is classified and proved before the closure census can succeed.](diagrams/pda-disposition-ledger.svg)
+
+The corresponding PlantUML source is
+[`pda-disposition-ledger.puml`](diagrams/src/pda-disposition-ledger.puml).
+
+## 12. Source map
 
 These anchors are the fastest route for a later session to recover the concrete
 implementations.
 
-### 11.1 `f1r3node-rust-mettail` at `dcc4600d`
+### 12.1 `f1r3node-rust-mettail` at `dcc4600d`
 
 - `models/src/rust/rholang/drive.rs`: shared borrowed traversal driver, balance
   invariants, early exit, tail resume, and pooled-stack contract;
@@ -664,7 +687,7 @@ implementations.
 - `formal/rocq/stack_safe_pda/theories/StackSafePDA.v`: generic
   compile/run/fold equivalence.
 
-### 11.2 `mettail-rust` at `1d2d8ce`
+### 12.2 `mettail-rust` at `1d2d8ce`
 
 - `macros/src/gen/term_ops/`: generated iterative clone, comparison, hash,
   destruction, substitution, normalization, and matching families;
@@ -680,7 +703,7 @@ implementations.
 - `formal/rocq/trampoline/theories/LifecyclePdaEquivalence.v`: source-order
   lifecycle equivalence and exactly-once teardown.
 
-### 11.3 pgmcp and libcpg
+### 12.3 pgmcp and libcpg
 
 - libcpg `src/analysis/scc.rs`: deterministic iterative SCC decomposition and
   condensation;
@@ -688,6 +711,12 @@ implementations.
   logical views, typed limits, CPV1, and explicit lifecycle machines;
 - libcpg `docs/design/0040-flat-property-value-arena.md`: representation,
   migration, rejected alternatives, and validation contract;
+- libcpg `src/builder/tree_sitter.rs`, `src/builder/dfg.rs`, and
+  `src/builder/cfg.rs`: preorder, reaching-environment, and complete CFG
+  continuation machines;
+- libcpg `src/analysis/effects.rs`, `src/analysis/dataflow/intervals.rs`, and
+  `src/analysis/induction.rs`: typed evaluator and summary machines;
+- libcpg `src/pattern/vf2.rs`: explicit candidate/rollback search frames;
 - pgmcp `src/cpg/cache.rs`: cache-v2 JSON envelope that persists libcpg's
   validated `PropertyValue` directly without a second arena;
 - pgmcp `pgmcp-testing/tests/cpg_cache_wire.rs`: public cache wire and
@@ -695,7 +724,7 @@ implementations.
 - [ADR-006](../decisions/006-adjacent-tagging-recursive-serde.md): the distinct
   compile-time recursive-serde hazard.
 
-## 12. References
+## 13. References
 
 Each Digital Object Identifier (DOI) below links to the cited publication's
 persistent resolver.

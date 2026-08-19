@@ -1,0 +1,69 @@
+@startuml
+!theme plain
+title Campaign stack-safety disposition and proof flow
+
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName Sans
+skinparam ActivityBackgroundColor #E3F2FD
+skinparam ActivityBorderColor #1565C0
+skinparam ActivityDiamondBackgroundColor #FFF9C4
+skinparam ActivityDiamondBorderColor #F9A825
+skinparam ArrowColor #37474F
+skinparam NoteBackgroundColor #FFFDE7
+skinparam NoteBorderColor #FBC02D
+
+start
+partition "Inventory" #E8EAF6 {
+  :fresh libcpg call-SCC census;
+  :owned-type and implicit-lifecycle scan;
+  :inspect generated and test-only source;
+}
+if (campaign-owned recursive unit?) then ([yes])
+  if (reachable in a production build?) then ([yes])
+    partition "Root-cause repair" #FFCDD2 {
+      :convert the complete SCC or ownership cycle;
+      :typed frames, flat arena, worklist,
+      active path, values, and teardown;
+      :forbid recursive fallback and
+      depth-as-stack-protection;
+    }
+    partition "Production proof" #C8E6C9 {
+      :shallow recursive differential;
+      :order, permutation, malformed,
+      cap, and error properties;
+      :depth 100,000 on 256 KiB stack;
+    }
+    :record <b>flattened</b>
+    with final commit;
+  else ([test only])
+    partition "Bound proof" #FFF3E0 {
+      :prove compile-time test gate;
+      :prove finite generator or fixture bound;
+      :link the production machine's
+      deep anti-vacuity test;
+    }
+    :record <b>fixed-bound with proof</b>;
+  endif
+else ([reference or external])
+  partition "Provenance" #D1C4E9 {
+    :pin stable repository commit;
+    :map its reusable pattern to libcpg;
+    :record <b>not campaign-owned</b>;
+  }
+endif
+partition "Closure" #B2DFDB {
+  :rerun parser-backed production census;
+  :account for every failed or
+  oversized file by ownership;
+  :disposition every residual and
+  retain iterative positive controls;
+}
+stop
+
+note right
+  A semantic work or result cap may
+  report incompleteness. It never proves
+  native-stack independence.
+end note
+
+@enduml
