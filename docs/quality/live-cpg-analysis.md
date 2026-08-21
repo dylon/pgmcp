@@ -426,11 +426,21 @@ recursion or another source parser. The broader stack-safety design and audit
 method is documented in
 [Stack-safe flattening of recursive Rust programs](../design/stack-safe-pushdown-flattening.md).
 
-The analysis-expansion campaign separately tracks recursive lifecycle repairs
-for general property values, expression-fact ownership, and effect evaluators.
-Those repairs must be completed before the whole campaign claims arbitrary-depth
-stack safety; their existence does not authorize a depth limit, larger thread
-stack, recursive compatibility wrapper, or leaked allocation.
+The analysis-expansion campaign has completed the recursive lifecycle repairs
+for general property values, expression-fact ownership, tree-sitter
+construction, CFG/DFG extraction, effect and induction evaluators, and VF2
+search. Validated flat arenas and typed continuation machines now keep native
+stack use independent of represented value, syntax, graph, and search depth.
+This is an implementation property, not permission to omit resource controls:
+the documented heap/work/result caps still qualify large or hostile inputs. A
+semantic depth limit, larger thread stack, recursive compatibility wrapper, or
+leaked allocation remains forbidden.
+
+The libcpg documentation's analysis-expansion matrix is the upstream
+requirement-to-API-to-document audit. This pgmcp guide is the downstream
+integration boundary: it documents only live tool surfaces and must be updated
+whenever an adapter changes admission, identity mapping, completeness,
+presentation limits, or security interpretation.
 
 Failures follow these rules:
 
