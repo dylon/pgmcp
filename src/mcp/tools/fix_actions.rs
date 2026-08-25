@@ -183,11 +183,6 @@ impl RecommendedFix {
         self.steps.push(step.into());
         self
     }
-
-    pub fn add_reference(mut self, file_line: FileLine) -> Self {
-        self.references.push(file_line);
-        self
-    }
 }
 
 #[cfg(test)]
@@ -252,11 +247,7 @@ mod tests {
                 line_ranges: Some(vec![(1, 180)]),
                 ..Default::default()
             })
-            .add_step("Create src/cli/dispatch.rs from lines 1-180 of src/cli/mod.rs.")
-            .add_reference(FileLine {
-                path: "src/main.rs".into(),
-                line: 14,
-            });
+            .add_step("Create src/cli/dispatch.rs from lines 1-180 of src/cli/mod.rs.");
 
         let json = serde_json::to_value(&fix).expect("serialize fix");
         assert_eq!(json["action"], "split_file");

@@ -512,7 +512,7 @@ mod tests {
 
     fn insert_property(node: &mut CpgNode, key: PropertyKey, value: PropertyValue) {
         node.properties
-            .get_or_insert_with(|| Box::new(Default::default()))
+            .get_or_insert_with(Box::default)
             .insert(key, value);
     }
 

@@ -24,7 +24,7 @@
 //!
 //! ## Reconciliation
 //!
-//! [`reconcile`] classifies into three buckets:
+//! [`reconcile_observed`] classifies into three buckets:
 //! - `confirmed` — an observed wait-for `(a, b)` whose pair `(a, b)` (or its
 //!   constituent resources) corresponds to a static `LockEdge a→b`. The static
 //!   analysis predicted this ordering AND it was observed at runtime.
@@ -351,33 +351,13 @@ fn finish_wait(app: Vec<String>, primitive: String) -> Option<ObservedWait> {
     })
 }
 
-/// Reconcile observed runtime waits against the static lock-order edges.
+/// Reconcile pre-parsed [`ObservedWait`]s (preserves the `primitive` witness).
 ///
 /// Matching is by *resource/frame identity* (bare symbol). An observed wait
 /// `(holder, wanted)` matches a static edge `from→to` when the observed pair's
-/// constituents correspond to the edge's resources — i.e. the static graph
-/// ordered `holder`-side before `wanted`-side. Because traces and the static
-/// `sync_ops` extractor both identify locks by callsite frame when the variable
-/// is unnameable, we match on bare-symbol equality of `{holder,wanted}` against
-/// `{from,to}`.
-pub fn reconcile(
-    observed_wait_for: &[(String, String)],
-    static_edges: &[LockEdge],
-) -> Reconciliation {
-    // Normalize the observed pairs.
-    let observed: Vec<ObservedWait> = observed_wait_for
-        .iter()
-        .filter(|(h, w)| !h.trim().is_empty() && !w.trim().is_empty())
-        .map(|(h, w)| ObservedWait {
-            holder: bare_symbol(h),
-            wanted: bare_symbol(w),
-            primitive: String::new(),
-        })
-        .collect();
-    reconcile_observed(&observed, static_edges)
-}
-
-/// Reconcile pre-parsed [`ObservedWait`]s (preserves the `primitive` witness).
+/// constituents correspond to the edge's resources. Traces and the static
+/// `sync_ops` extractor both identify unnamed locks by callsite frame, so the
+/// comparison normalizes each endpoint to its bare symbol.
 pub fn reconcile_observed(observed: &[ObservedWait], static_edges: &[LockEdge]) -> Reconciliation {
     // Index static edges by their bare-resource pair (from, to).
     let static_pairs: Vec<(String, String, bool)> = static_edges
@@ -476,6 +456,18 @@ mod tests {
         }
     }
 
+    fn reconcile_pairs(pairs: &[(&str, &str)], static_edges: &[LockEdge]) -> Reconciliation {
+        let observed: Vec<_> = pairs
+            .iter()
+            .map(|(holder, wanted)| ObservedWait {
+                holder: (*holder).to_string(),
+                wanted: (*wanted).to_string(),
+                primitive: String::new(),
+            })
+            .collect();
+        reconcile_observed(&observed, static_edges)
+    }
+
     #[test]
     fn offcpu_folded_extracts_lock_wait() {
         // leaf-last: thread;...;holder_fn;wanted_fn;pthread_mutex_lock;futex_wait
@@ -527,9 +519,8 @@ Thread 1 (Thread 0x7e blah):
 
     #[test]
     fn reconcile_confirms_matching_edge() {
-        let observed = vec![("handle_request".to_string(), "acquire_b".to_string())];
         let edges = vec![edge("handle_request", "acquire_b", false)];
-        let rec = reconcile(&observed, &edges);
+        let rec = reconcile_pairs(&[("handle_request", "acquire_b")], &edges);
         assert_eq!(rec.confirmed.len(), 1, "rec: {:?}", rec);
         assert!(rec.static_missed.is_empty());
         assert!(rec.static_only.is_empty());
@@ -538,9 +529,8 @@ Thread 1 (Thread 0x7e blah):
     #[test]
     fn reconcile_flags_static_missed() {
         // Observed a wait the static graph never predicted.
-        let observed = vec![("foo".to_string(), "bar".to_string())];
         let edges = vec![edge("alpha", "beta", false)];
-        let rec = reconcile(&observed, &edges);
+        let rec = reconcile_pairs(&[("foo", "bar")], &edges);
         assert_eq!(rec.static_missed.len(), 1);
         assert_eq!(rec.static_missed[0].wanted, "bar");
         // The unrelated static edge is reported static_only.
@@ -551,7 +541,7 @@ Thread 1 (Thread 0x7e blah):
     #[test]
     fn reconcile_flags_static_only() {
         // No runtime observation; one static edge remains static_only.
-        let rec = reconcile(&[], &[edge("a", "b", true)]);
+        let rec = reconcile_pairs(&[], &[edge("a", "b", true)]);
         assert_eq!(rec.static_only.len(), 1);
         assert!(rec.static_only[0].interprocedural);
         assert!(rec.confirmed.is_empty());
@@ -561,9 +551,8 @@ Thread 1 (Thread 0x7e blah):
     #[test]
     fn reconcile_matches_rotated_cycle() {
         // A B↔A runtime observation matches an A→B static edge (cycle rotation).
-        let observed = vec![("lock_b".to_string(), "lock_a".to_string())];
         let edges = vec![edge("lock_a", "lock_b", false)];
-        let rec = reconcile(&observed, &edges);
+        let rec = reconcile_pairs(&[("lock_b", "lock_a")], &edges);
         assert_eq!(rec.confirmed.len(), 1, "rec: {:?}", rec);
     }
 

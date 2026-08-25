@@ -7,14 +7,9 @@
 //! The graph-loading path returns the composed graph plus ordered file metadata
 //! so consumers can retain stable database identities without re-querying.
 //!
-//! Symbol-aware tools query `symbol_references` directly. The regex callsite
-//! scanner remains a deliberately separate bootstrap API for callers that have
-//! no indexed symbol graph.
+//! Symbol-aware tools query `symbol_references` directly so callsite evidence
+//! comes from the indexed language-aware graph rather than text matching.
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
-
-use regex::Regex;
 use rmcp::ErrorData as McpError;
 use sqlx::PgPool;
 
@@ -22,8 +17,7 @@ use crate::context::SystemContext;
 use crate::graph::CodeGraph;
 use crate::graph::builder::{FileMetaRow, GraphEdgeRow, build_graph};
 use crate::mcp::tools::fix_actions::{
-    EstimatedEffort, FileLine, FixAction, LocationRef, PathRange, RecommendedFix, TargetPath,
-    TargetRef,
+    EstimatedEffort, FixAction, LocationRef, PathRange, RecommendedFix, TargetPath, TargetRef,
 };
 
 /// Extract the underlying `PgPool` required by graph-row SQL helpers.
@@ -233,52 +227,6 @@ pub async fn load_code_graph_all_edges(
     let graph = build_graph(&graph_edges, &metas);
 
     Ok(ImportGraphBundle { graph, file_metas })
-}
-
-/// Lightweight fallback callsite scan: regex-based over a single file's content.
-///
-/// Matches `<word-boundary><fn_name>(`. Returns line numbers (1-indexed)
-/// where the pattern occurs. Used when `symbol_references` data is absent;
-/// once Tier 0e is warm, the preferred path is the symbol-based caller
-/// lookup that lives in `symbol_references` queries (e.g. through the
-/// `trigger_cron` MCP tool's `call-graph` subcommand). The regex
-/// fallback remains as the always-available bootstrap path when the
-/// symbol graph hasn't been populated yet.
-pub fn scan_callsites_regex(content: &str, fn_name: &str) -> Vec<u32> {
-    if fn_name.is_empty() {
-        return Vec::new();
-    }
-    // Cache compiled regexes — function-name patterns repeat often during a tool run.
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, Regex>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let pattern = format!(r"\b{}\s*\(", regex::escape(fn_name));
-    let mut guard = match cache.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let re = guard
-        .entry(pattern.clone())
-        .or_insert_with(|| Regex::new(&pattern).expect("hand-built fn-call regex is always valid"));
-
-    let mut hits = Vec::new();
-    for (idx, line) in content.lines().enumerate() {
-        if re.is_match(line) {
-            hits.push((idx as u32) + 1);
-        }
-    }
-    hits
-}
-
-/// Per-file callsite hits, bundled as `FileLine` for direct embedding in
-/// `RecommendedFix.references`.
-pub fn callsites_to_file_lines(path: &str, lines: &[u32]) -> Vec<FileLine> {
-    lines
-        .iter()
-        .map(|&line| FileLine {
-            path: path.to_string(),
-            line,
-        })
-        .collect()
 }
 
 /// Convert a topic's c-TF-IDF keyword list into a snake_case function name.
@@ -595,46 +543,6 @@ mod tests {
     #[test]
     fn infer_module_name_fallback_is_shared_utils() {
         assert_eq!(infer_module_name_from_topics(&[]), "shared-utils");
-    }
-
-    #[test]
-    fn scan_callsites_regex_finds_function_calls() {
-        let content =
-            "fn foo() {\n    bar();\n    let x = bar (1);\n    baz();\n    bar(); // again\n}\n";
-        let hits = scan_callsites_regex(content, "bar");
-        // Lines 2, 3, 5 — `bar (1)` matches because of `\s*\(`.
-        assert_eq!(hits, vec![2, 3, 5]);
-    }
-
-    #[test]
-    fn scan_callsites_regex_respects_word_boundaries() {
-        let content = "rebar();\n  bar();\n  bar_x();\n";
-        let hits = scan_callsites_regex(content, "bar");
-        // `rebar` doesn't match (no boundary), `bar()` does, `bar_x()` doesn't (boundary fails).
-        assert_eq!(hits, vec![2]);
-    }
-
-    #[test]
-    fn scan_callsites_regex_empty_name_returns_empty() {
-        assert!(scan_callsites_regex("foo() bar()", "").is_empty());
-    }
-
-    #[test]
-    fn callsites_to_file_lines_pairs_path_with_line() {
-        let f = callsites_to_file_lines("src/lib.rs", &[3, 17]);
-        assert_eq!(
-            f,
-            vec![
-                FileLine {
-                    path: "src/lib.rs".into(),
-                    line: 3
-                },
-                FileLine {
-                    path: "src/lib.rs".into(),
-                    line: 17
-                },
-            ]
-        );
     }
 
     // ---- Phase 1 builders --------------------------------------------------

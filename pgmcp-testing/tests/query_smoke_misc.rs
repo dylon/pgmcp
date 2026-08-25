@@ -6,8 +6,8 @@
 //!   * `src/db/pool.rs` — `create_pool` and `health_check`.
 //!   * `src/mcp/tools/fix_helpers.rs` — `lookup_project_id`,
 //!     `load_import_graph`, plus the pure helpers
-//!     (`scan_callsites_regex`, `callsites_to_file_lines`, `propose_function_name`,
-//!     `infer_module_name_from_topics`, `default_fix_for_violation`,
+//!     (`propose_function_name`, `infer_module_name_from_topics`,
+//!     `default_fix_for_violation`,
 //!     `default_fix_for_smell`, `pool_or_err`).
 //!   * `src/cron/scheduler.rs` — `now_ms`.
 //!   * `src/cron/topic_clustering.rs` — pure helpers (`estimate_k`,
@@ -142,24 +142,6 @@ fn database_config_from_url(url: &str) -> pgmcp::config::DatabaseConfig {
 // =============================================================================
 // fix_helpers.rs — pure helpers (no DB)
 // =============================================================================
-
-#[test]
-fn fix_helpers_scan_callsites_regex_empty_name_returns_empty() {
-    let lines = fix_helpers::scan_callsites_regex("fn foo() { foo(); }", "");
-    assert!(lines.is_empty(), "empty fn_name must return no lines");
-}
-
-#[test]
-fn fix_helpers_scan_callsites_regex_finds_match() {
-    let lines = fix_helpers::scan_callsites_regex("let x = foo();\nlet y = foo();\n", "foo");
-    assert!(!lines.is_empty(), "must locate foo() callsites");
-}
-
-#[test]
-fn fix_helpers_callsites_to_file_lines_smoke() {
-    let lines = fix_helpers::callsites_to_file_lines("src/x.rs", &[1, 2, 3]);
-    assert_eq!(lines.len(), 3);
-}
 
 #[test]
 fn fix_helpers_propose_function_name_smoke() {
