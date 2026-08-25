@@ -217,23 +217,34 @@ fn reason_for<S: BuildHasher>(
     set: &HashSet<NodeId, S>,
     dir: Dir2,
 ) -> &'static str {
-    let edge_kind = match dir {
-        Dir2::Incoming => cpg
-            .graph
-            .outgoing_edges(nid)
-            .find(|e| e.kind.is_pdg() && set.contains(&e.target))
-            .map(|e| &e.kind),
-        Dir2::Outgoing => cpg
-            .graph
-            .incoming_edges(nid)
-            .find(|e| e.kind.is_pdg() && set.contains(&e.source))
-            .map(|e| &e.kind),
-    };
-    match edge_kind {
-        Some(CpgEdgeKind::ControlDependence) => "control_dependence",
-        Some(CpgEdgeKind::DataDependence) => "data_dependence",
-        _ => "dependence",
+    let mut reason = "dependence";
+    match dir {
+        Dir2::Incoming => {
+            for edge in cpg.graph.outgoing_edges(nid) {
+                if !edge.kind.is_pdg() || !set.contains(&edge.target) {
+                    continue;
+                }
+                match edge.kind {
+                    CpgEdgeKind::DataDependence => return "data_dependence",
+                    CpgEdgeKind::ControlDependence => reason = "control_dependence",
+                    _ => {}
+                }
+            }
+        }
+        Dir2::Outgoing => {
+            for edge in cpg.graph.incoming_edges(nid) {
+                if !edge.kind.is_pdg() || !set.contains(&edge.source) {
+                    continue;
+                }
+                match edge.kind {
+                    CpgEdgeKind::DataDependence => return "data_dependence",
+                    CpgEdgeKind::ControlDependence => reason = "control_dependence",
+                    _ => {}
+                }
+            }
+        }
     }
+    reason
 }
 
 #[cfg(test)]
