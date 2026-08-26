@@ -51,13 +51,15 @@ fn a_depth_100k_property_crosses_the_public_cache_boundary_on_a_small_stack() {
                 .node_mut(root)
                 .expect("root node")
                 .properties
+                .get_or_insert_with(Box::default)
                 .insert(PropertyKey::Custom("deep".into()), property);
 
             let blob = serialize_cpg(&original).expect("public cache encode");
             let restored = deserialize_cpg(&blob).expect("public cache decode");
             let value = restored
                 .node(root)
-                .and_then(|node| node.properties.get(&PropertyKey::Custom("deep".into())))
+                .and_then(|node| node.properties.as_deref())
+                .and_then(|properties| properties.get(&PropertyKey::Custom("deep".into())))
                 .expect("restored deep property");
 
             let mut cursor = value.as_ref();

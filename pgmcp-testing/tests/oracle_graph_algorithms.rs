@@ -599,7 +599,7 @@ fn tarjan_scc_composite_graph_finds_three_components() {
     assert_eq!(sizes, vec![1, 2, 3], "SCC sizes (sorted)");
 
     // find_cycles drops singletons.
-    let cycles = find_cycles(&g);
+    let cycles = find_cycles(&g).expect("composite graph has a valid libcpg projection");
     let mut cycle_sizes: Vec<usize> = cycles.iter().map(|s| s.len()).collect();
     cycle_sizes.sort();
     assert_eq!(cycle_sizes, vec![2, 3], "cycle sizes (sorted)");
