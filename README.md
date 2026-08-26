@@ -35,6 +35,7 @@ The long-form reference docs are organised by purpose under [`docs/`](docs/):
 | Prometheus metrics + adaptive thread pool + pipeline observability | [`docs/monitoring.md`](docs/monitoring.md) |
 | Live libcpg-backed cohesion, clone, taint, and injection analysis | [`docs/quality/live-cpg-analysis.md`](docs/quality/live-cpg-analysis.md) |
 | Code-quality metric semantics and interpretation | [`docs/quality/code-quality-metrics.md`](docs/quality/code-quality-metrics.md) |
+| libcpg analysis-expansion integration, stack-safety, and terminal evidence | [`docs/scientific-ledger/libcpg-analysis-expansion-pgmcp-integration-2026-08-25.md`](docs/scientific-ledger/libcpg-analysis-expansion-pgmcp-integration-2026-08-25.md) |
 
 Design-track documentation (forward-looking architectural designs):
 

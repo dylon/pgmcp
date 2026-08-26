@@ -30,13 +30,18 @@ It also records two pieces of pgmcp/libcpg provenance:
 - pgmcp revision `45d5994f26f5edb31c08da02182c9080b7e49133`
   first applied the discipline to recursive cache data; libcpg revision
   `1132111de532eb2378989229eeac99fadb0c37bf` then moved flat ownership and the
-  canonical CPV1 codec into `PropertyValue` itself, allowing pgmcp cache v2 to
-  remove its duplicate arena and persist the library type directly.
+  canonical CPV1 codec into `PropertyValue` itself. The completed libcpg epic is
+  pinned by pgmcp at revision `0a54d1e9307633b3a440b4154d088c4d08703d1b`;
+  pgmcp cache v3 removes the duplicate arena, persists the library type
+  directly, and preserves every normalized node-metadata field.
 
 The requirement-by-requirement campaign inventory, including every production
 repair, bounded recursive oracle, positive control, final commit, and fresh
 parser-backed closure census, lives in the
 [T5.3 stack-safety disposition ledger](stack-safe-pushdown-disposition-ledger.md).
+The pgmcp-facing integration contract, dependency closure, terminal evidence,
+and migration record live in the
+[libcpg analysis-expansion integration ledger](../scientific-ledger/libcpg-analysis-expansion-pgmcp-integration-2026-08-25.md).
 The guide explains the reusable transformation; the ledger proves where it was
 applied and prevents an unclassified recursive site from disappearing into
 prose.
@@ -459,24 +464,31 @@ The current pgmcp cache has one representation at each layer:
 ```text
 WRITE-CACHE(graph):
     validate each libcpg PropertyValue under its typed limits
-    serialize the cache-v2 envelope as canonical JSON
+    copy every normalized node-metadata field into the cache-v3 envelope
+    sort each present property map by its canonical PropertyKey ordering
+    serialize the cache-v3 envelope as canonical JSON
     let PropertyValue's Serde implementation embed canonical CPV1 bytes
-    prefix the payload with "PGMCP-CPG\0" and version byte 2
+    prefix the payload with "PGMCP-CPG\0" and version byte 3
 
 READ-CACHE(blob):
     reject an unknown envelope prefix or an oversized blob
     deserialize JSON; each PropertyValue first decodes and validates CPV1
     validate graph ids, roots, edge endpoints, child links, and property limits
+    allocate a property map only when the canonical property sequence is nonempty
+    restore name, ownership, allocation, message, and lock metadata exactly
     reconstruct the graph only through libcpg's explicit-id APIs
 ```
 
-This two-level versioning has distinct jobs. Cache envelope v2 declares the
+This two-level versioning has distinct jobs. Cache envelope v3 declares the
 shape owned by pgmcp. CPV1 declares the recursive metadata representation owned
-by libcpg. The builder signature contains both `cache-wire-v2` and
-`property-cpv1`; a v1 row therefore misses and rebuilds instead of attempting a
-recursive compatibility fallback. Corrupt tags, UTF-8, booleans, references,
-parent counts, range partitions, resource counts, or trailing bytes fail as
-typed libcpg errors before graph reconstruction.
+by libcpg. The builder signature contains
+`cache-wire-v3+property-cpv1+normalized-node-metadata`; an older row therefore
+misses and rebuilds instead of attempting a recursive or metadata-losing
+compatibility fallback. Empty property sequences remain libcpg's canonical
+unallocated `None`, rather than becoming empty heap maps. Corrupt tags, UTF-8,
+booleans, references, parent counts, range partitions, resource counts,
+non-canonical property ordering, duplicate property keys, or trailing bytes
+fail as typed errors before graph reconstruction.
 
 Use a flat arena when the serialized domain is a tree or directed acyclic graph
 and random access is useful. Use the generic streaming/schema machine when wire
@@ -717,8 +729,9 @@ implementations.
 - libcpg `src/analysis/effects.rs`, `src/analysis/dataflow/intervals.rs`, and
   `src/analysis/induction.rs`: typed evaluator and summary machines;
 - libcpg `src/pattern/vf2.rs`: explicit candidate/rollback search frames;
-- pgmcp `src/cpg/cache.rs`: cache-v2 JSON envelope that persists libcpg's
-  validated `PropertyValue` directly without a second arena;
+- pgmcp `src/cpg/cache.rs`: cache-v3 JSON envelope that persists libcpg's
+  validated `PropertyValue` and normalized node metadata directly without a
+  second arena or eager empty property maps;
 - pgmcp `pgmcp-testing/tests/cpg_cache_wire.rs`: public cache wire and
   depth-100,000 small-stack integration coverage;
 - [ADR-006](../decisions/006-adjacent-tagging-recursive-serde.md): the distinct
