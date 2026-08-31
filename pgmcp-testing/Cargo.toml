@@ -20,15 +20,16 @@ autotests = false
 # testing is dev-only on the parent side.
 [dependencies]
 pgmcp = { path = ".." }
-# Direct type access for public CPG-cache integration fixtures. Cargo unifies
-# this with pgmcp's libcpg package; pgmcp retains ownership of the feature set.
-libcpg = { git = "https://github.com/vinary-tree/libcpg.git", rev = "0a54d1e9307633b3a440b4154d088c4d08703d1b" }
+# Direct type access for public CPG-cache integration fixtures. Resolve the
+# same campaign package identity as pgmcp while leaving expanded feature
+# ownership with the parent crate.
+libcpg = { path = "../../libcpg-dovetail-integration" }
 
-# Sibling-crate path deps used by Phase 3+ tests (integration plan
+# Analysis dependencies used by Phase 3+ tests (integration plan
 # `~/.claude/plans/pgmcp-is-already-partially-glittery-graham.md`).
 # Mirror pgmcp's dep choices so the test crate links the same versions.
-libdictenstein = { path = "../../libdictenstein", features = ["pathmap-backend", "persistent-artrie"] }
-liblevenshtein = { path = "../../liblevenshtein-rust", features = ["phonetic-rules", "embedded-rules", "serialization", "parallel-grep"] }
+libdictenstein = { version = "=4.0.0-rc.4", features = ["pathmap-backend", "persistent-artrie"] }
+liblevenshtein = { version = "=4.0.0-rc.4", features = ["phonetic-rules", "embedded-rules", "serialization", "parallel-grep"] }
 
 # Mock state needs the same async + serde shapes as the production code.
 async-trait = "0.1"

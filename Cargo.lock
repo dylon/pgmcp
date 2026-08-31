@@ -5,6 +5,7 @@ version = 4
 [[package]]
 name = "adaptive-msm"
 version = "0.1.0"
+source = "git+https://github.com/vinary-tree/adaptive-msm.git?rev=c7df4459f45715a0f48bb1597ffcb7b8a6082240#c7df4459f45715a0f48bb1597ffcb7b8a6082240"
 dependencies = [
  "liblevenshtein",
  "rand 0.8.7",
@@ -1512,7 +1513,9 @@ dependencies = [
 
 [[package]]
 name = "duallity"
-version = "0.3.0"
+version = "4.0.0-rc.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1864da0aa5bd1cada68bafa1c9ae160001ba93eab39b221f393a15323edb02f9"
 dependencies = [
  "libdictenstein",
  "liblevenshtein",
@@ -3085,13 +3088,13 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 [[package]]
 name = "libcpg"
 version = "0.1.1"
-source = "git+https://github.com/vinary-tree/libcpg.git?rev=0a54d1e9307633b3a440b4154d088c4d08703d1b#0a54d1e9307633b3a440b4154d088c4d08703d1b"
 dependencies = [
  "num-bigint",
  "num-rational",
  "petgraph 0.7.1",
  "rayon",
  "regex",
+ "replete",
  "rustc-hash 2.1.3",
  "serde",
  "serde_yaml",
@@ -3120,7 +3123,9 @@ dependencies = [
 
 [[package]]
 name = "libdictenstein"
-version = "0.2.1"
+version = "4.0.0-rc.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3107cc65fec16a66624be386df12a0c8f4786c665c2088124bccc63350587842"
 dependencies = [
  "arc-swap",
  "bincode-next",
@@ -3133,7 +3138,6 @@ dependencies = [
  "parking_lot",
  "pathmap 0.2.2",
  "rustc-hash 2.1.3",
- "rustix 1.1.4",
  "serde",
  "smallvec",
  "sysinfo",
@@ -3144,6 +3148,7 @@ dependencies = [
 [[package]]
 name = "libgrammstein"
 version = "0.2.0"
+source = "git+https://github.com/vinary-tree/libgrammstein.git?rev=0f9a3c0b2d0844a0d7d5a13af396a01c5aa07a63#0f9a3c0b2d0844a0d7d5a13af396a01c5aa07a63"
 dependencies = [
  "arc-swap",
  "bincode-next",
@@ -3197,8 +3202,10 @@ dependencies = [
 
 [[package]]
 name = "liblevenshtein"
-version = "0.10.0"
+version = "4.0.0-rc.4"
+source = "git+https://github.com/vinary-tree/liblevenshtein-rust.git?rev=81c0097f093b64aafec5935a1bdeddcde090d91d#81c0097f093b64aafec5935a1bdeddcde090d91d"
 dependencies = [
+ "ahash",
  "arc-swap",
  "bincode-next",
  "libdictenstein",
@@ -3298,6 +3305,7 @@ checksum = "92daf443525c4cce67b150400bc2316076100ce0b3686209eb8cf3c31612e6f0"
 [[package]]
 name = "llammer-pipeline"
 version = "0.1.0"
+source = "git+https://github.com/vinary-tree/llammer-pipeline.git?rev=dc00498316784d8c761ff2e104e38f038c488163#dc00498316784d8c761ff2e104e38f038c488163"
 dependencies = [
  "anyhow",
  "liblevenshtein",
@@ -3312,10 +3320,13 @@ dependencies = [
 [[package]]
 name = "llattice"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11b2da71811803fafc6a1f2aff2fb8d8f25be26ee38678a89cf4008e7374f567"
 
 [[package]]
 name = "lling-llang"
-version = "0.2.0"
+version = "4.0.0-rc.4"
+source = "git+https://github.com/vinary-tree/lling-llang.git?rev=d9f2d741bfec8b4f373b6af45e089ce5fbee56a2#d9f2d741bfec8b4f373b6af45e089ce5fbee56a2"
 dependencies = [
  "ahash",
  "blake3",
@@ -5047,6 +5058,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "replete"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5130,6 +5148,7 @@ dependencies = [
 [[package]]
 name = "rholang-tree-sitter"
 version = "0.1.2"
+source = "git+https://github.com/F1R3FLY-io/rholang-rs.git?rev=5c4c9d213416efa4dca589bf5a21ae46ea4354fb#5c4c9d213416efa4dca589bf5a21ae46ea4354fb"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -6762,6 +6781,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-metta"
 version = "0.1.0"
+source = "git+https://github.com/vinary-tree/libcpg.git?rev=e6eb190a57b50d7a5f0a54747c977ffe587b62ba#e6eb190a57b50d7a5f0a54747c977ffe587b62ba"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -7946,3 +7966,7 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
+
+[[patch.unused]]
+name = "creusot-std"
+version = "0.12.0-dev"

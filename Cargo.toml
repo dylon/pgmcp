@@ -8,7 +8,7 @@ members = [".", "pgmcp-testing", "webui"]
 name = "pgmcp"
 version = "0.1.0"
 edition = "2024"
-# Set by the libdictenstein / liblevenshtein / libgrammstein path dependencies,
+# Set by the libdictenstein / liblevenshtein / libgrammstein integration graph,
 # whose --all-features floor is sysinfo 0.39 (1.95). Edition 2024 alone implies 1.85.
 rust-version = "1.95"
 description = "PostgreSQL + pgvector MCP File Indexer for Claude Code and Codex"
@@ -32,16 +32,17 @@ sse-stream = "0.2"
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "uuid"] }
 pgvector = { version = "0.4.2", features = ["sqlx"] }
 
-# Code Property Graph substrate (P7b, ADR-039). Exact-revision Git dependency on
-# libcpg v0.1.1, which moved to tree-sitter 0.26.11
-# and petgraph 0.7 — see ADR-043 for the grammar migration). The analysis-
-# pinned expansion commit supplies the deterministic GraphProjection/algorithm seam
-# used by src/graph/libcpg_adapter.rs and the staged graph-engine rewires.
+# Code Property Graph substrate (P7b, ADR-039). This campaign worktree path is
+# the integration authority until Replete has a canonical remote and the
+# resulting libcpg commit can be fetched immutably. libcpg v0.1.1 moved to
+# tree-sitter 0.26.11 and petgraph 0.7 (see ADR-043). The analysis expansion
+# supplies the deterministic GraphProjection/algorithm seam used by
+# src/graph/libcpg_adapter.rs and the staged graph-engine rewires.
 # Grammar versions are aligned with pgmcp's direct tree-sitter dependencies, so
 # Cargo links one package instance per grammar rather than duplicate C symbols.
 # `serde` enables pgmcp's JSON cache envelope and libcpg's bounded CPV1
 # representation for logically recursive PropertyValue metadata.
-libcpg = { git = "https://github.com/vinary-tree/libcpg.git", rev = "0a54d1e9307633b3a440b4154d088c4d08703d1b", features = ["lang-all", "design-patterns", "algorithm-detection", "serde"] }
+libcpg = { path = "../libcpg-dovetail-integration", features = ["lang-all", "design-patterns", "algorithm-detection", "serde"] }
 
 # Embeddings — direct candle stack. Pure Rust BERT inference; uses cudarc
 # (already a direct dep) for CUDA. No ONNX Runtime, no fastembed, no
@@ -156,23 +157,23 @@ tree-sitter-java = "0.23"
 tree-sitter-scala = "0.24"
 tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"
-# Rholang grammar lives in the user's local rholang-rs workspace; depend by
-# path. The published package name is `rholang-tree-sitter` (not the canonical
-# `tree-sitter-rholang` style); aliased here so usage matches the convention.
-# Migration path: switch to a published crate once available.
-tree-sitter-rholang = { package = "rholang-tree-sitter", path = "/home/dylon/Workspace/f1r3fly.io/rholang-rs/rholang-tree-sitter" }
+# The published package name is `rholang-tree-sitter` (not the canonical
+# `tree-sitter-rholang` style). Pin its upstream repository revision and alias
+# it here so usage matches the convention without depending on a host path.
+tree-sitter-rholang = { package = "rholang-tree-sitter", git = "https://github.com/F1R3FLY-io/rholang-rs.git", rev = "5c4c9d213416efa4dca589bf5a21ae46ea4354fb" }
 # MeTTa grammar: the canonical crate is MeTTa-Compiler/tree-sitter-metta, but it
 # binds `tree_sitter_metta()` to `tree_sitter::Language` behind a *normal*
 # `tree-sitter = "0.25"` dependency, which the `links` rule above makes
 # irreconcilable with 0.26. Twelve workspace manifests consume that crate
 # (MeTTa-Compiler and its worktree/PR clones, rholang-language-server,
 # libgeiststein, libgrammstein, libcpg, pgmcp), so it cannot be changed in place.
-# Depend instead on the SHARED shim in libcpg, which recompiles the SAME
-# canonical C sources (by absolute path — no vendoring) and republishes them as a
-# version-agnostic `LanguageFn`; libgrammstein points at the same shim so exactly
-# one archive defines the `tree_sitter_metta` C symbol. Repoint both back at the
-# canonical crate and delete the shim once it adopts tree-sitter-language.
-tree-sitter-metta = { package = "tree-sitter-metta", path = "/home/dylon/Workspace/f1r3fly.io/libcpg/vendor/tree-sitter-metta" }
+# Depend instead on the SHARED, self-contained shim in libcpg, which compiles a
+# provenance-recorded snapshot of the same canonical C sources and republishes
+# them as a version-agnostic `LanguageFn`. pgmcp and libgrammstein pin the same
+# immutable revision, so exactly one archive defines the `tree_sitter_metta` C
+# symbol. Repoint both back at the canonical crate and delete the shim once it
+# adopts tree-sitter-language.
+tree-sitter-metta = { package = "tree-sitter-metta", git = "https://github.com/vinary-tree/libcpg.git", rev = "e6eb190a57b50d7a5f0a54747c977ffe587b62ba" }
 # Clojure grammar (parses the `.cljs` webui sources as well as `.clj`/`.cljc`).
 # `tree-sitter-clojure` 0.1.0 (jerielverissimo) is unmaintained — 0.1.0 is its
 # only release — and declares `tree-sitter = "0.25.6"` as a *normal* dependency
@@ -250,11 +251,13 @@ bincode = { package = "bincode-next", version = "3" }
 async-trait = "0.1"
 pgmcp-webui = { path = "webui" }
 
-# ── Sibling-crate path deps (integration plan
+# ── Composable analysis dependencies (integration plan
 #    `~/.claude/plans/pgmcp-is-already-partially-glittery-graham.md`) ──
 #
-# These five crates live next to pgmcp under `/home/dylon/Workspace/f1r3fly.io/`.
-# All deps are non-feature-gated per pgmcp's `[features]`-free policy
+# The released automata packages and immutable git revisions below are the
+# dependency authorities; local sibling checkouts are development conveniences,
+# not part of resolution. All deps are non-feature-gated per pgmcp's
+# `[features]`-free policy
 # (CLAUDE.md: "no cargo features on pgmcp"). The sibling crates' own
 # features are selected here at the dep site so backend swaps stay surgical.
 #
@@ -289,16 +292,16 @@ pgmcp-webui = { path = "webui" }
 # directly (fuzzy index + the vocab-indexed n-gram LM backend). `pathmap-backend`
 # is dropped — pgmcp no longer names PathMapDictionary; it stays enabled
 # transitively via libgrammstein→liblevenshtein anyway (cosmetic removal).
-libdictenstein = { path = "../libdictenstein", features = ["persistent-artrie"] }
-liblevenshtein = { path = "../liblevenshtein-rust", features = ["phonetic-rules", "embedded-rules", "serialization", "parallel-grep"] }
+libdictenstein = { version = "=4.0.0-rc.4", features = ["persistent-artrie"] }
+liblevenshtein = { version = "=4.0.0-rc.4", features = ["phonetic-rules", "embedded-rules", "serialization", "parallel-grep"] }
 # Real FPTL AdaptiveMsm learner (extracted from liblevenshtein's wfst::msm to
 # break the liblevenshtein↔lling-llang cycle). Learner-only: default-features
 # off ⇒ no `wfst`, no lling-llang edge into pgmcp.
-adaptive-msm = { path = "../adaptive-msm", default-features = false }
+adaptive-msm = { git = "https://github.com/vinary-tree/adaptive-msm.git", rev = "c7df4459f45715a0f48bb1597ffcb7b8a6082240", default-features = false }
 # `bincode-ser` was dropped from this list: the feature existed in lling-llang but
 # had zero `bincode::` call sites, so enabling it only compiled an extra crate.
 # `serde` (retained) is what actually provides serialization there.
-lling-llang = { path = "../lling-llang", features = ["levenshtein", "lm-rerank", "phonetic-rescore", "serde"] }
+lling-llang = { version = "=4.0.0-rc.4", features = ["levenshtein", "lm-rerank", "phonetic-rescore", "serde"] }
 # `code-neural` is NOT enabled because it pulls `ort 2.x` (needs
 # `ndarray 0.17`) while libgrammstein top-level pins `ndarray 0.16`.
 # pgmcp's `gnn_semantic_issues` MCP tool (Phase 8, 20 of 20)
@@ -308,8 +311,8 @@ lling-llang = { path = "../lling-llang", features = ["levenshtein", "lm-rerank",
 # current upstream detector does not consume. Enabling
 # `code-neural` therefore only adds version-skew exposure without
 # adding capability.
-libgrammstein = { path = "../libgrammstein", features = ["mimalloc-alloc", "lling-llang-integration", "wfst-export", "serde-extras", "rag", "rag-hnsw", "neural-rescore", "candle-model", "subword", "code", "code-python", "code-rust", "code-javascript", "code-rholang", "code-metta"] }
-llammer-pipeline = { path = "../llammer-pipeline", features = ["phonetic-rescore"] }
+libgrammstein = { git = "https://github.com/vinary-tree/libgrammstein.git", rev = "0f9a3c0b2d0844a0d7d5a13af396a01c5aa07a63", features = ["mimalloc-alloc", "lling-llang-integration", "wfst-export", "serde-extras", "rag", "rag-hnsw", "neural-rescore", "candle-model", "subword", "code", "code-python", "code-rust", "code-javascript", "code-rholang", "code-metta"] }
+llammer-pipeline = { git = "https://github.com/vinary-tree/llammer-pipeline.git", rev = "dc00498316784d8c761ff2e104e38f038c488163", features = ["phonetic-rescore"] }
 # In-process LaTeX parser. Replaces the `pandoc` subprocess for `.tex`: pgmcp
 # consumes its error-tolerant AST (`parse` + `ast` + `lift_math`) and renders it
 # to plain text in `src/indexer/extract/latex/`. default-features off ⇒ no
@@ -349,6 +352,14 @@ whatlang = "0.16"
 # Phase 11.
 mimalloc = "0.1"
 nvml-wrapper = "0.12.1"
+
+# The RC4 packages are the audited API identity. These two immutable revisions
+# contain the bounded generated-target and paired-epsilon corrections exercised
+# by libcpg's approximate-evidence gates; patching at the root prevents Cargo
+# from resolving corrected and uncorrected copies simultaneously.
+[patch.crates-io]
+liblevenshtein = { git = "https://github.com/vinary-tree/liblevenshtein-rust.git", rev = "81c0097f093b64aafec5935a1bdeddcde090d91d" }
+lling-llang = { git = "https://github.com/vinary-tree/lling-llang.git", rev = "d9f2d741bfec8b4f373b6af45e089ce5fbee56a2" }
 
 [dev-dependencies]
 proptest = "1"
