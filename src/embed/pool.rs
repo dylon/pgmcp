@@ -27,6 +27,7 @@ use super::admission;
 use super::model::Embedder;
 use crate::config::{Config, EmbeddingsConfig, ProjectOverride};
 use crate::db::DbClient;
+use crate::db::disk_read::fingerprint_file;
 use crate::error::{PgmcpError, Result};
 use crate::indexer::{scanner, watcher};
 use crate::stats::tracker::StatsTracker;
@@ -1383,9 +1384,9 @@ fn process_index_file_task_inner(
         })
     });
 
-    // Document languages get a separate (larger) size cap; code keeps the
-    // 1 MiB default. Both still go through the source-byte Level-1 skip
-    // below, so unchanged files rescan in O(stat) regardless of size.
+    // Document languages get a separate (larger) storage cap; code keeps the
+    // 1 MiB default. Both retain a stable content identity above that cap, so
+    // unchanged files still rescan cheaply while code remains analyzable.
     let max_size = if is_document_language {
         max_doc_source_override.unwrap_or(cfg.indexer.max_document_source_bytes)
     } else {
@@ -1421,13 +1422,32 @@ fn process_index_file_task_inner(
         },
     };
 
-    // Pre-read size gate for oversized files: register placeholder, no content.
+    // Storage/embedding size gate: keep oversized content out of the worker's
+    // heap, chunker, and GPU path. A fixed-buffer streaming hash makes the
+    // placeholder source-verifiable and therefore eligible for static analysis.
     if size_bytes > max_size as i64 {
-        let mtime_nanos = modified_at.timestamp_nanos_opt().unwrap_or(0);
-        let mut hash_buf = [0u8; 16];
-        hash_buf[..8].copy_from_slice(&size_bytes.to_le_bytes());
-        hash_buf[8..].copy_from_slice(&mtime_nanos.to_le_bytes());
-        let content_hash = xxh3_64(&hash_buf) as i64;
+        let fingerprint = match fingerprint_file(&path, &metadata) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                error!(
+                    path = %path_str,
+                    worker_id,
+                    error = %error,
+                    "Failed to stream-hash oversized source"
+                );
+                stats.files_failed.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        };
+        let content_hash = fingerprint.content_hash;
+        // Raw document containers do not have source-text line semantics. Code
+        // and other plaintext files do, and their real line count must remain
+        // visible to size-sensitive quality/static analyses.
+        let line_count = if is_document_language {
+            0
+        } else {
+            fingerprint.line_count
+        };
 
         let res = rt.block_on(async {
             if let Ok(Some(existing)) = db.get_content_hash(&path_str).await
@@ -1455,9 +1475,9 @@ fn process_index_file_task_inner(
                     size_bytes,
                     content: None,
                     content_hash,
-                    line_count: 0,
+                    line_count,
                     truncated: true,
-                    content_recoverable_from_disk: false,
+                    content_recoverable_from_disk: true,
                     modified_at,
                     chunks: empty_chunks,
                 },
@@ -1467,7 +1487,7 @@ fn process_index_file_task_inner(
         });
         let success = match res {
             Ok(true) => {
-                // Oversize file unchanged (size+mtime hash matched) — confirm
+                // Oversize file unchanged (byte hash matched) — confirm
                 // verified so it doesn't read as falsely stale.
                 let _ = rt.block_on(db.mark_file_verified(&path_str));
                 true

@@ -26,11 +26,12 @@
 //! The target rows are exactly `content IS NULL AND NOT content_recoverable_from_disk
 //! AND NOT truncated AND content_hash IS NOT NULL`:
 //!   - `content IS NULL` — inline-content rows (document languages) are untouched.
-//!   - `NOT truncated` — the size-gate path (`src/embed/pool.rs`) is the ONLY code
-//!     path that legitimately writes `content = NULL` + `recoverable = false`, and
-//!     it always sets `truncated = true` with a *synthetic* (size+mtime) hash that
-//!     cannot be disk-verified. Excluding `truncated` leaves those genuinely
-//!     oversized files correctly non-recoverable.
+//!   - `NOT truncated` — at the time v73 shipped, the size-gate path
+//!     (`src/embed/pool.rs`) wrote `content = NULL` + `recoverable = false` with a
+//!     synthetic size/mtime identity. Excluding those historical rows kept this
+//!     migration from mislabeling that identity as a byte hash. v85 later gave
+//!     static analysis a dedicated verifier for those legacy rows; current
+//!     oversized rows carry a real streaming byte hash and set `recoverable`.
 //!   - `content_hash IS NOT NULL` — a **real** xxHash3 of the file bytes (verified
 //!     live: all 8,134 rows have one), so the disk read is hash-checked. An
 //!     unchanged file verifies (Hit → extracted); a changed file mismatches

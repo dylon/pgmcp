@@ -45,13 +45,22 @@ production paths in the project. Set `file_path` for one indexed file or
 
 Results include 1-based source lines, 0-based columns, libcpg complexity
 confidence/justification, analysis coverage, and counts of low-confidence or
-scope-ambiguous call edges excluded from the graph. Files represented by the
-indexer's oversized placeholder policy are reported separately as
-`oversized_files_skipped`, not as CPG failures. SCC/recursion requests
+scope-ambiguous call edges excluded from the graph. The indexer's
+`max_file_size_bytes` threshold controls source storage, chunking, and
+embedding only: larger source files are recovered from disk, hash-verified,
+and submitted to libcpg. Coverage reports them through
+`storage_limited_files_selected`, `storage_limited_files_analyzed`, and
+`storage_limited_files_failed`; the compatibility field
+`oversized_files_skipped` remains present and is always zero. SCC/recursion requests
 incrementally refresh the selected project's durable symbols before traversal,
 so they do not depend on cron timing after a reindex. Analysis and reindex share
 one generation lock: an analysis waits for an in-flight reindex and then reads a
 single, fully acknowledged index generation.
+
+Storage-limited plaintext rows also retain their streamed line count, so
+line-count-based quality rules do not treat a large source as an empty file.
+`read_file` line ranges are recovered from the same hash-verified disk source
+when no chunks were stored.
 
 ### `POST /api/reindex` -- Asynchronous targeted reindex
 

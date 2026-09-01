@@ -2105,6 +2105,10 @@ pub struct IndexerConfig {
     #[serde(default = "default_debounce_ms")]
     pub debounce_ms: u64,
     #[serde(default = "default_max_file_size")]
+    /// Storage, chunking, and embedding threshold for ordinary source files.
+    /// Files above this size remain eligible for static analysis: the indexer
+    /// records a streaming byte hash and analysis recovers the verified source
+    /// from disk without sending it through the chunk/embed pipeline.
     pub max_file_size_bytes: u64,
     /// Maximum content-intrinsic indexing-failure attempts (non-UTF-8, document
     /// extraction failure/timeout/OOM) before the scanner stops re-submitting an

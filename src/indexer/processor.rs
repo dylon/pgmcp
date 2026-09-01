@@ -10,6 +10,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::config::Config;
 use crate::db::DbClient;
+use crate::db::disk_read::fingerprint_file;
 use crate::embed::pool::{ChunkData, EmbedIndexRequest, EmbedRequest};
 use crate::indexer::{chunker, claude_chunker, codex_chunker, extract};
 use crate::stats::tracker::StatsTracker;
@@ -64,17 +65,14 @@ pub async fn process_file(
 
     let max_size = max_file_size_override.unwrap_or(config.indexer.max_file_size_bytes);
 
-    // Pre-read size gate: for files exceeding max_size, skip reading content entirely.
-    // Reading a 43 MB JSONL from 64 workers concurrently was the initial-scan OOM source.
-    // Hash is derived from (size, mtime) so the file still registers stably in the index
-    // and Level-1 skip (size+mtime match) short-circuits subsequent scans. No chunks, no
-    // embeddings — the file exists in `indexed_files` as a placeholder, content-less row.
+    // Storage/embedding size gate: do not materialize oversized content in this
+    // worker. Stream it through XXH3 with a fixed buffer so downstream static
+    // analysis can recover and verify the source without weakening the original
+    // concurrent-indexing OOM protection. No chunks or embeddings are produced.
     if size_bytes > max_size as i64 {
-        let mtime_nanos = modified_at.timestamp_nanos_opt().unwrap_or(0);
-        let mut hash_buf = [0u8; 16];
-        hash_buf[..8].copy_from_slice(&size_bytes.to_le_bytes());
-        hash_buf[8..].copy_from_slice(&mtime_nanos.to_le_bytes());
-        let content_hash = xxh3_64(&hash_buf) as i64;
+        let fingerprint = fingerprint_file(path, &metadata)
+            .map_err(|error| crate::error::PgmcpError::file_io(path, error))?;
+        let content_hash = fingerprint.content_hash;
 
         if let Ok(Some(existing_hash)) = db.get_content_hash(&path_str).await
             && existing_hash == content_hash
@@ -98,9 +96,9 @@ pub async fn process_file(
                 size_bytes,
                 None,
                 Some(content_hash),
-                0,
+                fingerprint.line_count,
                 true,
-                false, // content_recoverable_from_disk — irrelevant here (truncated)
+                true,
                 modified_at,
             )
             .await?;
@@ -111,7 +109,7 @@ pub async fn process_file(
             path = %path_str,
             size_bytes,
             max_size,
-            "File exceeds max_file_size_bytes; registered without reading content"
+            "File exceeds max_file_size_bytes; registered as analysis-recoverable without chunking or embedding"
         );
 
         stats

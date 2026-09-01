@@ -30,21 +30,29 @@ pub fn map_language(pgmcp_language: &str) -> Option<Language> {
 }
 
 pub fn build(source: &str, language: Language) -> Result<CodePropertyGraph, McpError> {
-    TreeSitterCpgBuilder::with_config(CpgBuilderConfig {
+    TreeSitterCpgBuilder::with_config(builder_config())
+        .build(source, language)
+        .map_err(|e| {
+            McpError::internal_error(
+                format!("{} CPG construction failed: {e}", language.name()),
+                None,
+            )
+        })
+}
+
+fn builder_config() -> CpgBuilderConfig {
+    CpgBuilderConfig {
         // Call resolution must precede DFG extraction: libcpg's parameter and
         // return edges, LCOM4 method-call evidence, and summary-based taint
         // analysis all consume the uniquely supported targets materialized by
         // this phase.
         resolve_imports: true,
+        // Source size controls storage/chunking/embedding admission, not static
+        // analysis. Libcpg's graph- and solver-level resource limits remain the
+        // explicit analysis boundary.
+        max_file_size: usize::MAX,
         ..CpgBuilderConfig::default()
-    })
-    .build(source, language)
-    .map_err(|e| {
-        McpError::internal_error(
-            format!("{} CPG construction failed: {e}", language.name()),
-            None,
-        )
-    })
+    }
 }
 
 /// Compatibility wrapper retained for callers/tests that explicitly build Rust.
@@ -65,6 +73,29 @@ mod tests {
         assert_eq!(map_language("c++"), Some(Language::Cpp));
         assert_eq!(map_language("yaml"), Some(Language::Yaml));
         assert_eq!(map_language("rholang"), None);
+    }
+
+    #[test]
+    fn source_bytes_are_not_an_analysis_admission_limit() {
+        assert_eq!(builder_config().max_file_size, usize::MAX);
+    }
+
+    #[test]
+    fn builds_source_above_libcpgs_former_default_limit() {
+        const FORMER_LIBCPG_LIMIT: usize = 10 * 1024 * 1024;
+        let mut source = String::with_capacity(FORMER_LIBCPG_LIMIT + 128);
+        source.push_str("fn oversized_source_is_analyzed() {}\n");
+        source.extend(std::iter::repeat_n(' ', FORMER_LIBCPG_LIMIT));
+        assert!(source.len() > FORMER_LIBCPG_LIMIT);
+
+        let graph = build(&source, Language::Rust)
+            .expect("source above libcpg's former byte ceiling must be analyzed");
+        assert!(
+            graph
+                .functions()
+                .any(|function| function.name() == Some("oversized_source_is_analyzed")),
+            "the oversized source's function must be present in the CPG"
+        );
     }
 
     #[test]

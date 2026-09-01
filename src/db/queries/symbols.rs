@@ -76,10 +76,11 @@ pub async fn list_files_for_symbol_extraction(
 ///
 /// `content` is `NULL` for files stored under the asymmetric-storage policy
 /// (`content_recoverable_from_disk = true`); the cron recovers their text from
-/// disk via `db::disk_read::read_disk_verified`, keyed off `path` +
-/// `content_hash`. `extracted_content_hash` records the `content_hash` at the
-/// last successful extraction so an unchanged file can be skipped on a full
-/// re-scan (RC2 incremental-skip).
+/// disk via `db::disk_read::read_analysis_source_verified`, keyed off `path` +
+/// `content_hash`. That reader also validates the historical metadata identity
+/// used by pre-v85 oversized placeholders. `extracted_content_hash` records the
+/// `content_hash` at the last successful extraction so an unchanged file can be
+/// skipped on a full re-scan (RC2 incremental-skip).
 #[derive(Debug, sqlx::FromRow)]
 pub struct SymbolExtractionFileContent {
     pub file_id: i64,
@@ -88,6 +89,7 @@ pub struct SymbolExtractionFileContent {
     pub language: String,
     pub content: Option<String>,
     pub content_recoverable_from_disk: bool,
+    pub truncated: bool,
     pub content_hash: Option<i64>,
     pub extracted_content_hash: Option<i64>,
     pub modified_at: DateTime<Utc>,
@@ -117,6 +119,7 @@ pub async fn fetch_file_content_batch(
                 COALESCE(canon.content, f.content) as content,
                 COALESCE(canon.content_recoverable_from_disk, f.content_recoverable_from_disk)
                     as content_recoverable_from_disk,
+                COALESCE(canon.truncated, f.truncated) as truncated,
                 COALESCE(canon.content_hash, f.content_hash) as content_hash,
                 f.extracted_content_hash, f.modified_at
          FROM indexed_files f

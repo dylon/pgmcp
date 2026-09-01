@@ -23,7 +23,7 @@ use sqlx::PgPool;
 use tracing::{debug, error, info, warn};
 
 use crate::db::DbClient;
-use crate::db::disk_read::{DiskReadOutcome, read_disk_verified};
+use crate::db::disk_read::{DiskReadOutcome, read_analysis_source_verified};
 use crate::db::queries;
 use crate::parsing::{LanguageRegistry, symbols::Symbol, symbols::SymbolKind};
 use crate::stats::tracker::StatsTracker;
@@ -386,10 +386,11 @@ async fn extract_project_symbols(
             let disk_owned;
             let content: &str = match &file.content {
                 Some(c) => c,
-                None => match read_disk_verified(
+                None => match read_analysis_source_verified(
                     &file.path,
                     file.content_recoverable_from_disk,
                     file.content_hash,
+                    file.truncated,
                 ) {
                     DiskReadOutcome::Hit(bytes) => {
                         stats

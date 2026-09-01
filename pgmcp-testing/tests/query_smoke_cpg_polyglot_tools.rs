@@ -12,9 +12,11 @@
 //! `route_query` is deterministic and DB-free.
 
 use crate::common::{server_with_pool, text_of};
+use pgmcp::db::disk_read::legacy_metadata_content_hash;
 use pgmcp_testing::pool_tool_helpers::seed_project;
 use pgmcp_testing::require_test_db;
 use serde_json::json;
+use tempfile::TempDir;
 
 #[tokio::test]
 async fn tool_route_query_classifies_ok() {
@@ -56,6 +58,143 @@ async fn tool_analyze_code_ok_on_empty_project() {
     assert_eq!(v["coverage"]["selected_files"].as_u64(), Some(0));
     assert!(v["direct_recursion"].is_array());
     assert!(v["mutual_recursion"].is_array());
+}
+
+#[tokio::test]
+async fn tool_analyze_code_includes_legacy_oversized_source() {
+    let db = require_test_db!();
+    let pool = db.pool().clone();
+    let root = TempDir::new().expect("temporary project root");
+    let source_path = root.path().join("src/oversized.rs");
+    std::fs::create_dir_all(source_path.parent().expect("source parent"))
+        .expect("create source directory");
+    let source = "pub fn recursive() { recursive(); }\n";
+    std::fs::write(&source_path, source).expect("write oversized fixture");
+    let metadata = std::fs::metadata(&source_path).expect("source metadata");
+    let legacy_hash = legacy_metadata_content_hash(&metadata).expect("legacy identity");
+    let project_id = seed_project(
+        &pool,
+        "cpg-legacy-oversized",
+        root.path().to_str().expect("UTF-8 project root"),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO indexed_files
+            (project_id, path, relative_path, language, size_bytes, content,
+             content_hash, line_count, truncated, content_recoverable_from_disk, modified_at)
+         VALUES ($1, $2, 'src/oversized.rs', 'rust', $3, NULL, $4, 1, TRUE, FALSE, NOW())",
+    )
+    .bind(project_id)
+    .bind(source_path.to_str().expect("UTF-8 source path"))
+    .bind(source.len() as i64)
+    .bind(legacy_hash)
+    .execute(&pool)
+    .await
+    .expect("seed legacy oversized source");
+
+    let server = server_with_pool(pool);
+    let result = server
+        .call_tool_cli(
+            "analyze_code",
+            json!({
+                "project": "cpg-legacy-oversized",
+                "file_path": "src/oversized.rs",
+                "analyses": ["scc", "recursion", "time_complexity", "space_complexity"]
+            }),
+        )
+        .await
+        .expect("legacy oversized file analysis must return an explicit report");
+    let report: serde_json::Value =
+        serde_json::from_str(&text_of(&result)).expect("analysis report JSON");
+
+    assert_eq!(report["coverage"]["selected_files"].as_u64(), Some(1));
+    assert_eq!(report["coverage"]["analyzed_files"].as_u64(), Some(1));
+    assert_eq!(
+        report["coverage"]["storage_limited_files_analyzed"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        report["coverage"]["oversized_files_skipped"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(report["coverage"]["failed_files"].as_u64(), Some(0));
+    assert_eq!(report["coverage"]["complete"].as_bool(), Some(true));
+    assert!(
+        report["function_total"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "the large source must contribute functions, not merely count as visited"
+    );
+    assert!(
+        report["recursion"]["direct_total"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "the recursive bug pattern in the large source must be reported"
+    );
+}
+
+#[tokio::test]
+async fn tool_analyze_code_reports_storage_limited_source_failure() {
+    let db = require_test_db!();
+    let pool = db.pool().clone();
+    let root = TempDir::new().expect("temporary project root");
+    let source_path = root.path().join("src/stale.rs");
+    std::fs::create_dir_all(source_path.parent().expect("source parent"))
+        .expect("create source directory");
+    let source = "pub fn current_source() {}\n";
+    std::fs::write(&source_path, source).expect("write current source");
+    let project_id = seed_project(
+        &pool,
+        "cpg-storage-limited-failure",
+        root.path().to_str().expect("UTF-8 project root"),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO indexed_files
+            (project_id, path, relative_path, language, size_bytes, content,
+             content_hash, line_count, truncated, content_recoverable_from_disk, modified_at)
+         VALUES ($1, $2, 'src/stale.rs', 'rust', $3, NULL, $4, 1, TRUE, TRUE, NOW())",
+    )
+    .bind(project_id)
+    .bind(source_path.to_str().expect("UTF-8 source path"))
+    .bind(source.len() as i64)
+    .bind(pgmcp::db::disk_read::content_hash_i64(
+        b"pub fn previously_indexed() {}\n",
+    ))
+    .execute(&pool)
+    .await
+    .expect("seed stale storage-limited source");
+
+    let server = server_with_pool(pool);
+    let result = server
+        .call_tool_cli(
+            "analyze_code",
+            json!({
+                "project": "cpg-storage-limited-failure",
+                "analyses": ["time_complexity"]
+            }),
+        )
+        .await
+        .expect("project analysis should report a per-file failure");
+    let report: serde_json::Value =
+        serde_json::from_str(&text_of(&result)).expect("analysis report JSON");
+
+    assert_eq!(report["coverage"]["selected_files"].as_u64(), Some(1));
+    assert_eq!(report["coverage"]["analyzed_files"].as_u64(), Some(0));
+    assert_eq!(
+        report["coverage"]["storage_limited_files_failed"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(report["coverage"]["failed_files"].as_u64(), Some(1));
+    assert_eq!(report["coverage"]["complete"].as_bool(), Some(false));
+    assert_eq!(
+        report["coverage"]["failures_by_kind"]["stale_source"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        report["coverage"]["failed_file_examples"][0]["file"].as_str(),
+        Some("src/stale.rs")
+    );
 }
 
 #[tokio::test]

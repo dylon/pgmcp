@@ -103,6 +103,7 @@ mod v81_attribution_and_telemetry;
 mod v82_cpg_cache_builder_signature;
 mod v83_semantic_analysis;
 mod v84_durable_analysis_tasks;
+mod v85_reanalyze_oversized_sources;
 mod v8_csm_protocols;
 mod v9_quality_report_history;
 mod versioning;
@@ -3099,8 +3100,9 @@ pub async fn run_migrations(
     // plain-text rows the column-add (DEFAULT FALSE, no backfill) stranded at
     // `false`. Those content-NULL rows had their disk-fallback refused, silently
     // dropping symbols/references for ~8k files. Precisely targets the mis-flagged
-    // rows (content NULL, not truncated, real content_hash); genuinely oversized
-    // (truncated) rows stay non-recoverable. See
+    // rows (content NULL, not truncated, real content_hash). At v73's point in
+    // history, truncated rows still carried the old metadata identity and were
+    // intentionally excluded; v85 handles those separately. See
     // `src/db/migrations/v73_backfill_content_recoverable.rs`.
     // ================================================================
     apply_step(
@@ -3243,6 +3245,17 @@ pub async fn run_migrations(
         v84_durable_analysis_tasks::DURABLE_ANALYSIS_TASKS,
         v84_durable_analysis_tasks::DURABLE_ANALYSIS_TASKS_NAME,
         || v84_durable_analysis_tasks::apply(pool),
+    )
+    .await?;
+
+    // v85 — retry symbol extraction for oversized placeholders now that the
+    // analysis reader can verify both legacy metadata identities and new
+    // streaming byte hashes.
+    apply_step(
+        pool,
+        v85_reanalyze_oversized_sources::REANALYZE_OVERSIZED_SOURCES,
+        v85_reanalyze_oversized_sources::REANALYZE_OVERSIZED_SOURCES_NAME,
+        || v85_reanalyze_oversized_sources::apply(pool),
     )
     .await?;
 

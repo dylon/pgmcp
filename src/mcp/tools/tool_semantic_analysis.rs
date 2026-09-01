@@ -215,6 +215,25 @@ fn spawn_analysis_refresh_worker(
                 Ok(_guard) => {
                     worker_ctx
                         .task_store()
+                        .update_progress(&worker_task_id, "Refreshing parser facts");
+                    let _ = crate::analysis::store::update_progress(
+                        worker_pool,
+                        run_id,
+                        serde_json::json!({"phase":"extracting_symbols"}),
+                    )
+                    .await;
+                    // Generic-language semantic snapshots are derived from the
+                    // durable parser/resolver graph. Refresh it inside the same
+                    // index-generation lock, then let `analysis::refresh`
+                    // verify each file's extraction hash before publication.
+                    crate::cron::symbol_extraction::run_symbol_extraction_for_project(
+                        worker_ctx.db().as_ref(),
+                        worker_ctx.stats(),
+                        &request.project,
+                    )
+                    .await;
+                    worker_ctx
+                        .task_store()
                         .update_progress(&worker_task_id, "Extracting semantic facts");
                     let _ = crate::analysis::store::update_progress(
                         worker_pool,

@@ -19,7 +19,7 @@ use thiserror::Error;
 use tracing::{error, info};
 
 use crate::db::DbClient;
-use crate::db::disk_read::{DiskReadOutcome, read_disk_verified};
+use crate::db::disk_read::{DiskReadOutcome, read_analysis_source_verified};
 use crate::graph::algorithms;
 use crate::graph::algorithms::ParallelBetweennessError;
 use crate::graph::builder::{FileMetaRow, GraphEdgeRow};
@@ -292,10 +292,11 @@ async fn analyze_project(
             let disk_owned;
             let content: &str = match &file.content {
                 Some(c) => c,
-                None => match read_disk_verified(
+                None => match read_analysis_source_verified(
                     &file.path,
                     file.content_recoverable_from_disk,
                     file.content_hash,
+                    file.truncated,
                 ) {
                     DiskReadOutcome::Hit(bytes) => {
                         disk_owned = bytes;

@@ -112,6 +112,13 @@ LOAD-LIVE-PROJECT(project):
     return supported, unsupported, nodes, edges
 ```
 
+`indexer.max_file_size_bytes` is not an admission step in this algorithm.
+Files above that storage/chunk/embed threshold retain a streaming hash and are
+read from disk with identity verification when `CpgService` needs them. Legacy
+oversized rows are verified against their historical size/mtime identity.
+Libcpg's source-byte default is disabled by pgmcp; declared file-count,
+aggregate node/edge, solver, and presentation caps remain the resource boundary.
+
 Project-wide analyses then merge the supported graphs with libcpg's
 collision-free node remapping, build the import overlay, and resolve calls.
 The composed graph is rejected if overlay construction raises the aggregate
@@ -325,6 +332,15 @@ The three coverage indicators answer different questions:
 | `modeled_scope_complete` | Every solver run has no cap and no structural/lattice issue. | The represented CPG subset was solved completely under the model. |
 | `complete` | `modeled_scope_complete` is true and `unsupported_by_language` is empty. | Every indexed file was represented by a supported frontend and solved completely. |
 | `truncated` | More qualifying findings existed than the response `limit`. | Analysis completed first; only serialized findings were omitted. |
+
+Source byte size does not clear any completeness indicator. A storage-limited
+source that cannot be recovered or parsed is an explicit analysis failure; it
+is never silently removed from the modeled scope.
+
+The durable semantic pipeline applies the same rule to its language-neutral
+parser/resolver snapshots: it refreshes symbol facts first and requires the
+per-file extraction identity to match the indexed source identity before a
+snapshot can replace the active generation.
 
 The default IFDS caps are 64 fixpoint rounds per cyclic SCC, 4,096 distinct
 facts per node, 1,000,000 worklist steps, call/name traversal depth 128, and

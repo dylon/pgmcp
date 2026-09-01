@@ -42,7 +42,9 @@ struct IndexedSource {
     language: String,
     content: Option<String>,
     content_hash: Option<i64>,
+    extracted_content_hash: Option<i64>,
     recoverable: bool,
+    truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -52,7 +54,9 @@ struct IndexedSourceVersion {
     relative_path: String,
     language: String,
     content_hash: Option<i64>,
+    extracted_content_hash: Option<i64>,
     recoverable: bool,
+    truncated: bool,
     stored_content_fingerprint: Option<String>,
 }
 
@@ -205,21 +209,33 @@ pub(crate) async fn refresh(
     for language in sources
         .iter()
         .map(|source| source.language.as_str())
-        .filter(|language| *language != "rust")
+        .filter(|language| {
+            *language != "rust"
+                && crate::parsing::LanguageRegistry::for_language(language).is_some()
+        })
         .collect::<BTreeSet<_>>()
     {
         if cancel.load(Ordering::Acquire) {
             return Err("analysis cancelled".to_string());
         }
-        if let Some(mut bundle) =
-            generic_bundle(pool, project_id, language, request, project_config).await?
-        {
-            filter_analyses(&mut bundle, &request.analyses);
-            let snapshot = store::persist_snapshot(pool, run_id, project_id, &bundle)
-                .await
-                .map_err(|e| format!("persist {language} semantic snapshot: {e}"))?;
-            snapshots.push(snapshot);
-        }
+        let language_sources = sources
+            .iter()
+            .filter(|source| source.language == language)
+            .collect::<Vec<_>>();
+        let mut bundle = generic_bundle(
+            pool,
+            project_id,
+            language,
+            &language_sources,
+            request,
+            project_config,
+        )
+        .await?;
+        filter_analyses(&mut bundle, &request.analyses);
+        let snapshot = store::persist_snapshot(pool, run_id, project_id, &bundle)
+            .await
+            .map_err(|e| format!("persist {language} semantic snapshot: {e}"))?;
+        snapshots.push(snapshot);
     }
     // An empty generation is meaningful: it retires active snapshots for
     // languages or requested Rust profiles that disappeared from the index.
@@ -240,9 +256,9 @@ async fn fetch_sources(
     project_id: i32,
     exclude_patterns: &[String],
 ) -> Result<Vec<IndexedSource>, sqlx::Error> {
-    sqlx::query_as::<_, (i64, String, String, String, Option<String>, Option<i64>, Option<bool>)>(
-        "SELECT id,path,relative_path,language,content,content_hash,content_recoverable_from_disk FROM indexed_files \
-         WHERE project_id=$1 AND NOT truncated ORDER BY relative_path",
+    sqlx::query_as::<_, (i64, String, String, String, Option<String>, Option<i64>, Option<i64>, Option<bool>, bool)>(
+        "SELECT id,path,relative_path,language,content,content_hash,extracted_content_hash,content_recoverable_from_disk,truncated FROM indexed_files \
+         WHERE project_id=$1 ORDER BY relative_path",
     )
     .bind(project_id)
     .fetch_all(pool)
@@ -250,25 +266,27 @@ async fn fetch_sources(
     .map(|rows| {
         rows.into_iter()
             .map(
-                |(file_id, path, relative_path, language, content, content_hash, recoverable)| IndexedSource {
+                |(file_id, path, relative_path, language, content, content_hash, extracted_content_hash, recoverable, truncated)| IndexedSource {
                     file_id,
                     path,
                     relative_path,
                     language,
                     content,
                     content_hash,
+                    extracted_content_hash,
                     recoverable: recoverable.unwrap_or(false),
+                    truncated,
                 },
             )
-            .filter(|source| {
-                let path = Path::new(&source.path);
-                path.is_file()
-                    && !exclude_patterns.iter().any(|pattern| {
-                        crate::indexer::event_processor::check_pattern(pattern, &source.path)
-                    })
-            })
+            .filter(|source| source_is_included(source, exclude_patterns))
             .collect()
     })
+}
+
+fn source_is_included(source: &IndexedSource, exclude_patterns: &[String]) -> bool {
+    !exclude_patterns
+        .iter()
+        .any(|pattern| crate::indexer::event_processor::check_pattern(pattern, &source.path))
 }
 
 fn source_version(source: &IndexedSource) -> IndexedSourceVersion {
@@ -278,7 +296,9 @@ fn source_version(source: &IndexedSource) -> IndexedSourceVersion {
         relative_path: source.relative_path.clone(),
         language: source.language.clone(),
         content_hash: source.content_hash,
+        extracted_content_hash: source.extracted_content_hash,
         recoverable: source.recoverable,
+        truncated: source.truncated,
         stored_content_fingerprint: source
             .content
             .as_ref()
@@ -290,19 +310,45 @@ fn source_generation(sources: &[IndexedSource]) -> Vec<IndexedSourceVersion> {
     sources.iter().map(source_version).collect()
 }
 
-fn materialize_rust_sources(
-    sources: &mut [IndexedSource],
+fn verify_analysis_sources(
+    sources: &[IndexedSource],
     project_root: &Path,
-    verified_content: &mut HashMap<IndexedSourceVersion, String>,
+    verified_sources: &mut HashSet<IndexedSourceVersion>,
 ) -> Vec<UnavailableSource> {
     let mut unavailable = Vec::new();
     for source in sources
-        .iter_mut()
-        .filter(|source| source.language == "rust" && source.content.is_none())
+        .iter()
+        .filter(|source| crate::parsing::LanguageRegistry::for_language(&source.language).is_some())
     {
         let version = source_version(source);
-        if let Some(content) = verified_content.get(&version) {
-            source.content = Some(content.clone());
+        if verified_sources.contains(&version) {
+            continue;
+        }
+        if source.content_hash.is_none() {
+            unavailable.push(UnavailableSource {
+                relative_path: source.relative_path.clone(),
+                reason: "index_incomplete",
+            });
+            continue;
+        }
+        if source.language != "rust" && source.extracted_content_hash != source.content_hash {
+            unavailable.push(UnavailableSource {
+                relative_path: source.relative_path.clone(),
+                reason: "symbol_extraction_stale",
+            });
+            continue;
+        }
+        if let Some(content) = source.content.as_deref() {
+            if Some(crate::db::disk_read::content_hash_i64(content.as_bytes()))
+                == source.content_hash
+            {
+                verified_sources.insert(version);
+            } else {
+                unavailable.push(UnavailableSource {
+                    relative_path: source.relative_path.clone(),
+                    reason: "hash_mismatch",
+                });
+            }
             continue;
         }
         if !Path::new(&source.path).starts_with(project_root) {
@@ -312,15 +358,15 @@ fn materialize_rust_sources(
             });
             continue;
         }
-        let outcome = crate::db::disk_read::read_disk_verified(
+        let outcome = crate::db::disk_read::read_analysis_source_verified(
             &source.path,
             source.recoverable,
             source.content_hash,
+            source.truncated,
         );
         match outcome {
-            crate::db::disk_read::DiskReadOutcome::Hit(content) => {
-                verified_content.insert(version, content.clone());
-                source.content = Some(content);
+            crate::db::disk_read::DiskReadOutcome::Hit(_) => {
+                verified_sources.insert(version);
             }
             crate::db::disk_read::DiskReadOutcome::HashMismatch => {
                 unavailable.push(UnavailableSource {
@@ -363,19 +409,21 @@ async fn load_stable_sources(
     let started = Instant::now();
     let mut attempt = 0_u64;
     let mut poll_interval = Duration::from_millis(100);
-    let mut verified_content = HashMap::<IndexedSourceVersion, String>::new();
+    // Keep only verified identities across polling attempts. Source strings are
+    // intentionally dropped after each read so oversized projects do not become
+    // resident as one giant in-memory corpus before analysis begins.
+    let mut verified_sources = HashSet::<IndexedSourceVersion>::new();
 
     loop {
         if cancel.load(Ordering::Acquire) {
             return Err("analysis cancelled while waiting for stable indexed sources".to_string());
         }
         attempt += 1;
-        let mut sources = fetch_sources(pool, project_id, exclude_patterns)
+        let sources = fetch_sources(pool, project_id, exclude_patterns)
             .await
             .map_err(|error| format!("load indexed sources: {error}"))?;
         let selected_generation = source_generation(&sources);
-        let unavailable =
-            materialize_rust_sources(&mut sources, project_root, &mut verified_content);
+        let unavailable = verify_analysis_sources(&sources, project_root, &mut verified_sources);
         let current_sources = fetch_sources(pool, project_id, exclude_patterns)
             .await
             .map_err(|error| format!("recheck indexed source generation: {error}"))?;
@@ -511,39 +559,48 @@ async fn rust_bundle(
         if cancel.load(Ordering::Acquire) {
             return Err("analysis cancelled".to_string());
         }
-        let content = source.content.clone().or_else(|| {
-            if !Path::new(&source.path).starts_with(project_root) {
-                return None;
+        let disk_content;
+        let content = match source.content.as_deref() {
+            Some(content) => content,
+            None if Path::new(&source.path).starts_with(project_root) => {
+                match crate::db::disk_read::read_analysis_source_verified(
+                    &source.path,
+                    source.recoverable,
+                    source.content_hash,
+                    source.truncated,
+                ) {
+                    crate::db::disk_read::DiskReadOutcome::Hit(content) => {
+                        disk_content = content;
+                        &disk_content
+                    }
+                    _ => {
+                        coverage.skipped_unavailable_source += 1;
+                        source_errors.push(format!(
+                            "{} is neither stored in the index nor recoverable from its verified on-disk identity",
+                            source.relative_path
+                        ));
+                        continue;
+                    }
+                }
             }
-            match crate::db::disk_read::read_disk_verified(
-                &source.path,
-                source.recoverable,
-                source.content_hash,
-            ) {
-                crate::db::disk_read::DiskReadOutcome::Hit(content) => Some(content),
-                _ => None,
+            None => {
+                coverage.skipped_unavailable_source += 1;
+                source_errors.push(format!(
+                    "{} is outside the project root and has no stored source",
+                    source.relative_path
+                ));
+                continue;
             }
-        });
-        let Some(content) = content else {
-            coverage.skipped_unavailable_source += 1;
-            source_errors.push(format!(
-                "{} is neither stored in the index nor recoverable from its verified on-disk hash",
-                source.relative_path
-            ));
-            continue;
         };
         source_fingerprint_parts.push(format!(
             "{}:{}",
             source.relative_path,
-            source
-                .content_hash
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| stable_id("source", &content))
+            crate::db::disk_read::content_hash_i64(content.as_bytes())
         ));
-        match syn::parse_file(&content) {
+        match syn::parse_file(content) {
             Ok(file) => {
                 coverage.parsed_files += 1;
-                let mut visitor = RustVisitor::new(source.file_id, &source.relative_path, &content);
+                let mut visitor = RustVisitor::new(source.file_id, &source.relative_path, content);
                 visitor.visit_file(&file);
                 let output = visitor.output;
                 extracted.symbols.extend(output.symbols);
@@ -560,7 +617,7 @@ async fn rust_bundle(
                 extracted.async_functions.extend(output.async_functions);
             }
             Err(error) => {
-                if contains_non_inert_attribute_tokens(&content) {
+                if contains_non_inert_attribute_tokens(content) {
                     coverage.fallback_parsed_files += 1;
                     coverage.partial_files.push(source.relative_path.clone());
                     coverage.limitations.push(format!(
@@ -4951,18 +5008,27 @@ async fn generic_bundle(
     pool: &PgPool,
     project_id: i32,
     language: &str,
+    sources: &[&IndexedSource],
     request: &AnalysisRequest,
     project_config: &ProjectAnalysisOverride,
-) -> Result<Option<SnapshotBundle>, String> {
+) -> Result<SnapshotBundle, String> {
+    let selected_file_ids = sources
+        .iter()
+        .map(|source| source.file_id)
+        .collect::<Vec<_>>();
     let rows = sqlx::query_as::<_, (i64, i64, String, String, String, String, i32, i32, Option<String>)>(
         "SELECT fs.id,fs.file_id,fs.name,COALESCE(fs.scope_path,fs.name),fs.kind,f.relative_path,fs.start_line,fs.end_line,fs.signature \
          FROM file_symbols fs JOIN indexed_files f ON f.id=fs.file_id \
-         WHERE f.project_id=$1 AND f.language=$2 AND fs.kind IN ('function','method','lambda') \
+         WHERE f.project_id=$1 AND f.language=$2 AND fs.file_id = ANY($3::bigint[]) \
+           AND fs.kind IN ('function','method','lambda') \
          ORDER BY f.relative_path,COALESCE(fs.scope_path,fs.name),fs.signature NULLS FIRST,fs.start_line",
-    ).bind(project_id).bind(language).fetch_all(pool).await.map_err(|e| format!("load {language} symbols: {e}"))?;
-    if rows.is_empty() {
-        return Ok(None);
-    }
+    )
+    .bind(project_id)
+    .bind(language)
+    .bind(&selected_file_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("load {language} symbols: {e}"))?;
     let mut occurrences = HashMap::<String, usize>::new();
     let symbols = rows
         .into_iter()
@@ -5172,6 +5238,10 @@ async fn generic_bundle(
         "pgmcp-semantic-v1+generic-resolver",
         &request.execution_mode,
         project_config,
+        sources
+            .iter()
+            .map(|source| (&source.relative_path, source.content_hash))
+            .collect::<Vec<_>>(),
         symbols
             .iter()
             .map(|symbol| (&symbol.symbol_id, &symbol.definition_span))
@@ -5182,14 +5252,14 @@ async fn generic_bundle(
             .collect::<Vec<_>>(),
     ))
     .unwrap_or_default();
-    Ok(Some(SnapshotBundle {
+    Ok(SnapshotBundle {
         language:language.to_string(),profile_name:"indexed".to_string(),
         source_fingerprint:stable_id("generic-snapshot",&fingerprint_source),
         analyzer_signature:"pgmcp-semantic-v1+generic-resolver".to_string(),execution_mode:request.execution_mode.clone(),
         capabilities:vec!["typed_interprocedural_scc".to_string(),"stack_risk".to_string(),"consensus_impact".to_string(),"campaign_audit".to_string()],
-        coverage:Coverage{indexed_files:symbols.iter().filter_map(|symbol|symbol.file_id).collect::<HashSet<_>>().len(),parsed_files:symbols.iter().filter_map(|symbol|symbol.file_id).collect::<HashSet<_>>().len(),failed_files:0,skipped_unavailable_source:0,symbols:symbols.len(),resolved_edges:trusted.len(),unresolved_edges:edges.len().saturating_sub(trusted.len()),compiler_sidecar:"not_applicable".to_string(),limitations:vec!["generic backend uses parser/resolver identities and does not claim compiler dispatch, ownership/drop glue, generated-language lowering, or language-specific representation events".to_string()],..Coverage::default()},
+        coverage:Coverage{indexed_files:sources.len(),parsed_files:sources.len(),failed_files:0,skipped_unavailable_source:0,symbols:symbols.len(),resolved_edges:trusted.len(),unresolved_edges:edges.len().saturating_sub(trusted.len()),compiler_sidecar:"not_applicable".to_string(),limitations:vec!["generic backend uses parser/resolver identities and does not claim compiler dispatch, ownership/drop glue, generated-language lowering, or language-specific representation events".to_string()],..Coverage::default()},
         symbols,edges,findings
-    }))
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -7394,7 +7464,9 @@ mod tests {
                 "#[duplicate_item(T; [u8]; [u16])] fn generated(value: reft([T])) {}".to_string(),
             ),
             content_hash: None,
+            extracted_content_hash: None,
             recoverable: false,
+            truncated: false,
         };
         let project = ProjectAnalysisOverride::default();
         let request = AnalysisRequest {
@@ -7430,7 +7502,9 @@ mod tests {
             language: "rust".to_string(),
             content: Some("fn broken(".to_string()),
             content_hash: None,
+            extracted_content_hash: None,
             recoverable: false,
+            truncated: false,
         };
         let project = ProjectAnalysisOverride::default();
         let request = AnalysisRequest {
@@ -7455,40 +7529,148 @@ mod tests {
         assert!(error.contains("src/lib.rs"));
     }
 
+    #[tokio::test]
+    async fn legacy_oversized_rust_source_is_included_in_semantic_analysis() {
+        let root = tempfile::tempdir().expect("temporary project root");
+        let path = root.path().join("src/lib.rs");
+        std::fs::create_dir_all(path.parent().expect("source parent"))
+            .expect("create source directory");
+        let content = "fn recursive() { recursive(); }\n";
+        std::fs::write(&path, content).expect("write source");
+        let metadata = std::fs::metadata(&path).expect("source metadata");
+        let legacy_hash = crate::db::disk_read::legacy_metadata_content_hash(&metadata)
+            .expect("legacy metadata identity");
+        let source = IndexedSource {
+            file_id: 1,
+            path: path.display().to_string(),
+            relative_path: "src/lib.rs".to_string(),
+            language: "rust".to_string(),
+            content: None,
+            content_hash: Some(legacy_hash),
+            extracted_content_hash: Some(legacy_hash),
+            recoverable: false,
+            truncated: true,
+        };
+        let project = ProjectAnalysisOverride::default();
+        let request = AnalysisRequest {
+            project: "fixture".to_string(),
+            profiles: vec!["default".to_string()],
+            analyses: Vec::new(),
+            execution_mode: "safe".to_string(),
+        };
+        let cancel = AtomicBool::new(false);
+
+        let bundle = rust_bundle(
+            &[source],
+            root.path(),
+            &project.rust_profiles[0],
+            &request,
+            &crate::config::AnalysisConfig::default(),
+            &project,
+            &cancel,
+        )
+        .await
+        .expect("legacy oversized source should be parsed into the semantic snapshot");
+
+        assert_eq!(bundle.coverage.indexed_files, 1);
+        assert_eq!(bundle.coverage.parsed_files, 1);
+        assert_eq!(bundle.coverage.skipped_unavailable_source, 0);
+    }
+
+    #[tokio::test]
+    async fn missing_disk_backed_rust_source_fails_closed() {
+        let root = tempfile::tempdir().expect("temporary project root");
+        let path = root.path().join("src/missing.rs");
+        let source = IndexedSource {
+            file_id: 1,
+            path: path.display().to_string(),
+            relative_path: "src/missing.rs".to_string(),
+            language: "rust".to_string(),
+            content: None,
+            content_hash: Some(crate::db::disk_read::content_hash_i64(b"fn missing() {}\n")),
+            extracted_content_hash: None,
+            recoverable: true,
+            truncated: true,
+        };
+        let project = ProjectAnalysisOverride::default();
+        let request = AnalysisRequest {
+            project: "fixture".to_string(),
+            profiles: vec!["default".to_string()],
+            analyses: Vec::new(),
+            execution_mode: "safe".to_string(),
+        };
+        let cancel = AtomicBool::new(false);
+
+        let error = rust_bundle(
+            &[source],
+            root.path(),
+            &project.rust_profiles[0],
+            &request,
+            &crate::config::AnalysisConfig::default(),
+            &project,
+            &cancel,
+        )
+        .await
+        .expect_err("a missing storage-limited source must prevent partial publication");
+
+        assert!(error.contains("src/missing.rs"));
+        assert!(error.contains("recoverable"));
+    }
+
     #[test]
-    fn rust_source_materialization_requires_a_verified_disk_hash() {
+    fn missing_source_is_not_filtered_before_verification() {
+        let source = IndexedSource {
+            file_id: 1,
+            path: "/definitely/missing/src/lib.rs".to_string(),
+            relative_path: "src/lib.rs".to_string(),
+            language: "rust".to_string(),
+            content: None,
+            content_hash: Some(1),
+            extracted_content_hash: None,
+            recoverable: true,
+            truncated: true,
+        };
+
+        assert!(source_is_included(&source, &[]));
+        assert!(!source_is_included(&source, &["missing".to_string()]));
+    }
+
+    #[test]
+    fn rust_source_verification_requires_a_verified_disk_hash() {
         let root = tempfile::tempdir().expect("temporary project root");
         let path = root.path().join("src/lib.rs");
         std::fs::create_dir_all(path.parent().expect("source parent"))
             .expect("create source directory");
         let content = "fn verified() {}\n";
         std::fs::write(&path, content).expect("write source");
-        let mut sources = [IndexedSource {
+        let sources = [IndexedSource {
             file_id: 1,
             path: path.display().to_string(),
             relative_path: "src/lib.rs".to_string(),
             language: "rust".to_string(),
             content: None,
             content_hash: Some(crate::db::disk_read::content_hash_i64(content.as_bytes())),
+            extracted_content_hash: None,
             recoverable: true,
+            truncated: false,
         }];
-        let mut verified = HashMap::new();
+        let mut verified = HashSet::new();
 
-        let unavailable = materialize_rust_sources(&mut sources, root.path(), &mut verified);
+        let unavailable = verify_analysis_sources(&sources, root.path(), &mut verified);
 
         assert!(unavailable.is_empty());
-        assert_eq!(sources[0].content.as_deref(), Some(content));
+        assert!(sources[0].content.is_none());
         assert_eq!(verified.len(), 1);
     }
 
     #[test]
-    fn rust_source_materialization_reports_a_concurrent_edit() {
+    fn rust_source_verification_reports_a_concurrent_edit() {
         let root = tempfile::tempdir().expect("temporary project root");
         let path = root.path().join("src/lib.rs");
         std::fs::create_dir_all(path.parent().expect("source parent"))
             .expect("create source directory");
         std::fs::write(&path, "fn current() {}\n").expect("write source");
-        let mut sources = [IndexedSource {
+        let sources = [IndexedSource {
             file_id: 1,
             path: path.display().to_string(),
             relative_path: "src/lib.rs".to_string(),
@@ -7497,15 +7679,74 @@ mod tests {
             content_hash: Some(crate::db::disk_read::content_hash_i64(
                 b"fn previously_indexed() {}\n",
             )),
+            extracted_content_hash: None,
             recoverable: true,
+            truncated: false,
         }];
 
-        let unavailable = materialize_rust_sources(&mut sources, root.path(), &mut HashMap::new());
+        let unavailable = verify_analysis_sources(&sources, root.path(), &mut HashSet::new());
 
         assert_eq!(unavailable.len(), 1);
         assert_eq!(unavailable[0].relative_path, "src/lib.rs");
         assert_eq!(unavailable[0].reason, "hash_mismatch");
         assert!(sources[0].content.is_none());
+    }
+
+    #[test]
+    fn generic_source_requires_current_symbol_extraction() {
+        let root = tempfile::tempdir().expect("temporary project root");
+        let path = root.path().join("src/module.py");
+        std::fs::create_dir_all(path.parent().expect("source parent"))
+            .expect("create source directory");
+        let content = "def analyzed():\n    return 1\n";
+        std::fs::write(&path, content).expect("write source");
+        let content_hash = crate::db::disk_read::content_hash_i64(content.as_bytes());
+        let mut sources = [IndexedSource {
+            file_id: 1,
+            path: path.display().to_string(),
+            relative_path: "src/module.py".to_string(),
+            language: "python".to_string(),
+            content: None,
+            content_hash: Some(content_hash),
+            extracted_content_hash: None,
+            recoverable: true,
+            truncated: true,
+        }];
+
+        let stale = verify_analysis_sources(&sources, root.path(), &mut HashSet::new());
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].reason, "symbol_extraction_stale");
+
+        sources[0].extracted_content_hash = Some(content_hash);
+        let current = verify_analysis_sources(&sources, root.path(), &mut HashSet::new());
+        assert!(current.is_empty());
+    }
+
+    #[test]
+    fn stored_source_requires_matching_content_hash() {
+        let root = tempfile::tempdir().expect("temporary project root");
+        let content = "def analyzed():\n    return 1\n";
+        let actual_hash = crate::db::disk_read::content_hash_i64(content.as_bytes());
+        let mut sources = [IndexedSource {
+            file_id: 1,
+            path: root.path().join("src/module.py").display().to_string(),
+            relative_path: "src/module.py".to_string(),
+            language: "python".to_string(),
+            content: Some(content.to_string()),
+            content_hash: Some(actual_hash.wrapping_add(1)),
+            extracted_content_hash: Some(actual_hash.wrapping_add(1)),
+            recoverable: false,
+            truncated: false,
+        }];
+
+        let stale = verify_analysis_sources(&sources, root.path(), &mut HashSet::new());
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].reason, "hash_mismatch");
+
+        sources[0].content_hash = Some(actual_hash);
+        sources[0].extracted_content_hash = Some(actual_hash);
+        let current = verify_analysis_sources(&sources, root.path(), &mut HashSet::new());
+        assert!(current.is_empty());
     }
 
     #[test]
@@ -7517,7 +7758,9 @@ mod tests {
             language: "rust".to_string(),
             content: None,
             content_hash: Some(1),
+            extracted_content_hash: None,
             recoverable: true,
+            truncated: false,
         };
         let before = source_generation(std::slice::from_ref(&source));
         let mut changed = source;

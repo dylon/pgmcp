@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 
 use pgmcp::cron::symbol_extraction;
 use pgmcp::db::DbClient;
-use pgmcp::db::disk_read::content_hash_i64;
+use pgmcp::db::disk_read::{content_hash_i64, legacy_metadata_content_hash};
 use pgmcp::stats::tracker::StatsTracker;
 use pgmcp_testing::require_test_db;
 use sqlx::PgPool;
@@ -126,6 +126,57 @@ async fn content_null_on_disk_file_is_extracted_from_disk() {
             .load(Ordering::Acquire)
             >= 1,
         "an unchanged file must be incremental-skipped on a full re-scan"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_oversized_file_is_extracted_without_reindex() {
+    let db = require_test_db!();
+    let pool = db.pool().clone();
+    let project_id = seed_project(&pool, "rc2-legacy-oversized", "/ws/rc2-legacy-oversized").await;
+
+    let body = "pub fn legacy_oversized_symbol() {}\n";
+    let path = scratch_file("legacy_oversized", body);
+    let metadata = std::fs::metadata(&path).expect("legacy source metadata");
+    let legacy_hash = legacy_metadata_content_hash(&metadata).expect("legacy metadata identity");
+    let file_id: i64 = sqlx::query_scalar(
+        "INSERT INTO indexed_files
+            (project_id, path, relative_path, language, size_bytes, content,
+             content_recoverable_from_disk, content_hash, line_count, truncated, modified_at)
+         VALUES ($1, $2, 'src/legacy.rs', 'rust', $3, NULL, FALSE, $4, 1, TRUE, NOW())
+         RETURNING id",
+    )
+    .bind(project_id)
+    .bind(path.to_str().expect("UTF-8 source path"))
+    .bind(body.len() as i64)
+    .bind(legacy_hash)
+    .fetch_one(&pool)
+    .await
+    .expect("seed legacy oversized row");
+
+    let db_client: Arc<dyn DbClient> = Arc::new(pool.clone());
+    let stats = Arc::new(StatsTracker::new());
+    symbol_extraction::run_symbol_extraction_for_project(
+        db_client.as_ref(),
+        &stats,
+        "rc2-legacy-oversized",
+    )
+    .await;
+    let _ = std::fs::remove_file(&path);
+
+    let symbol_present: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM file_symbols
+              WHERE file_id = $1 AND name = 'legacy_oversized_symbol'
+         )",
+    )
+    .bind(file_id)
+    .fetch_one(&pool)
+    .await
+    .expect("legacy symbol lookup");
+    assert!(
+        symbol_present,
+        "pre-v85 oversized placeholders must be analyzed without a full reindex"
     );
 }
 

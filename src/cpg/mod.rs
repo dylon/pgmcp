@@ -42,7 +42,7 @@ use libcpg::{CodePropertyGraph, CpgNodeKind, Language, NodeId};
 use rmcp::ErrorData as McpError;
 use sqlx::PgPool;
 
-use crate::db::disk_read::{DiskReadOutcome, content_hash_i64, read_disk_verified};
+use crate::db::disk_read::{DiskReadOutcome, content_hash_i64, read_analysis_source_verified};
 use anchor::LineIndex;
 
 /// A built (or cache-loaded) Code Property Graph plus the source text and line
@@ -75,8 +75,8 @@ impl CpgService {
     /// "no CPG for this language" message. Errors are reserved for genuine
     /// failures (unknown `file_id`, unrecoverable/stale source, build failure).
     pub async fn get(pool: &PgPool, file_id: i64) -> Result<Option<Cpg>, McpError> {
-        let row = sqlx::query_as::<_, (String, String, String, Option<String>, Option<i64>, Option<bool>)>(
-            "SELECT language, path, relative_path, content, content_hash, content_recoverable_from_disk \
+        let row = sqlx::query_as::<_, (String, String, String, Option<String>, Option<i64>, Option<bool>, bool)>(
+            "SELECT language, path, relative_path, content, content_hash, content_recoverable_from_disk, truncated \
              FROM indexed_files WHERE id = $1",
         )
         .bind(file_id)
@@ -84,7 +84,9 @@ impl CpgService {
         .await
         .map_err(|e| McpError::internal_error(format!("indexed_files lookup failed: {e}"), None))?;
 
-        let Some((language, path, relative_path, content, content_hash, recoverable)) = row else {
+        let Some((language, path, relative_path, content, content_hash, recoverable, truncated)) =
+            row
+        else {
             return Err(McpError::invalid_params(
                 format!("no indexed file with id {file_id}"),
                 None,
@@ -102,10 +104,17 @@ impl CpgService {
             return Ok(None);
         };
 
-        let source = resolve_source(&path, content, content_hash, recoverable.unwrap_or(false))?;
-        let content_sha = content_hash
-            .map(|h| h.to_string())
-            .unwrap_or_else(|| content_hash_i64(source.as_bytes()).to_string());
+        let source = resolve_source(
+            &path,
+            content,
+            content_hash,
+            recoverable.unwrap_or(false),
+            truncated,
+        )?;
+        // Always key the CPG cache by the bytes libcpg actually receives. Legacy
+        // oversized rows carry a synthetic metadata fingerprint in the index;
+        // that value must never become a graph-content identity.
+        let content_sha = content_hash_i64(source.as_bytes()).to_string();
 
         // Cache probe: a blob is reused only if it was built from this source AND
         // by the current builder (`cache::CPG_BUILDER_SIGNATURE`, migration v82) —
@@ -202,11 +211,12 @@ fn resolve_source(
     content: Option<String>,
     content_hash: Option<i64>,
     recoverable: bool,
+    truncated: bool,
 ) -> Result<String, McpError> {
     if let Some(c) = content {
         return Ok(c);
     }
-    match read_disk_verified(path, recoverable, content_hash) {
+    match read_analysis_source_verified(path, recoverable, content_hash, truncated) {
         DiskReadOutcome::Hit(s) => Ok(s),
         DiskReadOutcome::HashMismatch => Err(McpError::internal_error(
             format!("'{path}' changed on disk since indexing; re-index before building a CPG"),
@@ -224,6 +234,33 @@ fn resolve_source(
             format!("source for '{path}' is unavailable (not stored and not disk-recoverable)"),
             None,
         )),
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_legacy_oversized_source_for_analysis() {
+        let root = tempfile::tempdir().expect("temporary source directory");
+        let path = root.path().join("oversized.rs");
+        let source = "fn recursive() { recursive(); }\n";
+        std::fs::write(&path, source).expect("write source");
+        let metadata = std::fs::metadata(&path).expect("source metadata");
+        let legacy_hash = crate::db::disk_read::legacy_metadata_content_hash(&metadata)
+            .expect("legacy metadata identity");
+
+        let resolved = resolve_source(
+            path.to_str().expect("UTF-8 path"),
+            None,
+            Some(legacy_hash),
+            false,
+            true,
+        )
+        .expect("legacy oversized source should remain analyzable");
+
+        assert_eq!(resolved, source);
     }
 }
 

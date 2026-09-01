@@ -449,6 +449,62 @@ async fn read_file_returns_content_from_mock_db() {
 }
 
 #[tokio::test]
+async fn read_file_line_region_recovers_storage_limited_source_from_disk() {
+    use chrono::Utc;
+    use pgmcp::db::disk_read::content_hash_i64;
+    use pgmcp::db::queries::{FileContent, FileInfo};
+
+    let root = tempfile::tempdir().expect("temporary source directory");
+    let path = root.path().join("large.rs");
+    let source = "line_one_marker\nline_two_marker\nline_three_marker\nline_four_marker\n";
+    std::fs::write(&path, source).expect("write storage-limited source");
+    let path_string = path.display().to_string();
+    let mut mock = MockDbClient::new();
+    mock.read_file_result = Some(FileContent {
+        path: path_string.clone(),
+        relative_path: "large.rs".into(),
+        language: "rust".into(),
+        content: None,
+        size_bytes: source.len() as i64,
+        line_count: 4,
+        truncated: true,
+        content_recoverable_from_disk: true,
+        content_hash: Some(content_hash_i64(source.as_bytes())),
+    });
+    mock.file_info_result = Some(FileInfo {
+        path: path_string.clone(),
+        relative_path: "large.rs".into(),
+        project_name: Some("p".into()),
+        language: "rust".into(),
+        size_bytes: source.len() as i64,
+        line_count: 4,
+        truncated: true,
+        indexed_at: Some(Utc::now()),
+        modified_at: Utc::now(),
+        last_verified_at: Some(Utc::now()),
+    });
+
+    let server = server_with_mock(mock);
+    let result = server
+        .call_tool_cli(
+            "read_file",
+            serde_json::json!({
+                "path": path_string,
+                "start_line": 2,
+                "end_line": 3
+            }),
+        )
+        .await
+        .expect("storage-limited line read");
+    let payload = text_of(&result);
+
+    assert!(payload.contains("line_two_marker"));
+    assert!(payload.contains("line_three_marker"));
+    assert!(!payload.contains("line_one_marker"));
+    assert!(!payload.contains("line_four_marker"));
+}
+
+#[tokio::test]
 async fn file_info_returns_metadata_from_mock_db() {
     use chrono::Utc;
     use pgmcp::db::queries::FileInfo;

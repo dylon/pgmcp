@@ -37,10 +37,10 @@ const CPG_CACHE_WIRE_PREFIX: &[u8] = b"PGMCP-CPG\0\x03";
 
 /// Maximum encoded CPG cache blob accepted or produced (256 MiB).
 ///
-/// Indexed source files default to a 1 MiB cap. This deliberately generous
-/// multiplier admits dense graphs while bounding a corrupt PostgreSQL BYTEA
-/// value's allocation claim. Larger valid graphs remain usable in memory; the
-/// service skips their best-effort cache write.
+/// This bounds a corrupt PostgreSQL BYTEA value's allocation claim. Valid
+/// graphs larger than the cache envelope remain usable in memory; the service
+/// skips their best-effort cache write. Source-byte size is not an analysis
+/// admission limit.
 const MAX_CPG_CACHE_BLOB_BYTES: usize = 256 * 1024 * 1024;
 
 /// Identity of the builder that produces a cached CPG, stored in
@@ -58,7 +58,7 @@ const MAX_CPG_CACHE_BLOB_BYTES: usize = 256 * 1024 * 1024;
 /// build-on-demand trade, unchanged). The value is descriptive on purpose — an
 /// operator reading `cpg_cache` should be able to tell what produced a row —
 /// following the `pgmcp-pattern-embedding-v6` / `pgmcp-topics-v3` idiom.
-pub const CPG_BUILDER_SIGNATURE: &str = "libcpg-0.1.1+petgraph-0.7+cache-wire-v3+property-cpv1+normalized-node-metadata+ts-0.26.11+lang-all+resolved-calls-dfg-v3";
+pub const CPG_BUILDER_SIGNATURE: &str = "libcpg-0.1.1+petgraph-0.7+cache-wire-v3+property-cpv1+normalized-node-metadata+ts-0.26.11+lang-all+resolved-calls-dfg-v3+unbounded-source-bytes";
 
 /// True when a cached row may be served: it must have been built from the same
 /// source **and** by the current builder.

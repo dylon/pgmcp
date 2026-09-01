@@ -258,7 +258,7 @@ trim_above_rss_mib = 4096        # poll-cadence malloc_trim whenever RSS ≥ thi
 |--------------|-----------------------------------|-------------------------------------|------------------------------------------------|
 | `workspace`  | `paths`                           | `[]`                                | Directories to watch and index                 |
 | `indexer`    | `debounce_ms`                     | `300`                               | Debounce window for file events                |
-| `indexer`    | `max_file_size_bytes`             | `1048576`                           | Max file size for content storage              |
+| `indexer`    | `max_file_size_bytes`             | `1048576`                           | Storage/chunk/embed threshold; static analysis still reads larger sources from disk |
 | `indexer`    | `exclude_patterns`                | `[node_modules, target, .git, ...]` | Glob/substring patterns to skip                |
 | `database`   | `host`                            | `localhost`                         | PostgreSQL host                                |
 | `database`   | `port`                            | `5432`                              | PostgreSQL port                                |
@@ -350,7 +350,9 @@ global settings and enable project-specific features.
 **Supported sections:**
 
 - **`[indexer]`** -- override `exclude_patterns`, `file_types`, and
-  `max_file_size_bytes` for this project only
+  `max_file_size_bytes` for this project only. The size setting limits inline
+  storage, chunking, and embedding; it does not exclude source from static
+  analysis.
 - **`[git]`** -- enable git history indexing (`index_history`) and commit→work-item
   auto-linkage (`auto_link_items`) for this project
 - **`[tracker]`** -- opt this project into the `findings-promotion` cron

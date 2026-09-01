@@ -1118,7 +1118,10 @@ async fn process_file_large_file_still_tracked_for_dedup() {
             .fetch_one(testdb.pool())
             .await
             .expect("hash");
-    assert!(hash1.is_some(), "large file should have size+mtime hash");
+    assert!(
+        hash1.is_some(),
+        "large file should have a streaming byte hash"
+    );
 
     // Second scan on the same unchanged file: hash matches, skip.
     process_file(
@@ -1141,7 +1144,7 @@ async fn process_file_large_file_still_tracked_for_dedup() {
             .expect("hash2");
     assert_eq!(
         hash1, hash2,
-        "unchanged large file must keep same size+mtime hash"
+        "unchanged large file must keep the same byte hash"
     );
 }
 
@@ -1151,7 +1154,7 @@ async fn process_file_registers_oversize_file_as_truncated() {
     let workdir = TempDir::new().expect("tempdir");
     let file_path = workdir.path().join("huge.rs");
     // 5 KB file, but we'll pass max_file_size_override=100 bytes.
-    let content = "x".repeat(5_000);
+    let content = "x\n".repeat(2_500);
     std::fs::write(&file_path, &content).expect("write");
 
     let db: Arc<dyn DbClient> = Arc::new(testdb.pool().clone());
@@ -1173,15 +1176,31 @@ async fn process_file_registers_oversize_file_as_truncated() {
     .await
     .expect("process_file");
 
-    // Row should exist with truncated=true and no content.
-    let row: Option<(bool, Option<String>)> =
-        sqlx::query_as("SELECT truncated, content FROM indexed_files WHERE project_id = $1")
-            .bind(project_id)
-            .fetch_optional(testdb.pool())
-            .await
-            .expect("fetch");
-    let (truncated, content_col) = row.expect("row exists");
+    // Row should omit stored/chunked content while retaining a verified disk
+    // identity for static analysis.
+    let row: Option<(bool, Option<String>, bool, Option<i64>, i32)> = sqlx::query_as(
+        "SELECT truncated, content, content_recoverable_from_disk, content_hash, line_count
+           FROM indexed_files WHERE project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_optional(testdb.pool())
+    .await
+    .expect("fetch");
+    let (truncated, content_col, recoverable, content_hash, line_count) = row.expect("row exists");
     assert!(truncated, "oversize file should be marked truncated");
+    assert!(
+        recoverable,
+        "oversize source should remain analysis-recoverable"
+    );
+    assert_eq!(
+        content_hash,
+        Some(pgmcp::db::disk_read::content_hash_i64(content.as_bytes())),
+        "oversize source should retain its actual byte hash"
+    );
+    assert_eq!(
+        line_count, 2_500,
+        "storage admission must not erase source metrics used by analysis"
+    );
     assert!(
         content_col.is_none() || content_col.as_deref() == Some(""),
         "oversize file content should be NULL/empty, got {:?}",

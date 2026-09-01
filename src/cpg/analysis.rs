@@ -73,7 +73,9 @@ struct Coverage {
     selected_files: usize,
     analyzed_files: usize,
     unsupported_files: usize,
-    oversized_files: usize,
+    storage_limited_files_selected: usize,
+    storage_limited_files_analyzed: usize,
+    storage_limited_files_failed: usize,
     failed_files: usize,
     excluded_nonproduction_files: usize,
     libcpg_call_scc_candidates: usize,
@@ -86,7 +88,7 @@ struct Coverage {
     unresolved_edges: usize,
     unsupported_by_language: BTreeMap<String, usize>,
     failures_by_kind: BTreeMap<String, usize>,
-    skipped_examples: Vec<Value>,
+    failure_examples: Vec<Value>,
 }
 
 /// Run the canonical structural analysis.  This function owns the data shape
@@ -281,19 +283,11 @@ pub async fn analyze_code_controlled(
         });
     }
     let total_after_production_filter = files.len();
-    files.retain(|file| {
-        if file.truncated {
-            coverage.oversized_files += 1;
-            false
-        } else {
-            true
-        }
-    });
-    let total_eligible_files = files.len();
     if let Some(max) = max_files {
         files.truncate(max);
     }
-    let files_truncated = files.len() < total_eligible_files;
+    let files_truncated = files.len() < total_after_production_filter;
+    coverage.storage_limited_files_selected = files.iter().filter(|file| file.truncated).count();
 
     // A canonical on-demand recursion/SCC request must not depend on whether a
     // periodic symbol cron happened to run after the latest reindex. Refreshing
@@ -347,6 +341,9 @@ pub async fn analyze_code_controlled(
         match CpgService::get(pool, file.id).await {
             Ok(Some(cpg)) => {
                 coverage.analyzed_files += 1;
+                if file.truncated {
+                    coverage.storage_limited_files_analyzed += 1;
+                }
                 analyzed_file_ids.insert(file.id);
                 analyze_file(
                     &cpg,
@@ -377,21 +374,7 @@ pub async fn analyze_code_controlled(
                 if target_file_id.is_some() {
                     return Err(error);
                 }
-                coverage.failed_files += 1;
-                let error_text = error.to_string();
-                let kind = classify_cpg_failure(&error_text);
-                *coverage
-                    .failures_by_kind
-                    .entry(kind.to_string())
-                    .or_default() += 1;
-                if coverage.skipped_examples.len() < 10 {
-                    coverage.skipped_examples.push(json!({
-                        "file": file.relative_path,
-                        "language": file.language,
-                        "kind": kind,
-                        "error": error_text,
-                    }));
-                }
+                record_cpg_failure(&mut coverage, file, error.to_string());
             }
         }
     }
@@ -409,8 +392,8 @@ pub async fn analyze_code_controlled(
             project = %params.project,
             failed_files = coverage.failed_files,
             failures_by_kind = ?coverage.failures_by_kind,
-            examples = ?coverage.skipped_examples,
-            "project CPG analysis skipped files"
+            examples = ?coverage.failure_examples,
+            "project CPG analysis failed for selected files"
         );
     }
     if coverage.unsupported_files > 0 {
@@ -468,6 +451,8 @@ pub async fn analyze_code_controlled(
     cfg_components.truncate(result_limit);
     let mut analysis_list = analyses.iter().copied().collect::<Vec<_>>();
     analysis_list.sort_unstable();
+    let complete =
+        !files_truncated && coverage.failed_files == 0 && coverage.unsupported_files == 0;
 
     let mut report = json!({
         "project": params.project,
@@ -482,11 +467,18 @@ pub async fn analyze_code_controlled(
         "coverage": {
             "selected_files": coverage.selected_files,
             "files_after_production_filter": total_after_production_filter,
-            "eligible_files_after_size_filter": total_eligible_files,
+            // Backward-compatible aliases. Source byte size no longer filters
+            // analysis, so every production-selected file remains eligible and
+            // the historical skip counter is always zero.
+            "eligible_files_after_size_filter": total_after_production_filter,
             "analyzed_files": coverage.analyzed_files,
             "unsupported_language_files": coverage.unsupported_files,
-            "oversized_files_skipped": coverage.oversized_files,
+            "oversized_files_skipped": 0,
+            "storage_limited_files_selected": coverage.storage_limited_files_selected,
+            "storage_limited_files_analyzed": coverage.storage_limited_files_analyzed,
+            "storage_limited_files_failed": coverage.storage_limited_files_failed,
             "failed_files": coverage.failed_files,
+            "complete": complete,
             "excluded_nonproduction_files": coverage.excluded_nonproduction_files,
             "libcpg_call_scc_candidates": coverage.libcpg_call_scc_candidates,
             "libcpg_call_edges_accepted": coverage.libcpg_call_edges_accepted,
@@ -498,7 +490,7 @@ pub async fn analyze_code_controlled(
             "unresolved_edges_excluded": coverage.unresolved_edges,
             "unsupported_by_language": coverage.unsupported_by_language,
             "failures_by_kind": coverage.failures_by_kind,
-            "skipped_file_examples": coverage.skipped_examples,
+            "failed_file_examples": coverage.failure_examples,
         },
         "function_total": function_total,
         "functions": functions,
@@ -586,10 +578,30 @@ fn classify_cpg_failure(error: &str) -> &'static str {
         "missing_source"
     } else if error.contains("unavailable") || error.contains("not recoverable") {
         "source_unavailable"
-    } else if error.contains("parse") || error.contains("build") {
+    } else if error.contains("parse") || error.contains("build") || error.contains("construction") {
         "cpg_build"
     } else {
         "other"
+    }
+}
+
+fn record_cpg_failure(coverage: &mut Coverage, file: &FileRow, error_text: String) {
+    coverage.failed_files += 1;
+    if file.truncated {
+        coverage.storage_limited_files_failed += 1;
+    }
+    let kind = classify_cpg_failure(&error_text);
+    *coverage
+        .failures_by_kind
+        .entry(kind.to_string())
+        .or_default() += 1;
+    if coverage.failure_examples.len() < 10 {
+        coverage.failure_examples.push(json!({
+            "file": file.relative_path,
+            "language": file.language,
+            "kind": kind,
+            "error": error_text,
+        }));
     }
 }
 
@@ -1388,6 +1400,29 @@ mod tests {
             "source_unavailable"
         );
         assert_eq!(classify_cpg_failure("parse build failed"), "cpg_build");
+    }
+
+    #[test]
+    fn storage_limited_failure_is_counted_instead_of_omitted() {
+        let file = FileRow {
+            id: 1,
+            relative_path: "src/large.rs".to_string(),
+            language: "rust".to_string(),
+            truncated: true,
+        };
+        let mut coverage = Coverage::default();
+
+        record_cpg_failure(
+            &mut coverage,
+            &file,
+            "source changed on disk since indexing".to_string(),
+        );
+
+        assert_eq!(coverage.failed_files, 1);
+        assert_eq!(coverage.storage_limited_files_failed, 1);
+        assert_eq!(coverage.failures_by_kind.get("stale_source"), Some(&1));
+        assert_eq!(coverage.failure_examples.len(), 1);
+        assert_eq!(coverage.failure_examples[0]["file"], "src/large.rs");
     }
 
     #[test]

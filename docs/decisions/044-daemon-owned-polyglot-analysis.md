@@ -46,6 +46,16 @@ libcpg supplies language-independent CPG construction, iterative Kosaraju SCC
 decomposition, and complexity estimation. pgmcp enables all libcpg Mode-A
 frontends and adds indexed project/file resolution, source locations, lazy
 content-addressed caching, production-path filtering, and coverage statistics.
+`indexer.max_file_size_bytes` is a storage/chunk/embed threshold, not an
+analysis admission rule. Oversized sources retain a streaming byte hash and
+are recovered from disk with identity verification; pgmcp disables libcpg's
+default source-byte ceiling so a large file either receives the requested
+analysis or produces an explicit source/build failure. File-count, graph, and
+solver caps remain declared resource boundaries.
+Durable generic-language snapshots refresh the parser/resolver graph under the
+same index-generation lock and publish only when every source's
+`extracted_content_hash` matches its indexed identity. This prevents a failed
+large-file extraction from being mistaken for a complete empty snapshot.
 The legacy `recursive_clusters` name delegates to this implementation, so the
 new report supersedes its behavior while the persistent call graph remains a
 complementary cross-file source of exact edges.

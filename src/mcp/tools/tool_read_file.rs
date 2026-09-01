@@ -3,10 +3,12 @@
 //! Supports three modes:
 //!
 //! - **Full file** (no range params): return `indexed_files.content` as
-//!   before. When `content` is NULL (Level-1 oversized file with no
-//!   inline content), falls back to stitching from `file_chunks`.
+//!   before. Content-NULL, storage-limited files stay on the bounded chunk
+//!   path; static-analysis recovery is intentionally separate because it may
+//!   materialize the complete source.
 //! - **Line region** (`start_line` + `end_line`): return only the chunks
-//!   whose ranges overlap, trimmed to the requested lines.
+//!   whose ranges overlap, trimmed to the requested lines. A storage-limited
+//!   source with no chunks is hash-verified and sliced from disk.
 //! - **Chunk range** (`chunk_index_start` + `chunk_index_end`): return
 //!   the chunks in that index span verbatim.
 //!
@@ -88,9 +90,10 @@ pub async fn tool_read_file(
         return read_chunk_range(ctx, &params, start).await;
     }
 
-    // Default: whole-file read. If `content` is NULL (Level-1 oversized
-    // placeholder), fall back to stitching all chunks so the agent still
-    // gets the indexed extracted text.
+    // Default: whole-file read. Storage-limited rows deliberately avoid the
+    // whole-file disk fast-path: analysis may need the complete source, but an
+    // interactive retrieval should remain bounded. Line-range reads recover a
+    // verified slice directly from disk when no indexed chunks exist.
     let file = ctx.db().read_file(&params.path).await.map_err(|e| {
         error!(tool = "read_file", error = %e, "MCP tool failed");
         McpError::internal_error(format!("Read failed: {}", e), None)
@@ -109,13 +112,14 @@ pub async fn tool_read_file(
                 params.path
             ))]));
         }
+        Some(file) if file.content.is_none() && file.truncated => {
+            stitch_chunks(ctx, &params.path, file).await?
+        }
         Some(mut file) if file.content.is_none() => {
-            // Content is NULL: either the file is a Level-1 oversized
-            // placeholder, or the indexer set `content_recoverable_from_disk
-            // = true` for a plain-text language (asymmetric-storage policy
-            // from PR D). Try the disk fast-path first; on hash mismatch,
-            // disk-IO error, or `content_recoverable_from_disk = false`,
-            // fall back to stitching all chunks.
+            // Content is NULL because the indexer selected asymmetric storage
+            // for an ordinary source file. Try the disk fast-path first; on
+            // hash mismatch, disk-IO error, or an ineligible row, fall back to
+            // stitching indexed chunks.
             match read_disk_verified(
                 &params.path,
                 file.content_recoverable_from_disk,
@@ -170,7 +174,7 @@ pub async fn tool_read_file(
 
 /// Recover `content` by fetching every chunk for the file and joining
 /// them with `\n\n`. Falls back to leaving `content = None` if the file
-/// has no chunks (e.g. Level-1 oversized placeholder with no extracted
+/// has no chunks (e.g. a storage-limited source with no extracted
 /// text). Bumps `read_file_chunk_stitches` to record the slower path.
 async fn stitch_chunks(
     ctx: &SystemContext,
@@ -242,6 +246,11 @@ async fn read_line_region(
         .map_err(|e| McpError::internal_error(format!("Region fetch failed: {}", e), None))?;
 
     if chunks.is_empty() {
+        if let Some(disk_region) =
+            recover_storage_limited_line_region(ctx, &params.path, start_line, end_line).await?
+        {
+            return finish_region(ctx, &params.path, vec![disk_region], Some(1), start).await;
+        }
         return Ok(CallToolResult::success(vec![Content::text(format!(
             "No chunks overlap the requested line range [{}, {}] for path {}",
             start_line, end_line, params.path
@@ -252,6 +261,7 @@ async fn read_line_region(
         ctx,
         &params.path,
         clip_chunks_to_lines(chunks, start_line, end_line),
+        None,
         start,
     )
     .await
@@ -278,13 +288,83 @@ async fn read_chunk_range(
         ))]));
     }
 
-    finish_region(ctx, &params.path, chunks, start).await
+    finish_region(ctx, &params.path, chunks, None, start).await
+}
+
+/// Recover a bounded line region for a storage-limited source that has no
+/// indexed chunks. The complete disk source is hash-verified before any bytes
+/// are returned, then dropped after the requested region is materialized.
+async fn recover_storage_limited_line_region(
+    ctx: &SystemContext,
+    path: &str,
+    start_line: i32,
+    end_line: i32,
+) -> Result<Option<FileChunkRow>, McpError> {
+    let Some(file) = ctx
+        .db()
+        .read_file(path)
+        .await
+        .map_err(|e| McpError::internal_error(format!("File lookup failed: {e}"), None))?
+    else {
+        return Ok(None);
+    };
+    if file.content.is_some() || !file.truncated {
+        return Ok(None);
+    }
+
+    let source = match read_disk_verified(
+        &file.path,
+        file.content_recoverable_from_disk,
+        file.content_hash,
+    ) {
+        DiskReadOutcome::Hit(source) => source,
+        DiskReadOutcome::HashMismatch => {
+            return Err(McpError::internal_error(
+                format!("'{path}' changed on disk since indexing; re-index before reading it"),
+                None,
+            ));
+        }
+        DiskReadOutcome::Missing => {
+            return Err(McpError::internal_error(
+                format!("'{path}' is missing on disk"),
+                None,
+            ));
+        }
+        DiskReadOutcome::IoError => {
+            return Err(McpError::internal_error(
+                format!("failed to read '{path}' from disk"),
+                None,
+            ));
+        }
+        DiskReadOutcome::NotRecoverable => return Ok(None),
+    };
+    ctx.stats()
+        .read_file_disk_hits
+        .fetch_add(1, Ordering::Relaxed);
+
+    let requested = i64::from(end_line) - i64::from(start_line) + 1;
+    let lines = source
+        .lines()
+        .skip((start_line - 1) as usize)
+        .take(requested as usize)
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let actual_end = start_line.saturating_add(lines.len() as i32 - 1);
+    Ok(Some(FileChunkRow {
+        chunk_index: 0,
+        start_line,
+        end_line: actual_end,
+        content: lines.join("\n"),
+    }))
 }
 
 async fn finish_region(
     ctx: &SystemContext,
     path: &str,
     chunks: Vec<FileChunkRow>,
+    total_chunks_override: Option<i32>,
     start: Instant,
 ) -> Result<CallToolResult, McpError> {
     let summary = ctx
@@ -314,7 +394,7 @@ async fn finish_region(
         path: path.to_string(),
         language: info.map(|i| i.language),
         is_region: true,
-        total_chunks: summary.chunk_count,
+        total_chunks: total_chunks_override.unwrap_or(summary.chunk_count),
         region_start_line,
         region_end_line,
         chunks: chunk_responses,
