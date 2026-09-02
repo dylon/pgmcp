@@ -445,8 +445,13 @@ async fn auto_link_commit(
             continue;
         }
 
-        // Record the commit↔item link (idempotent via the UNIQUE constraint).
-        match crate::db::queries::insert_git_link(
+        let is_closing = crate::tracker::commit_ref::is_closing_ref(&text, public_id);
+        let primary_boundary = is_closing && item.completion_commit_required;
+        // A closing reference supplies the primary completion boundary for at
+        // most one leaf. If one commit names multiple closing leaves, the
+        // uniqueness guard rejects later primary assignments; retain those as
+        // supporting links, but their completion transition remains gated.
+        let linked = crate::db::queries::insert_git_link(
             pool,
             item.id,
             item.project_id,
@@ -455,9 +460,33 @@ async fn auto_link_commit(
             Some(commit_id),
             "auto_scan",
             None,
+            primary_boundary,
         )
-        .await
-        {
+        .await;
+        let linked = match linked {
+            Err(error)
+                if primary_boundary
+                    && error
+                        .as_database_error()
+                        .and_then(|db| db.code())
+                        .is_some_and(|code| code == "23505") =>
+            {
+                crate::db::queries::insert_git_link(
+                    pool,
+                    item.id,
+                    item.project_id,
+                    crate::tracker::git_link::GitLinkType::Commit.as_str(),
+                    commit_hash,
+                    Some(commit_id),
+                    "auto_scan",
+                    None,
+                    false,
+                )
+                .await
+            }
+            result => result,
+        };
+        match linked {
             Ok((_, created)) => {
                 if created {
                     stats
@@ -478,7 +507,6 @@ async fn auto_link_commit(
             Some(s) => s,
             None => continue,
         };
-        let is_closing = crate::tracker::commit_ref::is_closing_ref(&text, public_id);
         let Some(to) = crate::tracker::auto_transition::next_auto_status(from, is_closing) else {
             continue; // no advancement for this state
         };

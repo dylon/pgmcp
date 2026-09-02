@@ -147,6 +147,106 @@ async fn work_item_link_commit_is_idempotent() {
     );
 }
 
+#[tokio::test]
+async fn required_completion_commit_gates_done_and_is_unique_per_leaf() {
+    let db = require_test_db!();
+    let pool = db.pool().clone();
+    let server = server_1024(pool.clone());
+    let first_public_id = format!("commit-boundary-{}", uuid::Uuid::new_v4().simple());
+    let second_public_id = format!("commit-boundary-{}", uuid::Uuid::new_v4().simple());
+    let create_leaf = |public_id: &str| {
+        let public_id = public_id.to_string();
+        let server = server.clone();
+        async move {
+            server
+                .call_tool_cli(
+                    "work_item_create",
+                    json!({
+                        "kind": "task",
+                        "title": "completion boundary leaf",
+                        "public_id": public_id,
+                        "completion_commit_required": true,
+                    }),
+                )
+                .await
+                .expect("create boundary leaf")
+        }
+    };
+    let first = create_leaf(&first_public_id).await;
+    let second = create_leaf(&second_public_id).await;
+    let first: Value = serde_json::from_str(&text_of(&first)).expect("first item json");
+    let second: Value = serde_json::from_str(&text_of(&second)).expect("second item json");
+    let first_id = first["id"].as_i64().expect("first internal id");
+
+    queries::set_work_item_status(
+        &pool,
+        first_id,
+        WorkItemStatus::InProgress,
+        Actor::Agent,
+        Some("boundary-test"),
+        Some("start"),
+        None,
+        None,
+    )
+    .await
+    .expect("start first leaf");
+    let refused = queries::set_work_item_status(
+        &pool,
+        first_id,
+        WorkItemStatus::ClaimedDone,
+        Actor::Agent,
+        Some("boundary-test"),
+        Some("done without boundary"),
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(queries::WorkItemOpError::Planning(_))),
+        "required leaf must not complete without its primary commit"
+    );
+
+    let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    server
+        .call_tool_cli(
+            "work_item_link_commit",
+            json!({
+                "public_id": first_public_id,
+                "ref_value": sha,
+                "completion_boundary": true,
+            }),
+        )
+        .await
+        .expect("link primary boundary");
+    queries::set_work_item_status(
+        &pool,
+        first_id,
+        WorkItemStatus::ClaimedDone,
+        Actor::Agent,
+        Some("boundary-test"),
+        Some("done with boundary"),
+        None,
+        None,
+    )
+    .await
+    .expect("boundary authorizes claimed_done");
+
+    let duplicate = server
+        .call_tool_cli(
+            "work_item_link_commit",
+            json!({
+                "public_id": second["public_id"],
+                "ref_value": sha,
+                "completion_boundary": true,
+            }),
+        )
+        .await;
+    assert!(
+        duplicate.is_err(),
+        "one commit cannot be the primary boundary for two leaves"
+    );
+}
+
 /// THE TRUST REGRESSION: a merge advances at most to `verifying` and can NEVER
 /// reach `verified`. We drive the precise arcs the REST `pr_event` merge path
 /// uses (`advance_agent_to_verifying`: a sequence of `Actor::Agent`

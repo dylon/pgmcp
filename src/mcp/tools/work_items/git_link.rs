@@ -55,6 +55,13 @@ pub async fn tool_work_item_link_commit(
         })?,
         _ => GitLinkType::infer_from_ref(ref_value),
     };
+    let completion_boundary = params.completion_boundary.unwrap_or(false);
+    if completion_boundary && link_type != GitLinkType::Commit {
+        return Err(McpError::invalid_params(
+            "completion_boundary=true is valid only for a commit link",
+            None,
+        ));
+    }
 
     let item = get_work_item_by_public_id(pool, &params.public_id)
         .await
@@ -94,9 +101,24 @@ pub async fn tool_work_item_link_commit(
         commit_id,
         "manual",
         Some("agent"),
+        completion_boundary,
     )
     .await
-    .map_err(map_db_err)?;
+    .map_err(|error| {
+        if completion_boundary
+            && error
+                .as_database_error()
+                .and_then(|db| db.code())
+                .is_some_and(|code| code == "23505")
+        {
+            McpError::invalid_params(
+                "that commit is already the completion boundary for another leaf",
+                None,
+            )
+        } else {
+            map_db_err(error)
+        }
+    })?;
 
     json_result(&json!({
         "link_id": link_id,
@@ -106,6 +128,7 @@ pub async fn tool_work_item_link_commit(
         "ref_value": ref_value,
         "commit_id": commit_id,
         "commit_resolved": commit_id.is_some(),
+        "completion_boundary": completion_boundary,
         "note": "Manual link only — status is NOT changed. Repo activity advances an item \
                  via the indexer's agent-grade auto-transition (at most to a verify candidate); \
                  →verified still requires CI evidence.",

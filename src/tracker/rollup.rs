@@ -86,7 +86,10 @@ pub fn aggregate(leaves: &[LeafContribution]) -> RollupResult {
             continue;
         }
         counted_n += 1;
-        let w = leaf.weight.max(0.0);
+        // Fibonacci zero means "unweighted/unknown", not "contributes no
+        // work". Treat it as one equal-share unit for completion rollups so
+        // migrated trees remain meaningful before estimates are amended.
+        let w = if leaf.weight > 0.0 { leaf.weight } else { 1.0 };
         total_w += w;
         if leaf.is_verified_done() {
             verified_w += w;
@@ -135,6 +138,13 @@ mod tests {
         let r = aggregate(&[leaf(Verified, 1.0)]);
         assert_eq!(r.verified_fraction, 1.0);
         assert_eq!(r.claimed_fraction, 1.0);
+    }
+
+    #[test]
+    fn unweighted_leaves_receive_equal_rollup_shares() {
+        let r = aggregate(&[leaf(Verified, 0.0), leaf(Pending, 0.0)]);
+        assert!((r.verified_fraction - 0.5).abs() < 1e-9);
+        assert!((r.claimed_fraction - 0.5).abs() < 1e-9);
     }
 
     #[test]

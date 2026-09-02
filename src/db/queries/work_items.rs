@@ -38,6 +38,24 @@ pub struct WorkItemRow {
     pub parametric_expected: Option<i32>,
     pub priority: i32,
     pub weight: f32,
+    #[sqlx(default)]
+    pub milestone_id: Option<i64>,
+    #[sqlx(default)]
+    pub indivisible_reason: Option<String>,
+    #[sqlx(default)]
+    pub estimate_revision: i64,
+    #[sqlx(default)]
+    pub estimate_updated_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub scope_state: String,
+    #[sqlx(default)]
+    pub scope_classification: String,
+    #[sqlx(default)]
+    pub scope_rationale: Option<String>,
+    #[sqlx(default)]
+    pub completion_commit_required: bool,
+    #[sqlx(default)]
+    pub schedule_version: i64,
     pub computed_score: Option<f64>,
     pub claimed_percent: i16,
     pub origin: String,
@@ -76,7 +94,8 @@ pub struct WorkItemRow {
 /// Explicit column list (no `embedding`) shared by every `SELECT`.
 const WORK_ITEM_COLS: &str = "id, public_id, parent_id, project_id, definition_id, root_id, \
      kind, status, title, body, parametric, parametric_corpus, parametric_expected, \
-     priority, weight, computed_score, claimed_percent, origin, created_by, \
+     priority, weight, milestone_id, indivisible_reason, estimate_revision, \
+     estimate_updated_at, scope_state, scope_classification, scope_rationale, completion_commit_required, schedule_version, computed_score, claimed_percent, origin, created_by, \
      created_at, updated_at, started_at, completed_at, verified_at, due_at, snooze_until, \
      severity, claimed_by, claimed_at, lease_expires_at, claim_count, \
      assignee, assigned_at, assigned_by";
@@ -102,6 +121,7 @@ pub enum WorkItemOpError {
     Db(sqlx::Error),
     Transition(TransitionError),
     NotFound,
+    Planning(String),
 }
 
 impl std::fmt::Display for WorkItemOpError {
@@ -110,6 +130,7 @@ impl std::fmt::Display for WorkItemOpError {
             Self::Db(e) => write!(f, "database error: {e}"),
             Self::Transition(t) => write!(f, "{}", t.message()),
             Self::NotFound => write!(f, "work item not found"),
+            Self::Planning(message) => write!(f, "{message}"),
         }
     }
 }
@@ -124,7 +145,7 @@ impl From<sqlx::Error> for WorkItemOpError {
 
 /// Parameters for [`insert_work_item`]. Grouped to dodge the
 /// `too_many_arguments` clippy lint and keep call sites readable. A manual
-/// `Default` (below) supplies safe values (`status='pending'`, `weight=1.0`,
+/// `Default` (below) supplies safe values (`status='pending'`, `weight=0.0`,
 /// `kind='task'`, `origin='user_explicit'`) so `..Default::default()` never
 /// yields a CHECK-violating empty status.
 #[derive(Debug)]
@@ -141,6 +162,11 @@ pub struct NewWorkItem<'a> {
     pub body: Option<&'a str>,
     pub priority: i32,
     pub weight: f32,
+    pub milestone_id: Option<i64>,
+    pub indivisible_reason: Option<&'a str>,
+    pub scope_state: &'a str,
+    pub scope_classification: &'a str,
+    pub scope_rationale: Option<&'a str>,
     pub parametric: bool,
     pub parametric_corpus: Option<&'a str>,
     pub parametric_expected: Option<i32>,
@@ -163,7 +189,12 @@ impl<'a> Default for NewWorkItem<'a> {
             title: "",
             body: None,
             priority: 0,
-            weight: 1.0,
+            weight: 0.0,
+            milestone_id: None,
+            indivisible_reason: None,
+            scope_state: "approved",
+            scope_classification: "standalone",
+            scope_rationale: None,
             parametric: false,
             parametric_corpus: None,
             parametric_expected: None,
@@ -208,10 +239,12 @@ pub async fn insert_work_item_in_tx(
     sqlx::query_scalar::<_, i64>(
         "INSERT INTO work_items
             (public_id, parent_id, project_id, definition_id, root_id, kind, status,
-             title, body, priority, weight, parametric, parametric_corpus,
+             title, body, priority, weight, milestone_id, indivisible_reason,
+             scope_state, scope_classification, scope_rationale, estimate_updated_at, parametric, parametric_corpus,
              parametric_expected, origin, created_by, embedding, severity)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-             $14, $15, $16, $17, $18)
+             $14, $15, $16, CASE WHEN $11 = 0.0 THEN NULL ELSE NOW() END, $17, $18, $19,
+             $20, $21, $22, $23)
          RETURNING id",
     )
     .bind(item.public_id)
@@ -225,6 +258,11 @@ pub async fn insert_work_item_in_tx(
     .bind(item.body)
     .bind(item.priority)
     .bind(item.weight)
+    .bind(item.milestone_id)
+    .bind(item.indivisible_reason)
+    .bind(item.scope_state)
+    .bind(item.scope_classification)
+    .bind(item.scope_rationale)
     .bind(item.parametric)
     .bind(item.parametric_corpus)
     .bind(item.parametric_expected)
@@ -406,6 +444,73 @@ pub async fn update_work_item_fields_in_tx(
     .fetch_optional(&mut **tx)
     .await?;
     row.ok_or(WorkItemOpError::NotFound)
+}
+
+/// Atomically update scheduler-facing planning fields and append estimate
+/// history whenever the Fibonacci value actually changes. `set_*` flags keep
+/// JSON omission distinct from an explicit clear.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_work_item_planning_fields_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: i64,
+    weight: Option<f32>,
+    estimate_reason: Option<&str>,
+    milestone_id: Option<i64>,
+    set_milestone: bool,
+    indivisible_reason: Option<&str>,
+    set_indivisible_reason: bool,
+    changed_by: Option<&str>,
+    completion_commit_required: Option<bool>,
+) -> Result<WorkItemRow, WorkItemOpError> {
+    let current = sqlx::query_as::<_, WorkItemRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {WORK_ITEM_COLS} FROM work_items WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(WorkItemOpError::NotFound)?;
+
+    let changed_weight = weight.filter(|new| *new != current.weight);
+    let next_revision = current.estimate_revision + i64::from(changed_weight.is_some());
+    let row = sqlx::query_as::<_, WorkItemRow>(sqlx::AssertSqlSafe(format!(
+        "UPDATE work_items SET
+            weight = COALESCE($2, weight),
+            estimate_revision = $3,
+            estimate_updated_at = CASE WHEN $2 IS NULL THEN estimate_updated_at ELSE NOW() END,
+            milestone_id = CASE WHEN $5 THEN $4 ELSE milestone_id END,
+            indivisible_reason = CASE WHEN $7 THEN $6 ELSE indivisible_reason END,
+            completion_commit_required = COALESCE($8, completion_commit_required),
+            updated_at = NOW()
+         WHERE id = $1
+         RETURNING {WORK_ITEM_COLS}"
+    )))
+    .bind(id)
+    .bind(changed_weight)
+    .bind(next_revision)
+    .bind(milestone_id)
+    .bind(set_milestone)
+    .bind(indivisible_reason)
+    .bind(set_indivisible_reason)
+    .bind(completion_commit_required)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    if let Some(new_weight) = changed_weight {
+        sqlx::query(
+            "INSERT INTO work_item_estimate_history
+                (item_id, revision, previous_weight, new_weight, reason, source, changed_by)
+             VALUES ($1, $2, $3, $4, $5, 'agent', $6)",
+        )
+        .bind(id)
+        .bind(next_revision)
+        .bind(current.weight)
+        .bind(new_weight)
+        .bind(estimate_reason.unwrap_or("estimate amended"))
+        .bind(changed_by)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(row)
 }
 
 /// The 1:1 bug-detail sidecar (v12 bug-tracker) for `kind='bug'` items.
@@ -696,6 +801,38 @@ pub async fn set_work_item_status_in_tx(
             format!("unknown stored status '{}'", current.status).into(),
         ))
     })?;
+
+    if current.scope_state != "approved" {
+        return Err(WorkItemOpError::Planning(format!(
+            "work item '{}' is quarantined in scope_state={}; review its scope proposal before any lifecycle transition",
+            current.public_id, current.scope_state
+        )));
+    }
+
+    if actor == Actor::Agent
+        && to == WorkItemStatus::ClaimedDone
+        && current.completion_commit_required
+    {
+        let is_leaf: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM work_items child WHERE child.parent_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+        let has_boundary: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM work_item_git_links
+                WHERE item_id = $1 AND link_type = 'commit' AND completion_boundary)",
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if is_leaf && !has_boundary {
+            return Err(WorkItemOpError::Planning(
+                "this code/config leaf requires its own completion commit; link a unique commit with work_item_link_commit(completion_boundary=true) before claimed_done".to_string(),
+            ));
+        }
+    }
 
     let row: (bool, bool) = sqlx::query_as(
         "SELECT
@@ -1857,9 +1994,24 @@ pub async fn claim_work_item(
     id: i64,
     agent_id: &str,
     lease_secs: i64,
+    scheduler_revision_id: Option<i64>,
 ) -> Result<Option<WorkItemRow>, sqlx::Error> {
     let lease = lease_secs.clamp(10, 86_400) as f64;
     let mut tx = pool.begin().await?;
+    if let Some(revision_id) = scheduler_revision_id {
+        // Serialize the authorization check against every descendant mutation:
+        // their v86 trigger must update (and therefore lock) this same epic row.
+        sqlx::query_scalar::<_, i64>(
+            "SELECT epic.schedule_version
+             FROM scheduler_revisions revision
+             JOIN work_items epic ON epic.id = revision.epic_id
+             WHERE revision.id = $1
+             FOR UPDATE OF epic",
+        )
+        .bind(revision_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    }
     let row = sqlx::query_as::<_, WorkItemRow>(sqlx::AssertSqlSafe(format!(
         "UPDATE work_items w SET
             claimed_by = $2,
@@ -1872,12 +2024,43 @@ pub async fn claim_work_item(
          WHERE w.id = $1
            AND (w.claimed_by IS NULL OR w.claimed_by = $2 OR w.lease_expires_at < NOW())
            AND w.status IN ('pending','confirmed','ready','in_progress','blocked')
+           AND w.scope_state = 'approved'
+           AND (w.weight <= 1.0 OR NULLIF(BTRIM(w.indivisible_reason), '') IS NOT NULL
+                OR EXISTS (SELECT 1 FROM work_items child WHERE child.parent_id = w.id))
+           AND NOT EXISTS (
+               SELECT 1 FROM work_items active
+               WHERE active.claimed_by = $2 AND active.id <> w.id
+                 AND active.lease_expires_at >= NOW())
+           AND (
+             w.claimed_by = $2
+             OR NOT EXISTS (
+               WITH RECURSIVE ancestors AS (
+                 SELECT id, parent_id, kind FROM work_items WHERE id = w.id
+                 UNION ALL
+                 SELECT parent.id, parent.parent_id, parent.kind
+                 FROM work_items parent JOIN ancestors child ON parent.id = child.parent_id
+               ) SELECT 1 FROM ancestors WHERE kind = 'epic')
+             OR EXISTS (
+               WITH RECURSIVE ancestors AS (
+                 SELECT id, parent_id, kind, schedule_version
+                 FROM work_items WHERE id = w.id
+                 UNION ALL
+                 SELECT parent.id, parent.parent_id, parent.kind, parent.schedule_version
+                 FROM work_items parent JOIN ancestors child ON parent.id = child.parent_id
+               )
+               SELECT 1 FROM ancestors epic
+               JOIN scheduler_revisions revision ON revision.epic_id = epic.id
+               WHERE epic.kind = 'epic'
+                 AND revision.id = $4
+                 AND revision.input_version = epic.schedule_version
+                 AND revision.schedule->'order'->0->>'public_id' = w.public_id))
            AND {NOT_BLOCKED}
          RETURNING {WORK_ITEM_COLS}"
     )))
     .bind(id)
     .bind(agent_id)
     .bind(lease)
+    .bind(scheduler_revision_id)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(r) = &row {
@@ -1904,9 +2087,22 @@ pub async fn claim_next_work_item(
     agent_id: &str,
     plan_root_id: Option<i64>,
     lease_secs: i64,
+    scheduler_revision_id: Option<i64>,
 ) -> Result<Option<WorkItemRow>, sqlx::Error> {
     let lease = lease_secs.clamp(10, 86_400) as f64;
     let mut tx = pool.begin().await?;
+    if let Some(revision_id) = scheduler_revision_id {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT epic.schedule_version
+             FROM scheduler_revisions revision
+             JOIN work_items epic ON epic.id = revision.epic_id
+             WHERE revision.id = $1
+             FOR UPDATE OF epic",
+        )
+        .bind(revision_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    }
     let picked: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "WITH RECURSIVE subtree AS (
             SELECT id FROM work_items WHERE id = $1
@@ -1917,12 +2113,42 @@ pub async fn claim_next_work_item(
          WHERE w.claimed_by IS NULL
            AND w.status IN ('pending','confirmed','ready')
            AND ($1::bigint IS NULL OR w.id IN (SELECT id FROM subtree))
+           AND w.scope_state = 'approved'
+           AND (w.weight <= 1.0 OR NULLIF(BTRIM(w.indivisible_reason), '') IS NOT NULL
+                OR EXISTS (SELECT 1 FROM work_items child WHERE child.parent_id = w.id))
+           AND NOT EXISTS (
+               SELECT 1 FROM work_items active
+               WHERE active.claimed_by = $2 AND active.lease_expires_at >= NOW())
+           AND (
+             NOT EXISTS (
+               WITH RECURSIVE ancestors AS (
+                 SELECT id, parent_id, kind FROM work_items WHERE id = w.id
+                 UNION ALL
+                 SELECT parent.id, parent.parent_id, parent.kind
+                 FROM work_items parent JOIN ancestors child ON parent.id = child.parent_id
+               ) SELECT 1 FROM ancestors WHERE kind = 'epic')
+             OR EXISTS (
+               WITH RECURSIVE ancestors AS (
+                 SELECT id, parent_id, kind, schedule_version
+                 FROM work_items WHERE id = w.id
+                 UNION ALL
+                 SELECT parent.id, parent.parent_id, parent.kind, parent.schedule_version
+                 FROM work_items parent JOIN ancestors child ON parent.id = child.parent_id
+               )
+               SELECT 1 FROM ancestors epic
+               JOIN scheduler_revisions revision ON revision.epic_id = epic.id
+               WHERE epic.kind = 'epic'
+                 AND revision.id = $3
+                 AND revision.input_version = epic.schedule_version
+                 AND revision.schedule->'order'->0->>'public_id' = w.public_id))
            AND {NOT_BLOCKED}
          ORDER BY w.priority DESC, w.computed_score DESC NULLS LAST, w.id
          FOR UPDATE SKIP LOCKED
          LIMIT 1"
     )))
     .bind(plan_root_id)
+    .bind(agent_id)
+    .bind(scheduler_revision_id)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(pid) = picked else {
@@ -3068,15 +3294,19 @@ pub async fn insert_git_link(
     commit_id: Option<i64>,
     detected_by: &str,
     created_by: Option<&str>,
+    completion_boundary: bool,
 ) -> Result<(i64, bool), sqlx::Error> {
     sqlx::query_as::<_, (i64, bool)>(
         "INSERT INTO work_item_git_links
-            (item_id, project_id, link_type, ref_value, commit_id, detected_by, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+            (item_id, project_id, link_type, ref_value, commit_id, detected_by, created_by,
+             completion_boundary)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (item_id, link_type, ref_value) DO UPDATE SET
             commit_id  = COALESCE(EXCLUDED.commit_id, work_item_git_links.commit_id),
             project_id = COALESCE(EXCLUDED.project_id, work_item_git_links.project_id),
-            created_by = COALESCE(work_item_git_links.created_by, EXCLUDED.created_by)
+            created_by = COALESCE(work_item_git_links.created_by, EXCLUDED.created_by),
+            completion_boundary = work_item_git_links.completion_boundary
+                                  OR EXCLUDED.completion_boundary
          RETURNING id, (xmax = 0) AS inserted",
     )
     .bind(item_id)
@@ -3086,6 +3316,7 @@ pub async fn insert_git_link(
     .bind(commit_id)
     .bind(detected_by)
     .bind(created_by)
+    .bind(completion_boundary)
     .fetch_one(pool)
     .await
 }
