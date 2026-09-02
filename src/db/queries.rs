@@ -24,6 +24,10 @@ pub mod agent_activity;
 mod queries_work_items;
 pub use queries_work_items::*;
 
+#[path = "queries/scheduler.rs"]
+mod queries_scheduler;
+pub use queries_scheduler::*;
+
 #[path = "queries/data_tables.rs"]
 mod queries_data_tables;
 pub use queries_data_tables::*;
