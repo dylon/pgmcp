@@ -1213,7 +1213,9 @@ fn process_index_file_task_inner(
     use xxhash_rust::xxh3::xxh3_64;
 
     use crate::embed::failure_kind::FailureKind;
-    use crate::indexer::{chunker, claude_chunker, codex_chunker, document_chunker, extract};
+    use crate::indexer::{
+        chunker, claude_chunker, codex_chunker, document_chunker, extract, pi_chunker,
+    };
 
     let path = task.path;
     let path_str = path.to_string_lossy().into_owned();
@@ -1881,6 +1883,8 @@ fn process_index_file_task_inner(
         claude_chunker::chunk_claude_jsonl(&content)
     } else if &*language == "jsonl" && codex_chunker::is_codex_jsonl(&path) {
         codex_chunker::chunk_codex_jsonl(&content)
+    } else if &*language == "jsonl" && pi_chunker::is_pi_session_jsonl(&path) {
+        pi_chunker::chunk_pi_jsonl(&content)
     } else if &*language == "jsonl" {
         chunker::chunk_jsonl_content(&content)
     } else if matches!(&*language, "latex" | "org" | "rst" | "markdown") {

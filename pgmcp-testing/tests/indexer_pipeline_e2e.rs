@@ -1178,7 +1178,8 @@ async fn process_file_registers_oversize_file_as_truncated() {
 
     // Row should omit stored/chunked content while retaining a verified disk
     // identity for static analysis.
-    let row: Option<(bool, Option<String>, bool, Option<i64>, i32)> = sqlx::query_as(
+    type IndexedPlanningFields = (bool, Option<String>, bool, Option<i64>, i32);
+    let row: Option<IndexedPlanningFields> = sqlx::query_as(
         "SELECT truncated, content, content_recoverable_from_disk, content_hash, line_count
            FROM indexed_files WHERE project_id = $1",
     )

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::config::Config;
 
-/// Resolved paths for the four synthetic project directories that
+/// Resolved paths for the five synthetic project directories that
 /// `scan_workspaces` auto-discovers. Computed once by the caller —
 /// production uses `SyntheticRoots::from_home()` at scan-start, tests
 /// construct fields explicitly to point at tempdirs.
@@ -19,18 +19,20 @@ use crate::config::Config;
 pub struct SyntheticRoots {
     pub claude: Option<PathBuf>,
     pub codex: Option<PathBuf>,
+    pub pi: Option<PathBuf>,
     pub papers: Option<PathBuf>,
     pub documents: Option<PathBuf>,
 }
 
 impl SyntheticRoots {
-    /// Resolve all four roots from `$HOME` (via `dirs::home_dir()`
+    /// Resolve all five roots from `$HOME` (via `dirs::home_dir()`
     /// through the existing `Config::*_dir()` helpers). Production
     /// callers invoke this once per scan cycle.
     pub fn from_home() -> Self {
         Self {
             claude: Config::claude_dir(),
             codex: Config::codex_dir(),
+            pi: Config::pi_dir(),
             papers: Config::papers_dir(),
             documents: Config::documents_dir(),
         }
@@ -52,6 +54,7 @@ impl SyntheticRoots {
         [
             ("claude", self.claude.as_ref()),
             ("codex", self.codex.as_ref()),
+            ("pi", self.pi.as_ref()),
             ("papers", self.papers.as_ref()),
             ("documents", self.documents.as_ref()),
         ]
@@ -61,7 +64,7 @@ impl SyntheticRoots {
 }
 
 /// Union of `config.workspace.paths` and any existing synthetic roots
-/// (`~/.claude`, `~/.codex`, `~/Papers`, `~/Documents` — whichever are
+/// (`~/.claude`, `~/.codex`, `~/.pi/agent`, `~/Papers`, `~/Documents` — whichever are
 /// present on disk). This is the canonical set of "directories pgmcp
 /// cares about" and is consumed by BOTH the initial scanner
 /// (`scan_workspaces`) and the inotify watcher (`start_watching`).

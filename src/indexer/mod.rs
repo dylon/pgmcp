@@ -8,6 +8,7 @@ pub mod event_processor;
 pub mod extract;
 pub mod frontmatter;
 pub mod git_indexer;
+pub mod pi_chunker;
 pub mod processor;
 pub mod scanner;
 pub mod watcher;

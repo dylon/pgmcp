@@ -113,7 +113,7 @@ const DOCUMENTS_DIR_EXCLUDES: &[&str] = &[
 
 /// Scan all configured workspace paths and submit files for indexing.
 /// Also walks each of the synthetic project directories in `roots`
-/// (typically `~/.claude/`, `~/.codex/`, `~/Papers/`, `~/Documents/`
+/// (typically `~/.claude/`, `~/.codex/`, `~/.pi/agent/`, `~/Papers/`, `~/Documents/`
 /// in production; explicit tempdir paths in tests).
 pub fn scan_workspaces(
     config: &Config,
@@ -192,6 +192,22 @@ pub fn scan_workspaces(
         );
 
         scan_codex_dir(codex_dir, &codex_path_str, config, &file_tx);
+    }
+
+    // Pi's agent home also mixes useful sessions with credentials, MCP config,
+    // npm packages, and caches. Register one synthetic `pi` project and submit
+    // only paths accepted by the Pi-specific allow-list.
+    if let Some(pi_dir) = roots.pi.as_ref() {
+        let pi_path_str = pi_dir.to_string_lossy().into_owned();
+        info!(path = %pi_path_str, "Auto-discovered ~/.pi/agent/ directory");
+        project_roots.insert(
+            pi_dir.clone(),
+            ProjectRoot {
+                workspace_path: pi_path_str.clone(),
+                name: "pi".into(),
+            },
+        );
+        scan_pi_dir(pi_dir, &pi_path_str, config, &file_tx);
     }
 
     // Auto-discover ~/Papers/ as a synthetic project. Honors a `.pgmcp.toml`
@@ -519,6 +535,50 @@ fn should_index_codex_file(codex_dir: &Path, path: &Path, config: &Config) -> bo
     })
 }
 
+/// Scan `~/.pi/agent/` with an allow-list. In particular, never walk Pi's
+/// `auth.json`, `mcp.json`, settings, npm packages, caches, or extension state.
+fn scan_pi_dir(pi_dir: &Path, workspace_path: &str, config: &Config, file_tx: &Sender<PathBuf>) {
+    let mut builder = WalkBuilder::new(pi_dir);
+    builder.hidden(false);
+    builder.git_ignore(false);
+    builder.git_global(false);
+    builder.git_exclude(false);
+
+    let mut count: u64 = 0;
+    for entry in builder.build() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::error!(%error, "Error walking ~/.pi/agent/");
+                continue;
+            }
+        };
+        let path = entry.path();
+        if !path.is_file() || !should_index_pi_file(pi_dir, path, config) {
+            continue;
+        }
+        if file_tx.send(path.to_path_buf()).is_err() {
+            break;
+        }
+        count += 1;
+    }
+    info!(files = count, path = %workspace_path, "Scanned ~/.pi/agent/ directory");
+}
+
+pub(crate) fn should_index_pi_file(pi_dir: &Path, path: &Path, config: &Config) -> bool {
+    let relative = path.strip_prefix(pi_dir).unwrap_or(path);
+    if !pi_relative_path_allowed(relative) || !is_configured_path(config, path) {
+        return false;
+    }
+    let path_str = path.to_string_lossy();
+    !config.indexer.exclude_patterns.iter().any(|pattern| {
+        pattern
+            .strip_prefix('*')
+            .is_some_and(|suffix| path_str.ends_with(suffix))
+            || (!pattern.starts_with('*') && path_str.contains(pattern))
+    })
+}
+
 /// Scan `~/Papers/` as a synthetic project named "Papers", applying
 /// source-form deduplication so that an `invoice.org` + `invoice.tex` +
 /// `invoice.pdf` triplet only indexes the highest-priority form.
@@ -754,6 +814,22 @@ fn codex_relative_path_allowed(relative: &Path) -> bool {
         }
         Some(std::path::Component::Normal(component)) if component.to_str() == Some("memories") => {
             true
+        }
+        _ => false,
+    }
+}
+
+fn pi_relative_path_allowed(relative: &Path) -> bool {
+    let Some(std::path::Component::Normal(first)) = relative.components().next() else {
+        return false;
+    };
+    match first.to_str() {
+        Some("sessions") => relative.extension().and_then(|ext| ext.to_str()) == Some("jsonl"),
+        Some("skills" | "prompts") => {
+            matches!(
+                relative.extension().and_then(|ext| ext.to_str()),
+                Some("md" | "txt")
+            )
         }
         _ => false,
     }
@@ -1041,6 +1117,35 @@ mod tests {
             assert!(
                 !should_index_codex_file(codex_dir, Path::new(path), &config),
                 "expected Codex scanner to exclude {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn pi_allowlist_includes_sessions_skills_and_prompts_only() {
+        let config = Config::default();
+        let pi_dir = Path::new("/home/user/.pi/agent");
+        for path in [
+            "/home/user/.pi/agent/sessions/project/session.jsonl",
+            "/home/user/.pi/agent/skills/review/SKILL.md",
+            "/home/user/.pi/agent/prompts/plan.md",
+        ] {
+            assert!(
+                should_index_pi_file(pi_dir, Path::new(path), &config),
+                "expected Pi scanner to include {path}"
+            );
+        }
+        for path in [
+            "/home/user/.pi/agent/auth.json",
+            "/home/user/.pi/agent/mcp.json",
+            "/home/user/.pi/agent/settings.json",
+            "/home/user/.pi/agent/npm/node_modules/pkg/README.md",
+            "/home/user/.pi/agent/sessions/project/metadata.json",
+            "/home/user/.pi/agent/extensions/cache/prompt.md",
+        ] {
+            assert!(
+                !should_index_pi_file(pi_dir, Path::new(path), &config),
+                "expected Pi scanner to exclude {path}"
             );
         }
     }

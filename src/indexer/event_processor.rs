@@ -127,7 +127,7 @@ pub fn start_indexing(
     // 1. Start file watcher.
     //
     // The watch set is the union of `config.workspace.paths` and any
-    // synthetic roots that exist on disk (`~/.claude`, `~/.codex`,
+    // synthetic roots that exist on disk (`~/.claude`, `~/.codex`, `~/.pi/agent`,
     // `~/Papers`, `~/Documents`). Without including synthetic roots
     // here, edits to those directories drift until daemon restart —
     // the initial scan picks them up once, but no live inotify
@@ -135,6 +135,7 @@ pub fn start_indexing(
     // `src/indexer/scanner.rs`.
     let watch_synthetic_roots = scanner::SyntheticRoots::from_home();
     let watch_paths = scanner::effective_workspace_paths(&config_snapshot, &watch_synthetic_roots);
+    let pi_root_for_filter = watch_synthetic_roots.pi.clone();
     let (event_tx, event_rx) = crossbeam_channel::bounded(4096);
     let event_tx_for_reinit = event_tx.clone();
     let raw_watcher = watcher::start_watching(
@@ -166,6 +167,19 @@ pub fn start_indexing(
                     }
 
                     let cfg = config_for_filter.load();
+
+                    // The Pi agent root contains auth.json, MCP configuration,
+                    // npm packages, and extension state beside transcripts.
+                    // Apply the same fail-closed allow-list to live watcher
+                    // events as the initial scanner; extension matching alone
+                    // is not a sufficient confidentiality boundary.
+                    if event.kind != watcher::FileEventKind::Remove
+                        && let Some(pi_root) = pi_root_for_filter.as_ref()
+                        && event.path.starts_with(pi_root)
+                        && !scanner::should_index_pi_file(pi_root, &event.path, &cfg)
+                    {
+                        continue;
+                    }
 
                     // Detect .pgmcp.toml changes → update override cache
                     if event.path.file_name() == Some(std::ffi::OsStr::new(".pgmcp.toml"))

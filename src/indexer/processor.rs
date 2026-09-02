@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::db::DbClient;
 use crate::db::disk_read::fingerprint_file;
 use crate::embed::pool::{ChunkData, EmbedIndexRequest, EmbedRequest};
-use crate::indexer::{chunker, claude_chunker, codex_chunker, extract};
+use crate::indexer::{chunker, claude_chunker, codex_chunker, extract, pi_chunker};
 use crate::stats::tracker::StatsTracker;
 
 /// Process a single file: read, hash, check if changed, chunk, embed, upsert.
@@ -182,6 +182,8 @@ pub async fn process_file(
         claude_chunker::chunk_claude_jsonl(&content)
     } else if &*language == "jsonl" && codex_chunker::is_codex_jsonl(path) {
         codex_chunker::chunk_codex_jsonl(&content)
+    } else if &*language == "jsonl" && pi_chunker::is_pi_session_jsonl(path) {
+        pi_chunker::chunk_pi_jsonl(&content)
     } else if &*language == "jsonl" {
         chunker::chunk_jsonl_content(&content)
     } else {
