@@ -1,0 +1,63 @@
+@startuml
+!theme plain
+title Formally governed Kanban epic flow
+
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName Sans
+skinparam ArrowColor #37474F
+skinparam ActivityBackgroundColor #E3F2FD
+skinparam ActivityBorderColor #1565C0
+skinparam NoteBackgroundColor #FFFDE7
+skinparam NoteBorderColor #FBC02D
+
+start
+:Approved epic tree
+in PostgreSQL;
+fork
+  :Dependencies and milestones;
+fork again
+  :Effort and spawned-task
+observations;
+fork again
+  :Project scope and
+completion policy;
+end fork
+:Project immutable input version
+and content digest;
+:Exact bounded solver or
+named deterministic heuristic;
+:Persist immutable
+schedule revision;
+:Fresh first-task claim
+under WIP = 1;
+:Execute current leaf;
+if (New information?) then ([yes])
+  if (Changes accepted outcome?) then ([yes])
+    :Quarantine scope proposal;
+    if (User approves?) then ([yes])
+      :Activate proposal and
+increment input version;
+    else ([no])
+      :Keep proposal inactive
+and auditable;
+    endif
+  else ([no])
+    :Record dependency, progress,
+effort, or estimate change;
+  endif
+  :Replan from new version;
+  if (Checkpointed and blocked
+or materially better?) then ([yes])
+    :Release incumbent and claim
+new first scheduled leaf;
+  else ([no])
+    :Keep sticky incumbent;
+  endif
+endif
+:Primary completion commit;
+:Agent claims done;
+:Independent CI evidence
+may verify;
+stop
+
+@enduml

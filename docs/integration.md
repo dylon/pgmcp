@@ -1,6 +1,6 @@
 # pgmcp Integration with AI Agents
 
-How pgmcp wires into Claude Code, Codex CLI, the `~/Papers`/`~/Documents`
+How pgmcp wires into Claude Code, Codex CLI, Pi, the `~/Papers`/`~/Documents`
 document corpus, per-project `.claude/` scanning, and project `.pgmcp.toml`
 overrides. For the bare tool surface see [tool-catalog.md](tool-catalog.md).
 
@@ -23,6 +23,14 @@ pgmcp also checks whether `~/.codex/` exists and registers it as a synthetic
 **"codex"** project. Codex stores credentials, sqlite state, shell snapshots,
 plugin checkouts, and caches in the same directory, so pgmcp uses an allow-list:
 `config.toml`, `history.jsonl`, `memories/**`, and `sessions/**/*.jsonl`.
+
+Pi has equal first-class support. If `~/.pi/agent/` exists, it is registered as
+the synthetic **"pi"** project and watched live. Because that directory mixes
+credentials and package state with useful context, its allowlist is narrower:
+only `sessions/**/*.jsonl` and Markdown/text files under `skills/` or `prompts/`
+are eligible. The record-aware parser retains user/assistant text and bounded,
+nonsensitive tool I/O while discarding thinking blocks, metadata, encrypted or
+credential-shaped content, cache/state, malformed rows, and oversized output.
 
 ### Document Indexing — `~/Papers/` and `~/Documents/`
 
@@ -170,9 +178,40 @@ assistant responses, tool calls, and bounded tool outputs while skipping
 developer/system instructions, reasoning records, encrypted payloads, token
 counts, invalid JSON lines, and oversized tool output.
 
-Both synthetic projects live in the same PostgreSQL index. Claude can search
-Codex history with `project: "codex"`, and Codex can search Claude history with
-`project: "claude"`.
+All three synthetic projects live in the same PostgreSQL index. Claude, Codex,
+and Pi can query each other's permitted history with `project: "claude"`,
+`project: "codex"`, or `project: "pi"`.
+
+### Pi client and A2A support
+
+Client identities `pi`, `pi-agent`, and `pi-mcp-pgmcp` receive compact JSON and
+the complete MCP tool surface, including work-item, scope, task-tree, and
+scheduler APIs. They also receive the same Kanban-flow instructions as Codex.
+When `[a2a] autostart_adapters = true`, the daemon starts Pi alongside the
+Claude and Codex adapters on port 3203. A standalone adapter is available via
+`pgmcp a2a-adapter --kind pi --port 3203`. Configure the absolute coding-agent
+path explicitly when another executable named `pi` is installed:
+
+```toml
+[a2a]
+autostart_adapters = true
+pi_executable = "/home/me/.local/bin/pi"
+pi_provider = "openai"       # optional
+pi_model = "gpt-5.4"         # optional
+```
+
+The same path can be supplied to a standalone adapter with
+`--pi-executable` or through `PGMCP_PI_EXECUTABLE`. pgmcp runs `--help` and
+requires the current Pi coding-agent CLI signature before it binds. The A2A
+leaf is launched with ephemeral sessions, all tools disabled, all extension
+and prompt-resource discovery disabled, project trust disabled, and optional
+provider/model pins. This both rejects unrelated programs named `pi` and keeps
+the leaf from re-entering pgmcp through the MCP extension used by interactive
+Pi sessions.
+
+Pi core intentionally omits MCP. Interactive parity therefore uses the
+`pi-mcp-adapter` package and the `~/.pi/agent/mcp.json` configuration shown in
+the README; A2A leaves deliberately disable that extension.
 
 ### Auto-RAG Hooks
 
@@ -421,4 +460,3 @@ See `docs/scientific-ledger/recovery-times-2026-04-28.md` for related
 empirical-baseline methodology.
 
 ---
-

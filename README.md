@@ -6,7 +6,7 @@ pgmcp continuously indexes source code into PostgreSQL with vector embeddings,
 then applies dependency graph analysis, topic clustering, architecture metrics,
 and heuristic risk prediction to surface actionable engineering intelligence --
 all exposed through 71 [Model Context Protocol](https://modelcontextprotocol.io/)
-tools that Claude Code, Codex CLI, or any MCP client can call.
+tools that Claude Code, Codex CLI, Pi, or any MCP client can call.
 
 Three layers working together: a **real-time indexing engine** that watches
 your file system and maintains a searchable mirror in PostgreSQL, an **automated
@@ -26,7 +26,7 @@ The long-form reference docs are organised by purpose under [`docs/`](docs/):
 | Implementation architecture (indexer / analysis / MCP surfaces) | [`docs/architecture.md`](docs/architecture.md) |
 | Four query interfaces (semantic / FTS / regex / hybrid) | [`docs/search-modes.md`](docs/search-modes.md) |
 | Daemon lifecycle, cron jobs, systemd integration | [`docs/operations.md`](docs/operations.md) |
-| Agent integration (Claude Code, Codex, Papers, .pgmcp.toml) | [`docs/integration.md`](docs/integration.md) |
+| Agent integration (Claude Code, Codex, Pi, Papers, .pgmcp.toml) | [`docs/integration.md`](docs/integration.md) |
 | Git history indexing (opt-in per project) | [`docs/git-indexing.md`](docs/git-indexing.md) |
 | PostgreSQL schema reference | [`docs/schema.md`](docs/schema.md) |
 | Configuration reference (config.toml + .pgmcp.toml + env) | [`docs/configuration.md`](docs/configuration.md) |
@@ -97,14 +97,53 @@ PGMCP_DB_PASSWORD=secret pgmcp serve    # Foreground (stdout logging)
 
 For systemd daemon mode see [`docs/operations.md`](docs/operations.md).
 
-### Connect Claude Code or Codex
+### Connect Claude Code, Codex, or Pi
 
 ```bash
 claude mcp add --transport http pgmcp http://localhost:3100/mcp
 codex mcp add pgmcp --url http://localhost:3100/mcp
 ```
 
-Or add to `.mcp.json` in your project root:
+Pi clients identifying as `pi`, `pi-agent`, or `pi-mcp-pgmcp` receive a
+first-class compact-JSON profile with the complete tool surface. Point the Pi
+MCP adapter at the same `http://localhost:3100/mcp` endpoint. Pi deliberately
+does not ship MCP in core, so install an MCP extension and configure it. The
+install command and extension boundary follow the
+[official Pi coding-agent guide](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/README.md):
+
+```bash
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+pi install npm:pi-mcp-adapter
+```
+
+Add `~/.pi/agent/mcp.json` (the adapter identifies this connection as
+`pi-mcp-pgmcp`):
+
+```json
+{
+  "mcpServers": {
+    "pgmcp": {
+      "url": "http://localhost:3100/mcp",
+      "lifecycle": "keep-alive",
+      "directTools": [
+        "work_item_create",
+        "work_item_get",
+        "work_item_update",
+        "work_item_tree_render",
+        "work_item_claim_next",
+        "work_item_record_progress",
+        "work_item_effort_record",
+        "scheduler_plan",
+        "scheduler_revision_list",
+        "scope_change_propose"
+      ]
+    }
+  },
+  "settings": { "toolPrefix": "none" }
+}
+```
+
+Claude Code may instead use `.mcp.json` in a project root:
 
 ```json
 {
