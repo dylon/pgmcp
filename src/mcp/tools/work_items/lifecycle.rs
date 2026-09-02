@@ -77,7 +77,9 @@ pub async fn tool_work_item_set_status(
     let updated = set_work_item_status(pool, row.id, to, Actor::Agent, None, reason, None, None)
         .await
         .map_err(|e| match e {
-            WorkItemOpError::Transition(_) | WorkItemOpError::NotFound => {
+            WorkItemOpError::Transition(_)
+            | WorkItemOpError::NotFound
+            | WorkItemOpError::Planning(_) => {
                 McpError::invalid_params(e.to_string(), None)
             }
             WorkItemOpError::Db(_) => {

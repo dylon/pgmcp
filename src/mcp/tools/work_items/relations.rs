@@ -23,7 +23,7 @@ use crate::mcp::server::{
     WorkItemAnchorCodeParams, WorkItemCyclesParams, WorkItemLinkParams, WorkItemUnlinkParams,
 };
 use crate::mcp::tools::sota_helpers::{json_result, pool_or_err};
-use crate::mcp::tools::work_items::crud::{id_of_public, map_db_err};
+use crate::mcp::tools::work_items::crud::{id_of_public, map_db_err, nearest_epic_id};
 
 /// The closed `item_relations.relation_type` vocabulary (mirrors the DB CHECK;
 /// validated here for a clean error rather than a raw constraint violation).
@@ -95,6 +95,14 @@ pub async fn tool_work_item_link(
     // Cycle guard for ordering relations: build the existing must-precede graph,
     // add the proposed edge, and reject if the result is cyclic.
     if let Some((pre, post)) = ordering_edge(relation_type, from_id, to_id) {
+        let from_epic = nearest_epic_id(pool, from_id).await?;
+        let to_epic = nearest_epic_id(pool, to_id).await?;
+        if from_epic != to_epic {
+            return Err(McpError::invalid_params(
+                "ordering relations cannot cross an epic scope boundary; create the dependency inside the epic or submit a scope change proposal",
+                None,
+            ));
+        }
         // Workspace-wide: a dependency cycle is unschedulable regardless of
         // which plan(s) the items belong to.
         let edges = queries::fetch_constraint_edges(pool, None)

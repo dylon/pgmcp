@@ -166,6 +166,10 @@ pub struct WorkItemClaimParams {
     pub lease_secs: Option<i64>,
     #[schemars(description = "Claiming agent id (auto-filled from the MCP client name)")]
     pub agent_id: Option<String>,
+    #[schemars(
+        description = "Fresh scheduler revision authorizing this epic leaf. Required for a new epic claim; renewals and non-epic work remain compatible."
+    )]
+    pub scheduler_revision_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -178,6 +182,10 @@ pub struct WorkItemClaimNextParams {
     pub lease_secs: Option<i64>,
     #[schemars(description = "Claiming agent id (auto-filled)")]
     pub agent_id: Option<String>,
+    #[schemars(
+        description = "Fresh scheduler revision whose first task may be claimed. Epic work is skipped without it."
+    )]
+    pub scheduler_revision_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -566,6 +574,10 @@ pub struct WorkItemLinkCommitParams {
         description = "Project name to scope a commit lookup against (defaults to the item's own project)"
     )]
     pub project: Option<String>,
+    #[schemars(
+        description = "Mark this commit as the leaf's unique completion boundary (default false). A boundary commit can close only one leaf; supporting commits remain ordinary links."
+    )]
+    pub completion_boundary: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

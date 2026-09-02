@@ -104,7 +104,7 @@ pub struct ExperimentRenderLedgerParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct WorkItemCreateParams {
     #[schemars(
-        description = "Item kind: plan | goal | epic | task | sub_task | todo | fixme | bug | idea | note | question | nice_to_have | action_item | experiment. kind=bug is born in 'triage' and supports severity + structured bug fields."
+        description = "Item kind: plan | goal | epic | milestone | task | sub_task | todo | fixme | bug | idea | brainstorm | note | question | nice_to_have | action_item | experiment. kind=bug is born in 'triage' and supports severity + structured bug fields."
     )]
     pub kind: String,
     #[schemars(description = "Short, human-legible title (also the public_id slug stem)")]
@@ -117,8 +117,32 @@ pub struct WorkItemCreateParams {
     pub project: Option<String>,
     #[schemars(description = "Priority; higher sorts first (default 0)")]
     pub priority: Option<i32>,
-    #[schemars(description = "Roll-up weight (default 1.0)")]
+    #[schemars(
+        description = "Fibonacci work estimate: 0|1|2|3|5|8|13|21|34|55|89 (default 0 = unweighted/unknown). A leaf above 1 must be decomposed when possible or carry indivisible_reason."
+    )]
     pub weight: Option<f32>,
+    #[schemars(
+        description = "Milestone public_id. Scheduler eligibility is milestone-first, then priority."
+    )]
+    pub milestone_public_id: Option<String>,
+    #[schemars(
+        description = "Why a leaf estimated above 1 cannot be decomposed further; omit when decomposition remains possible."
+    )]
+    pub indivisible_reason: Option<String>,
+    #[schemars(
+        description = "Creating agent id, used to route required decomposition back to its author."
+    )]
+    pub created_by: Option<String>,
+    #[schemars(
+        description = "Required for new work inside an epic: planned | dependency | decomposition. Out-of-scope work must use scope_change_propose."
+    )]
+    pub scope_classification: Option<String>,
+    #[schemars(description = "Required audit rationale for scope_classification inside an epic")]
+    pub scope_rationale: Option<String>,
+    #[schemars(
+        description = "Require a unique git completion boundary before this leaf can reach claimed_done. Defaults true for project-scoped actionable work, false otherwise."
+    )]
+    pub completion_commit_required: Option<bool>,
     #[schemars(description = "Whether this item is a parametric (corpus-expanded) template")]
     pub parametric: Option<bool>,
     #[schemars(description = "Corpus glob/spec for a parametric item")]
@@ -163,8 +187,24 @@ pub struct WorkItemUpdateParams {
     pub body: Option<String>,
     #[schemars(description = "New priority (omit to keep)")]
     pub priority: Option<i32>,
-    #[schemars(description = "New roll-up weight (omit to keep)")]
+    #[schemars(description = "New Fibonacci estimate 0|1|2|3|5|8|13|21|34|55|89 (omit to keep)")]
     pub weight: Option<f32>,
+    #[schemars(
+        description = "Required rationale whenever weight changes; telemetry-driven overruns should mention observed effort/sub-task spawning."
+    )]
+    pub estimate_reason: Option<String>,
+    #[schemars(description = "New milestone public_id (omit to keep)")]
+    pub milestone_public_id: Option<String>,
+    #[schemars(
+        description = "Reason this >1 leaf is indivisible; empty/none clears the exception"
+    )]
+    pub indivisible_reason: Option<String>,
+    #[schemars(description = "Change whether this leaf requires a unique completion commit")]
+    pub completion_commit_required: Option<bool>,
+    #[schemars(
+        description = "Agent making scheduler-facing planning amendments. Required when declaring a heavy leaf indivisible."
+    )]
+    pub changed_by: Option<String>,
     #[schemars(
         description = "Due date as an RFC3339 timestamp (set); empty string or 'none'/'clear' clears it; omit to keep."
     )]
