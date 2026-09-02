@@ -25,6 +25,7 @@ pub mod fix_helpers;
 // across the Phase D2b tool upgrades (signatures, effects, resolved
 // edges, type-tag filters, cross-language equivalence reads).
 pub mod result_shaping;
+pub mod scheduler;
 pub mod sema_helpers;
 pub mod sota_helpers;
 pub mod sota_regex_scan;

@@ -68,6 +68,7 @@ fn nonblank(raw: Option<&str>) -> Option<String> {
 fn op_err_to_http(e: WorkItemOpError) -> (StatusCode, String) {
     match e {
         WorkItemOpError::NotFound => (StatusCode::NOT_FOUND, e.to_string()),
+        WorkItemOpError::Planning(_) => (StatusCode::CONFLICT, e.to_string()),
         WorkItemOpError::Db(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         WorkItemOpError::Transition(TransitionError::NoOp { .. }) => {
             (StatusCode::CONFLICT, e.to_string())

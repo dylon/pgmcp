@@ -2775,6 +2775,7 @@ pub async fn tracker_pr_event(
             None,
             "auto_scan",
             None,
+            false,
         )
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
@@ -2790,6 +2791,7 @@ pub async fn tracker_pr_event(
             None,
             "auto_scan",
             None,
+            false,
         )
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
@@ -2811,6 +2813,7 @@ pub async fn tracker_pr_event(
             commit_id,
             "auto_scan",
             None,
+            false,
         )
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;

@@ -81,6 +81,8 @@ mod handlers_prediction;
 mod handlers_quality_evo;
 #[path = "server/handlers/recommend.rs"]
 mod handlers_recommend;
+#[path = "server/handlers/scheduler.rs"]
+mod handlers_scheduler;
 #[path = "server/handlers/security.rs"]
 mod handlers_security;
 #[path = "server/handlers/sema.rs"]
@@ -564,6 +566,7 @@ impl McpServer {
             + Self::router_experiments()
             + Self::router_work_items_a()
             + Self::router_work_items_b()
+            + Self::router_scheduler()
             + Self::router_data_tables()
             + Self::router_trajectory()
             + Self::router_graph_advanced()
@@ -641,6 +644,7 @@ impl McpServer {
             ("experiments", names(Self::router_experiments())),
             ("work_items_a", names(Self::router_work_items_a())),
             ("work_items_b", names(Self::router_work_items_b())),
+            ("scheduler", names(Self::router_scheduler())),
             ("data_tables", names(Self::router_data_tables())),
             ("feedback", names(Self::router_feedback())),
             ("trajectory", names(Self::router_trajectory())),
@@ -1171,6 +1175,13 @@ impl McpServer {
             "work_item_tree"         => work_item_tree(WorkItemTreeParams) in work_items,
             "work_item_reparent"     => work_item_reparent(WorkItemReparentParams) in work_items,
             "work_item_set_status"   => work_item_set_status(WorkItemSetStatusParams) in work_items,
+            // Sibling Kanban scheduler + governed scope/effort feedback loop.
+            "scheduler_plan"          => scheduler_plan(SchedulerPlanParams) in scheduler,
+            "scheduler_revision_list" => scheduler_revision_list(SchedulerRevisionListParams) in scheduler,
+            "work_item_effort_record" => work_item_effort_record(WorkItemEffortRecordParams) in scheduler,
+            "scope_change_propose"    => scope_change_propose(ScopeChangeProposeParams) in scheduler,
+            "scope_change_review"     => scope_change_review(ScopeChangeReviewParams) in scheduler,
+            "work_item_tree_render"   => work_item_tree_render(WorkItemTreeRenderParams) in scheduler,
             // Work-item tracker Phase 2 — tags + progress (share the work_items module).
             "tag_create"             => tag_create(TagCreateParams) in work_items,
             "tag_list"               => tag_list(TagListParams) in work_items,
@@ -1390,19 +1401,29 @@ WORK-ITEM TRACKER: track multi-step work — `work_item_create` (epic/story/task
 `work_item_ingest_plan` (turn a plan into a tracked tree), `work_item_list` / `work_item_tree`, \
 `work_item_set_status` (gated transitions), `work_item_record_progress`; for cross-agent work, \
 `work_item_claim` / `claim_next` / `handoff`. Prefer this over ad-hoc TODOs for anything spanning \
-more than one session.";
+more than one session. For an epic, act as its Kanban flow manager: use Fibonacci weights \
+(0=unknown), decompose weight>1 work to weight-1 leaves where possible, call `scheduler_plan`, \
+and supply its fresh revision when claiming. Record newly discovered dependencies, but keep the \
+incumbent until done unless it is blocked/checkpointed or the scheduler authorizes a material \
+improvement. Classify new epic children as `planned`, `dependency`, or `decomposition` with a \
+rationale; quarantine tangents with `scope_change_propose`; render work with \
+`work_item_tree_render` and inspect schedule history with `scheduler_revision_list`.";
 
-/// Terse social-tool banner for codex* clients (token-efficient — codex runs
-/// with compact_json / default_brief).
+/// Terse social-tool banner for Codex and Pi clients (both use compact JSON and
+/// default-brief profiles).
 const TERSE_SOCIAL_BANNER: &str = "### Under-used tool families\n\n\
 Collaboration: `a2a_pattern_{sequential,mixture,deliberation,distillation}` + `a2a_send_task` / \
 `a2a_find_agents_by_specialty` (peers need `pgmcp a2a-adapter` running). After a pattern run: \
 `csm_validate_run(task_id)`. Memory: `memory_unified_search` to recall; `memory_create_entities` + \
 `memory_add_observations` to persist durable facts. Large context: `a2a_pattern_recursive`. \
-Multi-step work: `work_item_create` / `work_item_ingest_plan` / `work_item_claim` / `handoff`.";
+Multi-step epic flow: Fibonacci-weight and decompose with `work_item_create` / `work_item_update`; \
+order with `scheduler_plan`, claim only against its fresh revision, keep WIP=1 unless the scheduler \
+authorizes a switch, classify/rationalize in-scope children, quarantine tangents with \
+`scope_change_propose`, and inspect with \
+`work_item_tree_render` / `scheduler_revision_list`.";
 
 /// The per-client social banner appended to the base instructions by the
-/// `initialize` override. claude-* → full; codex* → terse; everything else
+/// `initialize` override. claude-* → full; codex*/pi* → terse; everything else
 /// (generic / unknown) → none (catalog only). Both target clients reach this
 /// via the MCP `initialize` handshake (the only per-client instruction surface
 /// that reaches Codex, which has no prompt hook).
@@ -1410,7 +1431,7 @@ pub(crate) fn social_banner_for(client_name: &str) -> &'static str {
     let n = client_name.to_lowercase();
     if n.contains("claude") {
         FULL_SOCIAL_BANNER
-    } else if n.contains("codex") {
+    } else if n.contains("codex") || n == "pi" || n.starts_with("pi-") {
         TERSE_SOCIAL_BANNER
     } else {
         ""
@@ -2096,6 +2117,8 @@ mod social_banner_tests {
         assert!(social_banner_for("Claude Code").contains("COLLABORATION (A2A)"));
         assert!(social_banner_for("codex-mcp-client").contains("a2a_pattern_recursive"));
         assert!(social_banner_for("codex").contains("a2a_pattern_recursive"));
+        assert!(social_banner_for("pi-agent").contains("scheduler_plan"));
+        assert!(social_banner_for("pi-mcp-pgmcp").contains("a2a_pattern_recursive"));
         assert!(social_banner_for("cursor").is_empty());
         assert!(social_banner_for("generic").is_empty());
         // The terse codex banner is shorter than the full claude banner.
@@ -2107,10 +2130,12 @@ mod social_banner_tests {
         let base = "BASE-CATALOG-MARKER";
         let claude = compose_instructions(base, "claude-code");
         let codex = compose_instructions(base, "codex-mcp-client");
+        let pi = compose_instructions(base, "pi-mcp-pgmcp");
         let generic = compose_instructions(base, "cursor");
         // (b) the base catalog survives for every client.
         assert!(claude.contains(base));
         assert!(codex.contains(base));
+        assert!(pi.contains(base));
         assert!(generic.contains(base));
         // (a) per-client variance; generic/unknown gets catalog + guidelines, no
         // social banner.
@@ -2123,10 +2148,12 @@ mod social_banner_tests {
         // generic/unknown alike).
         assert!(claude.contains("Knuth's literate programming"));
         assert!(codex.contains("Knuth's literate programming"));
+        assert!(pi.contains("Knuth's literate programming"));
         assert!(generic.contains("Knuth's literate programming"));
         assert!(generic.contains("MUST follow"));
         assert!(claude.contains("all solutions must be fully generalized"));
         assert!(codex.contains("all solutions must be fully generalized"));
+        assert!(pi.contains("all solutions must be fully generalized"));
         assert!(generic.contains("all solutions must be fully generalized"));
         assert!(generic.contains("MUST uphold"));
         // generic = base + guidelines + principles (no social banner).
