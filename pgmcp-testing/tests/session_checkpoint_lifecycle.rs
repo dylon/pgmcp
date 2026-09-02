@@ -157,7 +157,7 @@ async fn linear_pause_then_resume_yields_next_plan_step_body() {
         .fetch_one(&pool)
         .await
         .expect("root work item id");
-    let claimed = pgmcp::db::queries::claim_work_item(&pool, root_wi, "pi", 900)
+    let claimed = pgmcp::db::queries::claim_work_item(&pool, root_wi, "pi", 900, None)
         .await
         .expect("claim root");
     assert!(claimed.is_some(), "orchestrator claims the work-item root");

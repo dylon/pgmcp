@@ -11,7 +11,7 @@ Find code by meaning, keywords, regex, or fused ranking across all indexed proje
 
 | Tool              | Description                                                                                         |
 |-------------------|-----------------------------------------------------------------------------------------------------|
-| `semantic_search` | Vector similarity search (cosine over HNSW). Use `project: "claude"` or `project: "codex"` to search agent session transcripts. |
+| `semantic_search` | Vector similarity search (cosine over HNSW). Use `project: "claude"`, `project: "codex"`, or `project: "pi"` to search permitted agent session transcripts. |
 | `text_search`     | PostgreSQL full-text search with BM25/TF-IDF ranking                                                |
 | `grep`            | Server-side regex across file contents with optional glob filtering                                 |
 | `hybrid_search`   | Reciprocal Rank Fusion of BM25 + vector search with configurable weights                            |
@@ -63,6 +63,28 @@ starting a non-trivial task. It bundles what the model would otherwise spread
 across `list_projects` + `project_tree` + `centrality_analysis` + recently-changed
 queries, with a `health` envelope flagging stale graph metrics or missing topic
 data so callers can interpret partial results correctly.
+
+### Kanban planning and scheduling
+
+The hierarchical work-item tracker and its sibling scheduler coordinate epic
+execution. Fibonacci estimates use the closed scale
+`0,1,2,3,5,8,13,21,34,55,89`; zero is unknown, and executable work above one
+must be decomposed to weight-one leaves where possible. A fresh persisted
+schedule revision authorizes the next epic claim.
+
+| Tool | Description |
+|---|---|
+| `scheduler_plan` | Order one epic by milestone, priority, dependencies, selected policy, and sticky WIP; persist an immutable revision with exact/bounded optimality evidence. |
+| `scheduler_revision_list` | List immutable scheduler revisions and their input versions, objectives, and orders. |
+| `work_item_effort_record` | Append active-time/spawn telemetry, monotonically increase the Fibonacci estimate when warranted, and signal decomposition/replanning. |
+| `scope_change_propose` | Quarantine a useful but out-of-scope tangent for explicit user review. |
+| `scope_change_review` | User-token approval/rejection of a scope proposal. |
+| `work_item_tree_render` | Render a JSON epic tree/subtree with rollups and filters for agent, project, task, milestone, kind, status, completion, and depth. |
+
+Use the same surface from the CLI, for example
+`pgmcp tool scheduler_plan epic_public_id=my-epic agent_id=pi-agent --json`.
+The complete governance and objective model is in
+[ADR-046](decisions/046-kanban-epic-scheduler.md).
 
 ### Cross-Project Similarity (4 tools)
 
@@ -169,7 +191,7 @@ High-level project understanding and engineering quality assessment.
 - **17 tree-sitter symbol-extraction backends** -- Rust (via `syn`), Python, JavaScript, TypeScript (incl. TSX), Java, Scala, C, C++, Rholang (full process-calculus coverage incl. let bindings + local channels + per-contract complexity metrics), MeTTa (head-driven S-expression dispatch: `=`/`:=` rule defs, `:` type annotations, `import!` modules), Clojure, ClojureScript, Coq, TLA+, Lean, Sage
 - **Per-project overrides** -- `.pgmcp.toml` in project roots for custom exclusions and file types
 - **CUDA acceleration** -- mandatory GPU-accelerated embedding and FCM paths via Candle/cudarc
-- **Cross-agent memory search** -- synthetic `claude` and `codex` projects make both clients' config, prompt history, and sessions queryable through the same MCP tools
+- **Cross-agent memory search** -- synthetic `claude`, `codex`, and conservatively allowlisted `pi` projects make permitted agent context queryable through the same MCP tools
 - **Cross-agent documentation guidelines** -- 26 authoring guidelines (canonical seed in `src/docguidelines/`) injected into the MCP `instructions` for *every* client (Claude, Codex, any MCP client), reinforced in the `orient` envelope, enumerable via the `documentation_guidelines` tool, and published at the `pgmcp://guidelines` resource
 - **Software pattern knowledge index** -- separate pgvector tables for local full-text design pattern/anti-pattern sources; file search tools never return pattern docs
 - **Auto-RAG context injection** -- Claude Code hooks inject project context and relevant code on every prompt

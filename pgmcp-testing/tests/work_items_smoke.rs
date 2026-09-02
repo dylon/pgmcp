@@ -110,7 +110,7 @@ async fn work_item_tracker_full_round_trip() {
                 "body": "   ",
                 "public_id": format!(" {explicit_id} "),
                 "priority": 100,
-                "weight": 0.25,
+                "weight": 3,
                 "parametric_corpus": " corpus/** ",
             }),
         )
@@ -138,11 +138,11 @@ async fn work_item_tracker_full_round_trip() {
         server
             .call_tool_cli(
                 "work_item_create",
-                json!({ "kind": "task", "title": "bad weight", "weight": 0.0 }),
+                json!({ "kind": "task", "title": "bad weight", "weight": 4.0 }),
             )
             .await
             .is_err(),
-        "non-positive weight is rejected before the DB CHECK"
+        "non-Fibonacci weight is rejected before the DB CHECK"
     );
     assert!(
         server
@@ -299,11 +299,11 @@ async fn work_item_tracker_full_round_trip() {
         server
             .call_tool_cli(
                 "work_item_update",
-                json!({ "public_id": task_id, "weight": 0.0 }),
+                json!({ "public_id": task_id, "weight": 4.0, "estimate_reason": "invalid scale" }),
             )
             .await
             .is_err(),
-        "update non-positive weight is rejected before the DB CHECK"
+        "update non-Fibonacci weight is rejected before the DB CHECK"
     );
     assert!(
         server
