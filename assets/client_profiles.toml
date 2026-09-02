@@ -1,7 +1,7 @@
 # Per-client protocol customization (Memory-server Phase 10).
 #
 # Matched case-insensitively against MCP `clientInfo.name`. Built-in
-# fallback profiles for `claude-code`, `codex`, and `generic` ship in
+# fallback profiles for Claude, Codex, Pi, and generic clients ship in
 # `src/mcp/client_profile.rs::builtin_profiles()`; entries here override
 # those defaults.
 #
@@ -57,7 +57,7 @@ name = "pi-mcp-pgmcp"
 output_format = "compact_json"
 default_brief = true
 include_provenance = false
-tool_surface = "learned"
+tool_surface = "all"
 mandatory_core = [
   "tool_catalog",
   "enable_tools",
@@ -103,13 +103,40 @@ mandatory_core = [
   "session_checkpoint_resume",
   "session_checkpoint_list",
   "orchestrator_recommend_next",
+  "work_item_create",
+  "work_item_get",
+  "work_item_update",
+  "work_item_list",
+  "work_item_tree_render",
+  "work_item_claim",
+  "work_item_set_status",
+  "work_item_record_progress",
+  "work_item_effort_record",
+  "work_item_link_commit",
   "work_item_ingest_plan",
+  "scheduler_plan",
+  "scheduler_revision_list",
+  "scope_change_propose",
   "experiment_open",
   "experiment_record_measurement",
   "experiment_decide",
   "experiment_render_ledger",
   "experiment_preregister_context_tape",
 ]
+
+[[profiles]]
+name = "pi"
+output_format = "compact_json"
+default_brief = true
+include_provenance = false
+tool_surface = "all"
+
+[[profiles]]
+name = "pi-agent"
+output_format = "compact_json"
+default_brief = true
+include_provenance = false
+tool_surface = "all"
 
 [[profiles]]
 name = "generic"

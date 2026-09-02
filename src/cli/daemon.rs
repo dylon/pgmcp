@@ -1836,7 +1836,7 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
 
         daemon::notify_ready();
 
-        // `[a2a] autostart_adapters`: spawn in-process claude + codex A2A leaf
+        // `[a2a] autostart_adapters`: spawn in-process Claude, Codex, and Pi A2A leaf
         // adapters so the peer registry is non-empty out of the box (otherwise
         // a2a_list_agents / a2a_pattern_* find nothing). They self-register with
         // this daemon (bounded retry handles the serve-start race); their leaf
@@ -1844,7 +1844,18 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
         // they cannot re-enter the pattern tools. Default off.
         if config_snapshot.a2a.autostart_adapters {
             let daemon_url = format!("http://127.0.0.1:{}", config_snapshot.mcp.port);
-            for (kind, adapter_port) in [("claude", 3201u16), ("codex", 3202u16)] {
+            let adapters = [
+                ("claude", 3201u16, None, None, None),
+                ("codex", 3202u16, None, None, None),
+                (
+                    "pi",
+                    3203u16,
+                    config_snapshot.a2a.pi_executable.clone(),
+                    config_snapshot.a2a.pi_provider.clone(),
+                    config_snapshot.a2a.pi_model.clone(),
+                ),
+            ];
+            for (kind, adapter_port, pi_executable, pi_provider, pi_model) in adapters {
                 let url = daemon_url.clone();
                 tokio::spawn(async move {
                     if let Err(e) = crate::cli::a2a_adapter::run_embedded(
@@ -1852,8 +1863,9 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
                         adapter_port,
                         None,
                         Some(url),
-                        None,
-                        None,
+                        pi_executable,
+                        pi_provider,
+                        pi_model,
                     )
                     .await
                     {
@@ -1864,7 +1876,9 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
                     }
                 });
             }
-            info!("autostart_adapters: spawned claude (:3201) + codex (:3202) A2A leaf adapters");
+            info!(
+                "autostart_adapters: spawned claude (:3201) + codex (:3202) + pi (:3203) A2A leaf adapters"
+            );
         }
         // Time-to-bind marker for the recovery-times harness. The listener is up
         // here. Core serving readiness requires the DB only (`/health` is 200),

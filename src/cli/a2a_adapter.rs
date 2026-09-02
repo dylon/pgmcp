@@ -12,6 +12,7 @@
 //! but needs no `ApiState`, embedder, or database — it is a stateless leaf
 //! LLM peer (string in → string out), matching the RLM paper's sub-LM.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -41,11 +42,21 @@ pub async fn run(
     port: u16,
     name: Option<String>,
     register_with: Option<String>,
+    pi_executable: Option<PathBuf>,
     pi_provider: Option<String>,
     pi_model: Option<String>,
 ) -> Result<()> {
     crate::logging::init_cli_with_config(None);
-    serve_adapter(kind, port, name, register_with, pi_provider, pi_model).await
+    serve_adapter(
+        kind,
+        port,
+        name,
+        register_with,
+        pi_executable,
+        pi_provider,
+        pi_model,
+    )
+    .await
 }
 
 /// Embedded entry point for daemon autostart (`[a2a] autostart_adapters`).
@@ -56,10 +67,20 @@ pub async fn run_embedded(
     port: u16,
     name: Option<String>,
     register_with: Option<String>,
+    pi_executable: Option<PathBuf>,
     pi_provider: Option<String>,
     pi_model: Option<String>,
 ) -> Result<()> {
-    serve_adapter(kind, port, name, register_with, pi_provider, pi_model).await
+    serve_adapter(
+        kind,
+        port,
+        name,
+        register_with,
+        pi_executable,
+        pi_provider,
+        pi_model,
+    )
+    .await
 }
 
 async fn serve_adapter(
@@ -67,6 +88,7 @@ async fn serve_adapter(
     port: u16,
     name: Option<String>,
     register_with: Option<String>,
+    pi_executable: Option<PathBuf>,
     pi_provider: Option<String>,
     pi_model: Option<String>,
 ) -> Result<()> {
@@ -81,11 +103,17 @@ async fn serve_adapter(
             "codex-cli",
             "OpenAI Codex CLI exposed as an A2A peer (codex)",
         ),
-        "pi" => (
-            crate::a2a::adapters::PiAdapter::new(pi_provider, pi_model).inner,
-            "pi-agent",
-            "pi coding agent exposed as an A2A peer (pi -p, MCP-free leaf)",
-        ),
+        "pi" => {
+            let adapter =
+                crate::a2a::adapters::PiAdapter::new(pi_executable, pi_provider, pi_model)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+            (
+                adapter.inner,
+                "pi-agent",
+                "Pi coding agent exposed as a fingerprinted, MCP-free A2A leaf",
+            )
+        }
         other => {
             bail!("unknown adapter kind '{other}'; expected 'claude', 'codex', or 'pi'")
         }

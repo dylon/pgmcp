@@ -997,14 +997,25 @@ pub struct A2aConfig {
     /// path is unchanged.
     #[serde(default)]
     pub protocol_interpreter: bool,
-    /// When true, the daemon auto-spawns in-process claude + codex A2A leaf
-    /// adapters at startup (ports 3201 / 3202) and self-registers them, so the
+    /// When true, the daemon auto-spawns in-process Claude, Codex, and Pi A2A leaf
+    /// adapters at startup (ports 3201 / 3202 / 3203) and self-registers them, so the
     /// peer registry is non-empty and `a2a_pattern_*` /
     /// `a2a_find_agents_by_specialty` resolve out of the box. The leaf children
     /// run with pgmcp's MCP disabled (see the adapter commands), so they cannot
     /// re-enter the pattern tools. Default off (stock install stays inert).
     #[serde(default)]
     pub autostart_adapters: bool,
+    /// Absolute Pi coding-agent binary used by the autostarted Pi A2A leaf.
+    /// The adapter fingerprints its CLI before binding, preventing an unrelated
+    /// executable named `pi` from being invoked.
+    #[serde(default)]
+    pub pi_executable: Option<PathBuf>,
+    /// Optional provider pin for the autostarted Pi leaf.
+    #[serde(default)]
+    pub pi_provider: Option<String>,
+    /// Optional model pin for the autostarted Pi leaf.
+    #[serde(default)]
+    pub pi_model: Option<String>,
     /// Phase-4 (ADR-009 §4.6): surface a proactive "⚠ a dependency you rely on is
     /// being edited (dirty) by <agent>" warning into the dependent's
     /// `session_observe` `additional_context`, for dependencies that are dirty,
@@ -4876,6 +4887,15 @@ impl Config {
     pub fn codex_dir() -> Option<PathBuf> {
         dirs::home_dir()
             .map(|h| h.join(".codex"))
+            .filter(|p| p.is_dir())
+    }
+
+    /// Return the `~/.pi/agent/` directory if it exists. Pi keeps credentials,
+    /// MCP configuration, package caches, and session data together, so the
+    /// scanner applies a conservative allow-list beneath this root.
+    pub fn pi_dir() -> Option<PathBuf> {
+        dirs::home_dir()
+            .map(|h| h.join(".pi").join("agent"))
             .filter(|p| p.is_dir())
     }
 

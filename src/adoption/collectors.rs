@@ -11,11 +11,18 @@ use crate::adoption::report::{
 /// `"unknown"`, and smoke/test harnesses use `"smoke"`/`"test"`. Restricting to
 /// this allowlist keeps the plan's own `cargo run -- tool` verification steps
 /// (which log `cli` rows) from contaminating the measurement.
-pub const REAL_CLIENTS: [&str; 3] = ["claude-code", "codex-mcp-client", "claude-cli"];
+pub const REAL_CLIENTS: [&str; 6] = [
+    "claude-code",
+    "codex-mcp-client",
+    "claude-cli",
+    "pi-mcp-pgmcp",
+    "pi-agent",
+    "pi",
+];
 
 /// Explanatory note attached to every report (documents the known caveats
 /// rather than silently presenting partial signals as complete).
-const NOTE: &str = "Restricted to real clients (claude-code, codex-mcp-client, claude-cli); \
+const NOTE: &str = "Restricted to real clients (claude-code, codex-mcp-client, claude-cli, pi-mcp-pgmcp, pi-agent, pi); \
 pgmcp's own CLI self-calls (client_name='cli'), 'unknown', and smoke/test rows are excluded. \
 Per-session counts only populate for calls recorded after the mcp_session_id telemetry fix \
 (the column was historically empty), so session rates ramp from zero while call counts are \

@@ -317,6 +317,37 @@ fn builtin_profiles() -> Vec<ClientProfile> {
             tool_surface: ToolSurface::Learned,
             mandatory_core: Vec::new(),
         },
+        // Pi deserves the same first-class protocol surface as Claude and
+        // Codex. Its MCP extension snapshots tools/list metadata at startup,
+        // so all tools must be directly visible rather than only dynamically
+        // reachable through call_tool.
+        ClientProfile {
+            name: "pi".into(),
+            output_format: OutputFormat::CompactJson,
+            default_brief: true,
+            include_provenance: false,
+            description_overrides: HashMap::new(),
+            tool_surface: ToolSurface::All,
+            mandatory_core: Vec::new(),
+        },
+        ClientProfile {
+            name: "pi-agent".into(),
+            output_format: OutputFormat::CompactJson,
+            default_brief: true,
+            include_provenance: false,
+            description_overrides: HashMap::new(),
+            tool_surface: ToolSurface::All,
+            mandatory_core: Vec::new(),
+        },
+        ClientProfile {
+            name: "pi-mcp-pgmcp".into(),
+            output_format: OutputFormat::CompactJson,
+            default_brief: true,
+            include_provenance: false,
+            description_overrides: HashMap::new(),
+            tool_surface: ToolSurface::All,
+            mandatory_core: Vec::new(),
+        },
         // Unknown clients fall back to `generic`: a lean, self-expanding surface.
         ClientProfile {
             name: "generic".into(),
@@ -440,6 +471,12 @@ mod tests {
         assert!(p.default_brief);
         assert!(!p.include_provenance);
         assert_eq!(p.output_format, OutputFormat::CompactJson);
+
+        for name in ["pi", "pi-agent", "pi-mcp-pgmcp"] {
+            let p = reg.for_client(name);
+            assert_eq!(p.output_format, OutputFormat::CompactJson);
+            assert_eq!(p.tool_surface, ToolSurface::All);
+        }
     }
 
     #[test]
@@ -508,6 +545,12 @@ mod tests {
         assert_eq!(
             reg.for_client("codex-mcp-client").tool_surface,
             ToolSurface::Learned
+        );
+        assert_eq!(reg.for_client("pi").tool_surface, ToolSurface::All);
+        assert_eq!(reg.for_client("pi-agent").tool_surface, ToolSurface::All);
+        assert_eq!(
+            reg.for_client("pi-mcp-pgmcp").tool_surface,
+            ToolSurface::All
         );
         assert_eq!(
             reg.for_client("some-unknown-client").tool_surface,

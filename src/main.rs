@@ -71,6 +71,7 @@ mod realtime;
 mod render;
 mod reranker;
 mod rmas;
+mod scheduler;
 mod sessions;
 mod shutdown;
 mod stats;
@@ -250,6 +251,9 @@ enum Commands {
         /// For `--kind pi`: the models.json provider to pin the leaf to (e.g. sparky-deepseek).
         #[arg(long)]
         pi_provider: Option<String>,
+        /// For `--kind pi`: absolute Pi coding-agent executable path. The binary is fingerprinted before use.
+        #[arg(long)]
+        pi_executable: Option<PathBuf>,
         /// For `--kind pi`: the model id to pin the leaf to (e.g. deepseek-v4-flash).
         #[arg(long)]
         pi_model: Option<String>,
@@ -467,9 +471,21 @@ async fn async_main() -> anyhow::Result<()> {
             port,
             name,
             register_with,
+            pi_executable,
             pi_provider,
             pi_model,
-        } => cli::a2a_adapter::run(kind, port, name, register_with, pi_provider, pi_model).await,
+        } => {
+            cli::a2a_adapter::run(
+                kind,
+                port,
+                name,
+                register_with,
+                pi_executable,
+                pi_provider,
+                pi_model,
+            )
+            .await
+        }
         Commands::Status { model, json } => cli::status::run(cfg, model, json).await,
         Commands::TrainLink {
             pairs,

@@ -50,7 +50,7 @@
 //!    The MCP wire handler derives the caller from the `initialize`-handshake
 //!    `clientInfo.name` (via `extract_caller`, lowercased) — NOT from the request
 //!    payload — and hands it to the tool body, which maps it through
-//!    [`caller_role`]. A *known black-box* identity (`claude` / `codex`, the
+//!    [`caller_role`]. A *known black-box* identity (Claude / Codex / Pi, the
 //!    [`black_box_roles`] registry) becomes that black-box role and is refused on
 //!    the latent edge. An **unidentified** caller — an empty / `"unknown"` name
 //!    (the peer has not completed `initialize`) or the `"cli"` dispatch path,
@@ -112,7 +112,10 @@ const REPL_OFFERER: &str = "O";
 /// never match the lowercased transport identity, so the gate would silently
 /// fail *open*. Keep this set lowercase, and pass the caller in the same casing.
 pub fn black_box_roles() -> BTreeSet<Role> {
-    ["claude", "codex"].iter().map(|r| Role::new(*r)).collect()
+    ["claude", "codex", "pi", "pi-agent", "pi-mcp-pgmcp"]
+        .iter()
+        .map(|r| Role::new(*r))
+        .collect()
 }
 
 /// Map a host-extracted **transport identity** (the lowercased MCP
@@ -514,7 +517,11 @@ mod tests {
         // "Claude"/"Codex", which never matched the lowercased wire identity).
         let set = black_box_roles();
         assert!(
-            set.contains(&Role::new("claude")) && set.contains(&Role::new("codex")),
+            set.contains(&Role::new("claude"))
+                && set.contains(&Role::new("codex"))
+                && set.contains(&Role::new("pi"))
+                && set.contains(&Role::new("pi-agent"))
+                && set.contains(&Role::new("pi-mcp-pgmcp")),
             "black_box_roles() must contain the lowercased canonical agent identities"
         );
         for r in &set {
