@@ -77,6 +77,7 @@ pub mod realtime;
 pub mod render;
 pub mod reranker;
 pub mod rmas;
+pub mod scheduler;
 pub mod sessions;
 pub mod shutdown;
 pub mod stats;
