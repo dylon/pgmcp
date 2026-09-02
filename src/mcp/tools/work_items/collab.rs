@@ -61,7 +61,7 @@ pub async fn tool_work_item_claim(
     let agent = required_agent_id(&params.agent_id)?;
     let id = id_of_public(pool, &params.public_id).await?;
     let lease = params.lease_secs.unwrap_or(300);
-    match queries::claim_work_item(pool, id, agent, lease)
+    match queries::claim_work_item(pool, id, agent, lease, params.scheduler_revision_id)
         .await
         .map_err(map_db_err)?
     {
@@ -84,7 +84,7 @@ pub async fn tool_work_item_claim(
             json_result(&json!({
                 "claimed": false,
                 "owner": owner,
-                "note": "not claimable now (owned by another agent, blocked by a dependency, or terminal)",
+                "note": "not claimable now (owned, blocked, terminal, decomposable, out of scope, not first in the schedule, or scheduler revision stale)",
             }))
         }
     }
@@ -104,7 +104,7 @@ pub async fn tool_work_item_claim_next(
         None => None,
     };
     let lease = params.lease_secs.unwrap_or(300);
-    match queries::claim_next_work_item(pool, agent, plan_id, lease)
+    match queries::claim_next_work_item(pool, agent, plan_id, lease, params.scheduler_revision_id)
         .await
         .map_err(map_db_err)?
     {
@@ -118,7 +118,7 @@ pub async fn tool_work_item_claim_next(
         }
         None => json_result(&json!({
             "claimed": false,
-            "note": "no unclaimed, unblocked, ready/pending item available in scope",
+            "note": "no authorized unclaimed, unblocked, ready/pending item available; epic work requires a fresh scheduler revision",
         })),
     }
 }

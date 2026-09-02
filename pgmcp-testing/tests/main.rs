@@ -87,6 +87,8 @@ mod hybrid_search_three_leg;
 mod index_freshness_integration;
 mod indexer_pipeline_e2e;
 mod insert_chunks_batch;
+mod kanban_scheduler_properties;
+mod kanban_scheduler_smoke;
 mod libcpg_adapter;
 mod lsp_query_lifecycle;
 mod manifest_index;

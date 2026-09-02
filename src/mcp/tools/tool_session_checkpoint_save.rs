@@ -269,7 +269,7 @@ pub async fn tool_session_checkpoint_save(
             .await
             .map_err(|e| McpError::internal_error(format!("work-item lookup failed: {e}"), None))?
     {
-        let claimed = crate::db::queries::claim_work_item(pool, item.id, agent, lease_secs)
+        let claimed = crate::db::queries::claim_work_item(pool, item.id, agent, lease_secs, None)
             .await
             .map_err(|e| McpError::internal_error(format!("lease (re)claim failed: {e}"), None))?;
         if let Some(r) = claimed {
