@@ -154,7 +154,7 @@ async fn create_work_items_table(pool: &PgPool) -> Result<(), sqlx::Error> {
             parametric_corpus   TEXT,
             parametric_expected INTEGER,
             priority            INTEGER NOT NULL DEFAULT 0,
-            weight              REAL NOT NULL DEFAULT 1.0,
+            weight              REAL NOT NULL DEFAULT 0.0,
             computed_score      DOUBLE PRECISION,
             claimed_percent     SMALLINT NOT NULL DEFAULT 0,
             origin              TEXT NOT NULL DEFAULT 'user_explicit',
@@ -171,7 +171,8 @@ async fn create_work_items_table(pool: &PgPool) -> Result<(), sqlx::Error> {
             CHECK (parent_id IS NULL OR parent_id <> id),
             CHECK (claimed_percent BETWEEN 0 AND 100),
             CHECK (priority BETWEEN 0 AND 100),
-            CHECK (weight > 0.0)
+            CHECK (weight IN (0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 21.0,
+                              34.0, 55.0, 89.0))
         )",
     )
     .execute(pool)

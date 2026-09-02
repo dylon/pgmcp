@@ -17,6 +17,10 @@ pub enum WorkItemKind {
     Goal,
     /// A large unit of work under a goal (decomposes into tasks).
     Epic,
+    /// A delivery boundary within an epic. Earlier milestones are scheduled
+    /// before later ones so a usable product slice can arrive sooner even
+    /// when that increases the completion time of the entire epic.
+    Milestone,
     /// A unit of work (decomposes into sub-tasks).
     Task,
     /// A child task at arbitrary depth.
@@ -62,6 +66,7 @@ impl WorkItemKind {
         Self::Plan,
         Self::Goal,
         Self::Epic,
+        Self::Milestone,
         Self::Task,
         Self::SubTask,
         Self::Todo,
@@ -81,6 +86,7 @@ impl WorkItemKind {
             Self::Plan => "plan",
             Self::Goal => "goal",
             Self::Epic => "epic",
+            Self::Milestone => "milestone",
             Self::Task => "task",
             Self::SubTask => "sub_task",
             Self::Todo => "todo",
@@ -128,6 +134,7 @@ mod tests {
             "plan",
             "goal",
             "epic",
+            "milestone",
             "task",
             "sub_task",
             "todo",
@@ -147,8 +154,8 @@ mod tests {
             got, expected,
             "WorkItemKind vocabulary drifted from pinned set"
         );
-        assert_eq!(WorkItemKind::ALL.len(), 15);
-        assert_eq!(got.len(), 15, "duplicate as_str() value in WorkItemKind");
+        assert_eq!(WorkItemKind::ALL.len(), 16);
+        assert_eq!(got.len(), 16, "duplicate as_str() value in WorkItemKind");
     }
 
     #[test]

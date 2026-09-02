@@ -36,3 +36,4 @@ pub mod status;
 pub mod transition;
 pub mod validate;
 pub mod views;
+pub mod weight;

@@ -104,6 +104,7 @@ mod v82_cpg_cache_builder_signature;
 mod v83_semantic_analysis;
 mod v84_durable_analysis_tasks;
 mod v85_reanalyze_oversized_sources;
+mod v86_kanban_scheduler;
 mod v8_csm_protocols;
 mod v9_quality_report_history;
 mod versioning;
@@ -3256,6 +3257,19 @@ pub async fn run_migrations(
         v85_reanalyze_oversized_sources::REANALYZE_OVERSIZED_SOURCES,
         v85_reanalyze_oversized_sources::REANALYZE_OVERSIZED_SOURCES_NAME,
         || v85_reanalyze_oversized_sources::apply(pool),
+    )
+    .await?;
+
+    // v86 — formally specified Kanban planning and scheduling primitives:
+    // Fibonacci estimates (0 = explicitly unweighted), milestones,
+    // decomposition/scope governance, effort observations, and immutable
+    // scheduler revisions. PostgreSQL is the source of truth; projections may
+    // be cached by a future release without weakening this consistency model.
+    apply_step(
+        pool,
+        v86_kanban_scheduler::KANBAN_SCHEDULER,
+        v86_kanban_scheduler::KANBAN_SCHEDULER_NAME,
+        || v86_kanban_scheduler::apply(pool),
     )
     .await?;
 
