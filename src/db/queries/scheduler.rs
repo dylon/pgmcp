@@ -9,6 +9,38 @@ use sqlx::PgPool;
 use super::{WorkItemRow, fetch_constraint_edges, get_work_item_subtree};
 use crate::scheduler::{SchedulableTask, SchedulePlan};
 
+/// Resolve the milestone that governs an item, including an assignment made
+/// by an ancestor outside a subsequently filtered subtree. The nearest direct
+/// assignment wins; a milestone ancestor assigns itself to its descendants.
+pub async fn nearest_effective_milestone_id(
+    pool: &PgPool,
+    item_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE lineage AS (
+           SELECT id, parent_id, kind, milestone_id, 0 AS depth,
+                  ARRAY[id] AS path
+           FROM work_items WHERE id = $1
+           UNION ALL
+           SELECT parent.id, parent.parent_id, parent.kind,
+                  parent.milestone_id, child.depth + 1,
+                  child.path || parent.id
+           FROM work_items parent
+           JOIN lineage child ON parent.id = child.parent_id
+           WHERE NOT parent.id = ANY(child.path)
+             AND cardinality(child.path) < 100000
+         )
+         SELECT CASE WHEN kind = 'milestone' THEN id ELSE milestone_id END
+         FROM lineage
+         WHERE kind = 'milestone' OR milestone_id IS NOT NULL
+         ORDER BY depth
+         LIMIT 1",
+    )
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ScheduleProjection {
     pub epic: WorkItemRow,

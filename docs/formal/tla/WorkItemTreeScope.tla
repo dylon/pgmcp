@@ -1,6 +1,6 @@
 ----------------------------- MODULE WorkItemTreeScope -----------------------------
 (***************************************************************************)
-(* `work_item_tree` bounded subtree model.                                 *)
+(* `work_item_tree` / `work_item_tree_render` bounded subtree model.       *)
 (*                                                                         *)
 (* The tool resolves a trimmed public id, then runs a recursive read query  *)
 (* with an effective row cap. The SQL tracks the visited id path so a       *)
@@ -11,16 +11,18 @@ EXTENDS Integers, FiniteSets
 
 InputKinds == {"valid", "blank", "missing"}
 Graphs == {"acyclic", "cycle"}
+FilterKinds == {"none", "task-root"}
 Outcomes == {"ok", "rejected"}
 Rows == {"none", "root", "high", "low", "cycle-child"}
 
 Requests ==
-    { [id |-> 1, input |-> "valid", graph |-> "acyclic", max_rows |-> 2],
-      [id |-> 2, input |-> "valid", graph |-> "acyclic", max_rows |-> 0],
-      [id |-> 3, input |-> "valid", graph |-> "acyclic", max_rows |-> 200000],
-      [id |-> 4, input |-> "valid", graph |-> "cycle", max_rows |-> 10],
-      [id |-> 5, input |-> "blank", graph |-> "acyclic", max_rows |-> 10],
-      [id |-> 6, input |-> "missing", graph |-> "acyclic", max_rows |-> 10] }
+    { [id |-> 1, input |-> "valid", graph |-> "acyclic", filter |-> "none", max_rows |-> 2],
+      [id |-> 2, input |-> "valid", graph |-> "acyclic", filter |-> "none", max_rows |-> 0],
+      [id |-> 3, input |-> "valid", graph |-> "acyclic", filter |-> "none", max_rows |-> 200000],
+      [id |-> 4, input |-> "valid", graph |-> "cycle", filter |-> "none", max_rows |-> 10],
+      [id |-> 5, input |-> "blank", graph |-> "acyclic", filter |-> "none", max_rows |-> 10],
+      [id |-> 6, input |-> "missing", graph |-> "acyclic", filter |-> "none", max_rows |-> 10],
+      [id |-> 7, input |-> "valid", graph |-> "acyclic", filter |-> "task-root", max_rows |-> 10] }
 
 RequestIds == {r.id : r \in Requests}
 
@@ -39,6 +41,7 @@ CycleCount(r) ==
 
 RowCountFor(r) ==
     IF ~ValidRoot(r) THEN 0
+    ELSE IF r.filter = "task-root" THEN 1
     ELSE IF r.graph = "cycle" THEN CycleCount(r)
     ELSE AcyclicCount(r)
 
@@ -64,6 +67,8 @@ ResponseFor(r) ==
       third_row |-> ThirdRowFor(r),
       contains_duplicate |-> FALSE,
       cycle_suppressed |-> r.graph = "cycle" /\ ValidRoot(r),
+      epic_context_retained |-> ValidRoot(r) /\ r.filter = "task-root",
+      milestone_context_retained |-> ValidRoot(r) /\ r.filter = "task-root",
       stats_query_incremented |-> ValidRoot(r),
       wrote_db |-> FALSE,
       lock_held |-> FALSE ]
@@ -82,6 +87,8 @@ ResponseRecord ==
       third_row: Rows,
       contains_duplicate: BOOLEAN,
       cycle_suppressed: BOOLEAN,
+      epic_context_retained: BOOLEAN,
+      milestone_context_retained: BOOLEAN,
       stats_query_incremented: BOOLEAN,
       wrote_db: BOOLEAN,
       lock_held: BOOLEAN ]
@@ -128,6 +135,11 @@ CycleSuppressedFinite ==
 NoDuplicateRows ==
     ~response.contains_duplicate
 
+FilteredRootPreservesAssociations ==
+    ValidRoot(req) /\ req.filter = "task-root" =>
+        /\ response.epic_context_retained
+        /\ response.milestone_context_retained
+
 ReadOnlyNoLock ==
     /\ ~response.wrote_db
     /\ ~response.lock_held
@@ -145,6 +157,7 @@ THEOREM SpecImpliesInvariants ==
         DepthPriorityOrdering /\
         CycleSuppressedFinite /\
         NoDuplicateRows /\
+        FilteredRootPreservesAssociations /\
         ReadOnlyNoLock /\
         StatsIncrementOnlyOnSuccessfulTreeRead)
 

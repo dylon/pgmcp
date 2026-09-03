@@ -162,6 +162,25 @@ Proof.
   rewrite Hfirst in Hsecond. injection Hsecond. auto.
 Qed.
 
+Record tree_association : Type := {
+  association_epic : option nat;
+  association_milestone : option nat
+}.
+
+(** Selecting a task as a rendered subtree root changes visibility only.
+    Epic and milestone provenance are intrinsic association metadata and must
+    therefore be copied from the source row even when their display nodes are
+    outside the selected subtree. *)
+Definition filter_to_task_root (source : tree_association) : tree_association :=
+  {| association_epic := association_epic source;
+     association_milestone := association_milestone source |}.
+
+Theorem filtered_subtree_preserves_associations :
+  forall source,
+    association_epic (filter_to_task_root source) = association_epic source /\
+    association_milestone (filter_to_task_root source) = association_milestone source.
+Proof. intros source; split; reflexivity. Qed.
+
 Print Assumptions implementation_requires_properties.
 Print Assumptions heavy_leaf_requires_exception.
 Print Assumptions completed_decomposition_was_creator_authorized.
@@ -171,3 +190,4 @@ Print Assumptions certified_choice_has_no_better_candidate.
 Print Assumptions scalar_claim_enforces_wip_one.
 Print Assumptions required_completion_has_primary_commit.
 Print Assumptions primary_commit_has_one_owner.
+Print Assumptions filtered_subtree_preserves_associations.

@@ -401,6 +401,22 @@ async fn scheduler_orders_milestones_and_enforces_governance() {
         "milestone filtering includes descendant leaves that inherit the milestone"
     );
 
+    let task_root_tree = server
+        .call_tool_cli(
+            "work_item_tree_render",
+            json!({"root_public_id": epic, "task_public_id": first}),
+        )
+        .await
+        .expect("render task-filtered subtree");
+    let task_root_tree: Value =
+        serde_json::from_str(&text_of(&task_root_tree)).expect("task-root tree json");
+    assert_eq!(task_root_tree["count"].as_u64(), Some(1));
+    assert_eq!(task_root_tree["nodes"][0]["epic_id"], epic);
+    assert_eq!(
+        task_root_tree["nodes"][0]["milestone"]["public_id"], m0,
+        "task-root filtering preserves an inherited milestone even when its assigning ancestor is outside the visible subtree"
+    );
+
     sqlx::query("UPDATE work_items SET status = 'claimed_done' WHERE public_id = $1")
         .bind(&m0)
         .execute(&pool)

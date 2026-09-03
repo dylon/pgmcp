@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::context::SystemContext;
 use crate::db::queries::{
     NewWorkItem, get_work_item, get_work_item_by_public_id, insert_work_item_in_tx,
-    load_schedule_projection, persist_schedule_revision,
+    load_schedule_projection, nearest_effective_milestone_id, persist_schedule_revision,
 };
 use crate::mcp::server::{
     SchedulerPlanParams, SchedulerRevisionListParams, ScopeChangeProposeParams,
@@ -465,6 +465,9 @@ pub async fn tool_work_item_tree_render(
             .map(|epic| epic.public_id),
         None => None,
     };
+    let root_effective_milestone_id = nearest_effective_milestone_id(pool, root.id)
+        .await
+        .map_err(map_db_err)?;
     let mut rows = crate::db::queries::get_work_item_subtree(
         pool,
         root.id,
@@ -526,8 +529,33 @@ pub async fn tool_work_item_tree_render(
             .or_else(|| {
                 row.parent_id
                     .and_then(|parent| effective_milestone_by_id.get(&parent).copied().flatten())
+            })
+            .or_else(|| {
+                (row.id == root.id)
+                    .then_some(root_effective_milestone_id)
+                    .flatten()
             });
         effective_milestone_by_id.insert(row.id, effective_milestone);
+    }
+    // A task-root projection may refer to a milestone outside the visible
+    // subtree. Preserve that association as context without adding the
+    // milestone itself to the rendered nodes.
+    let mut milestones_by_id: HashMap<i64, crate::db::queries::WorkItemRow> = all_by_id
+        .values()
+        .filter(|row| row.kind == "milestone")
+        .cloned()
+        .map(|row| (row.id, row))
+        .collect();
+    let effective_milestone_ids: HashSet<i64> = effective_milestone_by_id
+        .values()
+        .filter_map(|milestone| *milestone)
+        .collect();
+    for id in effective_milestone_ids {
+        if !milestones_by_id.contains_key(&id)
+            && let Some(milestone) = get_work_item(pool, id).await.map_err(map_db_err)?
+        {
+            milestones_by_id.insert(id, milestone);
+        }
     }
     let closed = [
         "claimed_done",
@@ -658,7 +686,7 @@ pub async fn tool_work_item_tree_render(
             .collect();
         let effective_milestone_id = effective_milestone_by_id.get(&row.id).copied().flatten();
         let milestone = effective_milestone_id
-            .and_then(|id| all_by_id.get(&id))
+            .and_then(|id| milestones_by_id.get(&id))
             .map(|item| json!({"id": item.id, "public_id": item.public_id, "title": item.title}));
         nodes.push(json!({
             "id": row.id,

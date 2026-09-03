@@ -10,6 +10,18 @@ use proptest::prelude::*;
 
 const FIBONACCI: [u8; 11] = [0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TreeAssociation {
+    epic: Option<u16>,
+    milestone: Option<u16>,
+}
+
+/// Reference projection for T06: filtering changes the visible node set, not
+/// provenance already attached to the selected task.
+fn filter_to_task_root(task_id: u16, association: TreeAssociation) -> (Vec<u16>, TreeAssociation) {
+    (vec![task_id], association)
+}
+
 fn valid_weight(value: u8) -> bool {
     FIBONACCI.contains(&value)
 }
@@ -726,6 +738,20 @@ proptest! {
         } else {
             prop_assert!(subject_epic.is_none() || subject_epic != milestone_epic);
         }
+    }
+
+    #[test]
+    fn task_root_filter_preserves_association_metadata(
+        task_id in any::<u16>(),
+        epic in prop::option::of(any::<u16>()),
+        milestone in prop::option::of(any::<u16>()),
+        unrelated_nodes in prop::collection::vec(any::<u16>(), 0..32),
+    ) {
+        let source = TreeAssociation { epic, milestone };
+        let (visible, rendered) = filter_to_task_root(task_id, source);
+        prop_assert_eq!(&visible, &vec![task_id]);
+        prop_assert_eq!(rendered, source);
+        prop_assert!(unrelated_nodes.iter().all(|id| *id == task_id || !visible.contains(id)));
     }
 }
 
