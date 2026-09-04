@@ -2497,6 +2497,7 @@ pub async fn claim_work_item(
     scheduler_revision_id: Option<i64>,
 ) -> Result<Option<WorkItemRow>, sqlx::Error> {
     let lease = lease_secs.clamp(10, 86_400) as f64;
+    let executable_statuses = crate::tracker::status::executable_sql_in_list();
     let mut tx = pool.begin().await?;
     if let Some(revision_id) = scheduler_revision_id {
         // Serialize the authorization check against every descendant mutation:
@@ -2523,7 +2524,7 @@ pub async fn claim_work_item(
             updated_at = NOW()
          WHERE w.id = $1
            AND (w.claimed_by IS NULL OR w.claimed_by = $2 OR w.lease_expires_at < NOW())
-           AND w.status IN ('pending','confirmed','ready','in_progress','blocked')
+           AND w.status IN ({executable_statuses})
            AND w.scope_state = 'approved'
            AND (w.weight <= 1.0 OR NULLIF(BTRIM(w.indivisible_reason), '') IS NOT NULL
                 OR EXISTS (SELECT 1 FROM work_items child WHERE child.parent_id = w.id))
@@ -2590,6 +2591,7 @@ pub async fn claim_next_work_item(
     scheduler_revision_id: Option<i64>,
 ) -> Result<Option<WorkItemRow>, sqlx::Error> {
     let lease = lease_secs.clamp(10, 86_400) as f64;
+    let executable_statuses = crate::tracker::status::executable_sql_in_list();
     let mut tx = pool.begin().await?;
     if let Some(revision_id) = scheduler_revision_id {
         sqlx::query_scalar::<_, i64>(
@@ -2610,8 +2612,8 @@ pub async fn claim_next_work_item(
             SELECT c.id FROM work_items c JOIN subtree s ON c.parent_id = s.id
          )
          SELECT w.id FROM work_items w
-         WHERE w.claimed_by IS NULL
-           AND w.status IN ('pending','confirmed','ready')
+         WHERE (w.claimed_by IS NULL OR w.lease_expires_at < NOW())
+           AND w.status IN ({executable_statuses})
            AND ($1::bigint IS NULL OR w.id IN (SELECT id FROM subtree))
            AND w.scope_state = 'approved'
            AND (w.weight <= 1.0 OR NULLIF(BTRIM(w.indivisible_reason), '') IS NOT NULL

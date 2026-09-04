@@ -90,8 +90,9 @@ pub async fn tool_work_item_claim(
     }
 }
 
-/// `work_item_claim_next` — claim the top unclaimed, unblocked, ready item
-/// (optionally within a plan subtree). SKIP LOCKED → disjoint fan-out.
+/// `work_item_claim_next` — claim the top available executable item, including
+/// resumable unclaimed/expired `in_progress` work (optionally within a plan
+/// subtree). SKIP LOCKED provides disjoint fan-out.
 pub async fn tool_work_item_claim_next(
     ctx: &SystemContext,
     params: WorkItemClaimNextParams,
@@ -118,7 +119,7 @@ pub async fn tool_work_item_claim_next(
         }
         None => json_result(&json!({
             "claimed": false,
-            "note": "no authorized unclaimed, unblocked, ready/pending item available; epic work requires a fresh scheduler revision",
+            "note": "no authorized available executable item; epic work requires a fresh scheduler revision",
         })),
     }
 }

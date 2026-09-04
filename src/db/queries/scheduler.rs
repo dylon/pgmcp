@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::{WorkItemOpError, WorkItemRow, allocate_board_position_in_tx, get_work_item_subtree};
 use crate::scheduler::{BlockedTask, PrerequisiteBlocker, SchedulableTask, SchedulePlan};
+use crate::tracker::status::WorkItemStatus;
 
 /// Resolve the milestone that governs an item, including an assignment made
 /// by an ancestor outside a subsequently filtered subtree. The nearest direct
@@ -198,6 +199,8 @@ pub async fn load_schedule_projection(
     .await?;
     let mut issues = Vec::new();
     let mut tasks = Vec::new();
+    let mut blocked_tasks = Vec::new();
+    let projection_time = chrono::Utc::now();
     for row in &rows {
         if row.id == epic.id
             || parents_with_children.contains(&row.id)
@@ -213,12 +216,56 @@ pub async fn load_schedule_projection(
             ));
             continue;
         }
+        let status = WorkItemStatus::parse(&row.status);
+        if status.is_none_or(|status| !status.is_executable()) {
+            if matches!(
+                status,
+                Some(WorkItemStatus::Blocked | WorkItemStatus::Triage)
+            ) {
+                let reason = if status == Some(WorkItemStatus::Blocked) {
+                    "status_blocked"
+                } else {
+                    "triage_confirmation_required"
+                };
+                blocked_tasks.push(BlockedTask {
+                    public_id: row.public_id.clone(),
+                    title: row.title.clone(),
+                    reason: reason.to_string(),
+                    blockers: Vec::new(),
+                });
+                issues.push(format!(
+                    "{} is unavailable because lifecycle status '{}' is not executable",
+                    row.public_id, row.status
+                ));
+            }
+            continue;
+        }
         let weight = row.weight as u8;
         if weight > 1 && row.indivisible_reason.as_deref().is_none_or(str::is_empty) {
             issues.push(format!(
                 "{} is a weight-{weight} leaf and must be decomposed by {} before it can be scheduled",
                 row.public_id,
                 row.created_by.as_deref().unwrap_or("its creating agent")
+            ));
+            continue;
+        }
+        let owner_available = row.claimed_by.as_deref().is_none_or(|owner| {
+            Some(owner) == agent_id
+                || row
+                    .lease_expires_at
+                    .is_some_and(|expires| expires < projection_time)
+        });
+        if !owner_available {
+            blocked_tasks.push(BlockedTask {
+                public_id: row.public_id.clone(),
+                title: row.title.clone(),
+                reason: "active_claim".to_string(),
+                blockers: Vec::new(),
+            });
+            issues.push(format!(
+                "{} is unavailable while its lease is held by {}",
+                row.public_id,
+                row.claimed_by.as_deref().unwrap_or("another agent")
             ));
             continue;
         }
@@ -323,12 +370,12 @@ pub async fn load_schedule_projection(
         task.dependencies.sort_unstable();
         task.dependencies.dedup();
     }
-    let mut blocked_tasks = Vec::new();
     tasks.retain(|task| {
         if let Some(task_blockers) = blockers.remove(&task.id) {
             blocked_tasks.push(BlockedTask {
                 public_id: task.public_id.clone(),
                 title: task.title.clone(),
+                reason: "unresolved_prerequisite".to_string(),
                 blockers: task_blockers,
             });
             false

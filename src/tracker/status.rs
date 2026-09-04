@@ -62,6 +62,18 @@ impl WorkItemStatus {
         Self::Cancelled,
     ];
 
+    /// Lifecycle states that may appear in an executable scheduler order.
+    ///
+    /// `InProgress` is included because an incumbent may renew its lease and
+    /// an unclaimed/expired item may be resumed. Ownership, dependency, scope,
+    /// decomposition, and revision freshness remain independent claim guards.
+    pub const EXECUTABLE: &'static [WorkItemStatus] = &[
+        Self::Pending,
+        Self::Confirmed,
+        Self::Ready,
+        Self::InProgress,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
@@ -93,12 +105,22 @@ impl WorkItemStatus {
     pub fn is_excluded_from_rollup(self) -> bool {
         matches!(self, Self::Deferred | Self::Cancelled)
     }
+
+    /// Whether this lifecycle state permits execution or resumption.
+    pub fn is_executable(self) -> bool {
+        Self::EXECUTABLE.contains(&self)
+    }
 }
 
 /// SQL `IN (...)` value list built from [`WorkItemStatus::ALL`] — the single
 /// source of truth shared with the `work_items_status_check` constraint.
 pub fn sql_in_list() -> String {
     join_quoted(WorkItemStatus::ALL.iter().map(|s| s.as_str()))
+}
+
+/// SQL `IN (...)` value list for [`WorkItemStatus::EXECUTABLE`].
+pub fn executable_sql_in_list() -> String {
+    join_quoted(WorkItemStatus::EXECUTABLE.iter().map(|s| s.as_str()))
 }
 
 #[cfg(test)]
@@ -146,5 +168,23 @@ mod tests {
         for s in WorkItemStatus::ALL {
             assert_eq!(s.is_verified(), *s == WorkItemStatus::Verified);
         }
+    }
+
+    #[test]
+    fn executable_status_vocabulary_is_pinned() {
+        let got = WorkItemStatus::ALL
+            .iter()
+            .copied()
+            .filter(|status| status.is_executable())
+            .map(WorkItemStatus::as_str)
+            .collect::<HashSet<_>>();
+        let expected = ["pending", "confirmed", "ready", "in_progress"]
+            .into_iter()
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(
+            executable_sql_in_list(),
+            "'pending','confirmed','ready','in_progress'"
+        );
     }
 }

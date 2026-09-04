@@ -700,6 +700,235 @@ async fn scheduler_orders_milestones_and_enforces_governance() {
 }
 
 #[tokio::test]
+async fn scheduler_claim_frontier_skips_unavailable_heads_atomically() {
+    let db = require_test_db!();
+    let pool = db.pool().clone();
+    let server = std::sync::Arc::new(server_with_pool(pool.clone()));
+    let epic = unique("claim-frontier-epic");
+    let blocked = unique("claim-frontier-blocked");
+    let triage = unique("claim-frontier-triage");
+    let dependency_blocked = unique("claim-frontier-dependency-blocked");
+    let pending = unique("claim-frontier-pending");
+    let confirmed = unique("claim-frontier-confirmed");
+    let ready = unique("claim-frontier-ready");
+    let verifying = unique("claim-frontier-verifying");
+
+    create(&server, "epic", "Claim frontier", &epic, None, 100, 0).await;
+    for (kind, title, public_id, priority) in [
+        ("task", "Explicitly blocked", blocked.as_str(), 100),
+        ("bug", "Awaiting triage", triage.as_str(), 95),
+        (
+            "task",
+            "Dependency blocked",
+            dependency_blocked.as_str(),
+            90,
+        ),
+        ("task", "Pending executable", pending.as_str(), 80),
+        ("bug", "Confirmed executable", confirmed.as_str(), 70),
+        ("task", "Ready executable", ready.as_str(), 60),
+        ("task", "Verification underway", verifying.as_str(), 50),
+    ] {
+        create(&server, kind, title, public_id, Some(&epic), priority, 1).await;
+    }
+    for (public_id, status) in [
+        (&blocked, "blocked"),
+        (&triage, "triage"),
+        (&confirmed, "confirmed"),
+        (&ready, "ready"),
+        (&verifying, "verifying"),
+    ] {
+        sqlx::query("UPDATE work_items SET status = $2 WHERE public_id = $1")
+            .bind(public_id)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .expect("seed lifecycle state");
+    }
+    server
+        .call_tool_cli(
+            "work_item_link",
+            json!({
+                "from_public_id": dependency_blocked,
+                "to_public_id": blocked,
+                "relation_type": "depends_on",
+                "satisfaction_gate": "verified",
+                "created_by": "claim-frontier-test",
+            }),
+        )
+        .await
+        .expect("link unresolved dependency");
+
+    let plan = server
+        .call_tool_cli(
+            "scheduler_plan",
+            json!({
+                "epic_public_id": epic,
+                "agent_id": "claim-frontier-planner",
+                "persist": true,
+                "reason": "mixed frontier regression",
+            }),
+        )
+        .await
+        .expect("plan mixed frontier");
+    let plan: Value = serde_json::from_str(&text_of(&plan)).expect("frontier plan json");
+    let order = plan["plan"]["order"]
+        .as_array()
+        .expect("executable order")
+        .iter()
+        .map(|task| task["public_id"].as_str().expect("scheduled id"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        order,
+        vec![pending.as_str(), confirmed.as_str(), ready.as_str()],
+        "only executable statuses belong to the optimizer order"
+    );
+    let unavailable = plan["plan"]["blocked_tasks"]
+        .as_array()
+        .expect("structured unavailable work")
+        .iter()
+        .map(|task| task["public_id"].as_str().expect("blocked id"))
+        .collect::<std::collections::HashSet<_>>();
+    for expected in [&blocked, &triage, &dependency_blocked] {
+        assert!(
+            unavailable.contains(expected.as_str()),
+            "{} remains visible outside the executable order",
+            expected
+        );
+    }
+    assert!(
+        !order.contains(&verifying.as_str()),
+        "verification-stage work is neither claimable nor scheduled"
+    );
+
+    let revision = plan["revision_id"].as_i64().expect("persisted revision");
+    let claim = |server: std::sync::Arc<pgmcp::mcp::server::McpServer>, agent: &'static str| {
+        let epic = epic.clone();
+        async move {
+            server
+                .call_tool_cli(
+                    "work_item_claim_next",
+                    json!({
+                        "plan_public_id": epic,
+                        "agent_id": agent,
+                        "scheduler_revision_id": revision,
+                    }),
+                )
+                .await
+        }
+    };
+    let (left, right) = tokio::join!(
+        claim(server.clone(), "claim-frontier-a"),
+        claim(server.clone(), "claim-frontier-b")
+    );
+    let decode = |result: Result<rmcp::model::CallToolResult, rmcp::ErrorData>| {
+        let value: Value = serde_json::from_str(&text_of(&result.expect("claim call")))
+            .expect("claim response json");
+        (
+            value["claimed"].as_bool().unwrap_or(false),
+            value["item"]["public_id"].as_str().map(str::to_owned),
+        )
+    };
+    let left = decode(left);
+    let right = decode(right);
+    assert!(left.0 ^ right.0, "one fresh-revision claimant must win");
+    assert_eq!(
+        if left.0 { left.1 } else { right.1 },
+        Some(pending),
+        "the atomic winner consumes the first executable task"
+    );
+}
+
+#[tokio::test]
+async fn all_blocked_frontier_is_empty_until_replanned_after_unblock() {
+    let db = require_test_db!();
+    let pool = db.pool().clone();
+    let server = server_with_pool(pool.clone());
+    let epic = unique("empty-frontier-epic");
+    let leaf = unique("empty-frontier-leaf");
+    create(&server, "epic", "Empty frontier", &epic, None, 100, 0).await;
+    create(&server, "task", "Blocked leaf", &leaf, Some(&epic), 100, 1).await;
+    sqlx::query("UPDATE work_items SET status = 'blocked' WHERE public_id = $1")
+        .bind(&leaf)
+        .execute(&pool)
+        .await
+        .expect("seed explicit blocked state");
+
+    let blocked_plan = server
+        .call_tool_cli(
+            "scheduler_plan",
+            json!({"epic_public_id": epic, "persist": true}),
+        )
+        .await
+        .expect("plan all-blocked epic");
+    let blocked_plan: Value =
+        serde_json::from_str(&text_of(&blocked_plan)).expect("blocked plan json");
+    assert_eq!(
+        blocked_plan["plan"]["order"].as_array().map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(
+        blocked_plan["plan"]["blocked_tasks"][0]["public_id"].as_str(),
+        Some(leaf.as_str())
+    );
+    let blocked_claim = server
+        .call_tool_cli(
+            "work_item_claim_next",
+            json!({
+                "plan_public_id": epic,
+                "agent_id": "empty-frontier-agent",
+                "scheduler_revision_id": blocked_plan["revision_id"],
+            }),
+        )
+        .await
+        .expect("empty frontier returns structured refusal");
+    let blocked_claim: Value =
+        serde_json::from_str(&text_of(&blocked_claim)).expect("blocked claim json");
+    assert_eq!(blocked_claim["claimed"].as_bool(), Some(false));
+
+    server
+        .call_tool_cli(
+            "work_item_set_status",
+            json!({
+                "public_id": leaf,
+                "status": "ready",
+                "reason": "blocker cleared",
+            }),
+        )
+        .await
+        .expect("unblock leaf");
+    let ready_plan = server
+        .call_tool_cli(
+            "scheduler_plan",
+            json!({"epic_public_id": epic, "persist": true}),
+        )
+        .await
+        .expect("replan after unblock");
+    let ready_plan: Value = serde_json::from_str(&text_of(&ready_plan)).expect("ready plan json");
+    assert_eq!(
+        ready_plan["plan"]["order"][0]["public_id"].as_str(),
+        Some(leaf.as_str())
+    );
+    let ready_claim = server
+        .call_tool_cli(
+            "work_item_claim_next",
+            json!({
+                "plan_public_id": epic,
+                "agent_id": "empty-frontier-agent",
+                "scheduler_revision_id": ready_plan["revision_id"],
+            }),
+        )
+        .await
+        .expect("fresh replanned claim");
+    let ready_claim: Value =
+        serde_json::from_str(&text_of(&ready_claim)).expect("ready claim json");
+    assert_eq!(ready_claim["claimed"].as_bool(), Some(true));
+    assert_eq!(
+        ready_claim["item"]["public_id"].as_str(),
+        Some(leaf.as_str())
+    );
+}
+
+#[tokio::test]
 async fn governed_reorder_dependencies_portfolio_and_transfer_proposal() {
     let db = require_test_db!();
     let pool = db.pool().clone();

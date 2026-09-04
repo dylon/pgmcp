@@ -126,7 +126,9 @@ run_gate "Gate 9/9: boyscout — no open bugs anchored to changed files" \
 # rule.
 formal_rocq_dir="docs/formal/rocq"
 formal_tla_dir="docs/formal/tla"
+formal_smt_dir="docs/formal/smt"
 tlc_runner="./scripts/tlc-capped.sh"
+z3_runner="./scripts/z3-capped.sh"
 
 if command -v coqc >/dev/null 2>&1; then
     if [ -d "${formal_rocq_dir}" ]; then
@@ -154,6 +156,19 @@ if command -v tlc >/dev/null 2>&1; then
     fi
 else
     echo "=== Formal gate: SKIP: tlc not found on PATH (TLA+ specs not re-checked) ==="
+    echo
+fi
+
+if command -v z3 >/dev/null 2>&1; then
+    if [ -d "${formal_smt_dir}" ]; then
+        # shellcheck disable=SC2044
+        for model in $(find "${formal_smt_dir}" -maxdepth 1 -name '*.smt2' -print | sort); do
+            run_gate "Formal gate: capped z3 ${model}" \
+                "${z3_runner}" "${model}"
+        done
+    fi
+else
+    echo "=== Formal gate: SKIP: z3 not found on PATH (SMT proofs not re-checked) ==="
     echo
 fi
 

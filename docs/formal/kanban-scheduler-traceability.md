@@ -45,6 +45,9 @@ the large-DAG policy must report a lower bound and must not claim optimality.
 | F04 | A blocked incumbent is checkpointed and released before switching. | `BlockedWorkReleased`; `BlockedSwitchCheckpointed` | `blocked_switch_requires_checkpoint` | Checkpoint/block/release transaction |
 | F05 | Discretionary preemption requires benefit beyond p90 switch cost and uncertainty margin. | `sticky_without_material_benefit` | `preemption_requires_material_benefit` | Preemption policy |
 | F06 | The scheduler, never task creation alone, authorizes a new claim. | `ClaimDependency` guards | randomized sticky traces; stale/fresh revision PostgreSQL smoke | Scheduler claim chokepoint |
+| F08 | A revision authorizes only a candidate whose lifecycle status, dependency gates, scope, decomposition, and ownership permit execution. | `KanbanClaimFrontier!AuthorizedIsClaimable`; Rocq `authorized_candidate_sound`; SMT soundness query | Generated frontier-soundness property; mixed blocked-status/dependency PostgreSQL smoke | Projection eligibility and claim SQL predicates |
+| F09 | If a revision contains claimable work, its executable frontier has a deterministic first member; a blocked or triage head cannot starve later work. | `WorkConserving`, `AuthorizedIsFirstEligible`, and `LegacyBlockedHeadIsRejected`; Rocq `claimable_work_is_not_starved` and legacy counterexample; SMT conservation/minimum/mutant queries | Generated work-conservation and stable-filter properties; blocked-head PostgreSQL smoke | Stable projection filter before scheduler optimization |
+| F10 | A revision with no claimable work exposes an empty executable order rather than authorizing blocked work. | Rocq `empty_frontier_has_no_claimable_work`; SMT empty-frontier query | Generated all-ineligible property; all-blocked PostgreSQL smoke | Projection filter plus structured `blocked_tasks` |
 | F07 | Verifying a dependency may unblock but cannot complete its dependent. | `AutoUnblock` | Existing auto-unblock integration plus property trace | System transition arm |
 | R01 | Every relevant mutation increases the epic input version atomically. | Version transition obligations in `KanbanStickyFlow` | `schedule_input_version_is_monotone`; stale-revision PostgreSQL smoke | PostgreSQL mutation triggers |
 | R02 | New claims require schedule/input version equality. | Claim action guards; `NoStaleClaim` | `fresh_claim_requires_equal_versions`; stale/fresh claim smoke | Scheduler revision + epic-row lock transaction |
@@ -79,9 +82,12 @@ the large-DAG policy must report a lower bound and must not claim optimality.
 ```bash
 scripts/tlc-capped.sh docs/formal/tla/KanbanGovernance.tla
 scripts/tlc-capped.sh docs/formal/tla/KanbanStickyFlow.tla
+scripts/tlc-capped.sh docs/formal/tla/KanbanClaimFrontier.tla
 scripts/tlc-capped.sh docs/formal/tla/KanbanRestructuring.tla
 coqc docs/formal/rocq/KanbanScheduler.v
+coqc docs/formal/rocq/KanbanClaimFrontier.v
 coqc docs/formal/rocq/KanbanPlannerV2.v
+scripts/z3-capped.sh docs/formal/smt/KanbanClaimFrontier.smt2
 cargo test -p pgmcp-testing --test all kanban_scheduler_properties
 ```
 

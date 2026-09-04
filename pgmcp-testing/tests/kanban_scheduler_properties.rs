@@ -5,6 +5,7 @@
 //! adapt generated oracle inputs to production types and compare the results.
 
 use pgmcp::scheduler::{SchedulableTask, SchedulePolicy, StickyContext, schedule};
+use pgmcp::tracker::status::WorkItemStatus;
 use pgmcp::tracker::weight::FibonacciWeight;
 use proptest::prelude::*;
 
@@ -427,6 +428,10 @@ fn dag_strategy() -> impl Strategy<Value = Vec<Job>> {
     })
 }
 
+fn work_item_status_strategy() -> impl Strategy<Value = WorkItemStatus> {
+    prop::sample::select(WorkItemStatus::ALL.to_vec())
+}
+
 fn large_dag_strategy() -> impl Strategy<Value = Vec<Job>> {
     (10_usize..=18).prop_flat_map(|size| {
         prop::collection::vec((1_u8..=4, 0_u8..=20, 1_u8..=12), size).prop_map(move |fields| {
@@ -830,6 +835,64 @@ fn fresh_claim_requires_equal_versions() {
 }
 
 proptest! {
+    #[test]
+    fn executable_frontier_is_a_stable_sound_filter(
+        statuses in prop::collection::vec(work_item_status_strategy(), 0..128),
+    ) {
+        let actual = statuses
+            .iter()
+            .copied()
+            .filter(|status| status.is_executable())
+            .collect::<Vec<_>>();
+        let expected = statuses
+            .iter()
+            .copied()
+            .filter(|status| matches!(
+                status,
+                WorkItemStatus::Pending
+                    | WorkItemStatus::Confirmed
+                    | WorkItemStatus::Ready
+                    | WorkItemStatus::InProgress
+            ))
+            .collect::<Vec<_>>();
+
+        prop_assert_eq!(&actual, &expected);
+        prop_assert!(actual.iter().all(|status| status.is_executable()));
+        prop_assert_eq!(actual.first(), expected.first());
+    }
+
+    #[test]
+    fn ineligible_prefix_cannot_starve_executable_suffix(
+        prefix in prop::collection::vec(
+            prop::sample::select(vec![
+                WorkItemStatus::Blocked,
+                WorkItemStatus::Triage,
+                WorkItemStatus::ClaimedDone,
+                WorkItemStatus::Verifying,
+                WorkItemStatus::Verified,
+                WorkItemStatus::Rejected,
+                WorkItemStatus::Deferred,
+                WorkItemStatus::Cancelled,
+            ]),
+            0..128,
+        ),
+        first in prop::sample::select(vec![
+            WorkItemStatus::Pending,
+            WorkItemStatus::Confirmed,
+            WorkItemStatus::Ready,
+            WorkItemStatus::InProgress,
+        ]),
+        suffix in prop::collection::vec(work_item_status_strategy(), 0..128),
+    ) {
+        let order = prefix
+            .into_iter()
+            .chain(std::iter::once(first))
+            .chain(suffix)
+            .collect::<Vec<_>>();
+        let authorized = order.iter().copied().find(|status| status.is_executable());
+        prop_assert_eq!(authorized, Some(first));
+    }
+
     #[test]
     fn completion_rollup_is_bounded(complete in 0_u32..=100, total in 1_u32..=10_000) {
         let bounded_complete = complete.min(total);

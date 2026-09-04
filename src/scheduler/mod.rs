@@ -158,6 +158,8 @@ pub struct SchedulePlan {
 pub struct BlockedTask {
     pub public_id: String,
     pub title: String,
+    /// Stable machine-readable explanation for exclusion from `order`.
+    pub reason: String,
     pub blockers: Vec<PrerequisiteBlocker>,
 }
 
