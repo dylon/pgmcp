@@ -19,8 +19,8 @@ use crate::mcp::server::{
 };
 use crate::mcp::tools::sota_helpers::{json_result, pool_or_err};
 use crate::mcp::tools::work_items::{
-    check_user_token, ensure_milestone_in_same_epic, gen_public_id, id_of_public, map_db_err,
-    nearest_epic_id, nonblank,
+    ensure_milestone_in_same_epic, gen_public_id, id_of_public, map_db_err, nearest_epic_id,
+    nonblank, require_user_authorized,
 };
 use crate::scheduler::{SchedulePolicy, StickyContext, schedule};
 use crate::tracker::weight::FibonacciWeight;
@@ -390,7 +390,7 @@ pub async fn tool_scope_change_review(
     params: ScopeChangeReviewParams,
 ) -> Result<CallToolResult, McpError> {
     ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
-    check_user_token(ctx, &params.user_token)?;
+    require_user_authorized(params.user_authorized)?;
     let decision = params.decision.trim();
     if !matches!(decision, "approve" | "reject") {
         return Err(invalid("decision must be approve|reject"));

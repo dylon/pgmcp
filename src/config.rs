@@ -93,10 +93,9 @@ pub struct Config {
     /// enforcement). All read per-call via the live `ArcSwap<Config>`.
     #[serde(default)]
     pub experiments: ExperimentsConfig,
-    /// `[tracker]` — work-item / plan tracker config. `user_token` gates the
-    /// user-authority operations (`work_item_defer`/`work_item_reinstate`) so
-    /// an agent cannot self-defer (scope-cut): the user supplies the token; the
-    /// MCP agent path does not have it.
+    /// `[tracker]` — work-item / plan tracker config. `user_token` gates
+    /// machine-facing REST producer/control requests; conversational MCP
+    /// judgments use explicit agent attestation instead.
     #[serde(default)]
     pub tracker: TrackerConfig,
     /// `[ontology]` — the hierarchical-ontology subsystem (invariant mining, FCA
@@ -866,14 +865,15 @@ fn default_ontology_max_per_run() -> i64 {
     500
 }
 
-/// `[tracker]` configuration. Inert by default: with no `user_token`, the
-/// user-authority tools are disabled, and with no trusted approval clients an
-/// MCP connection cannot authorize cross-epic ownership transfers.
+/// `[tracker]` configuration. With no `user_token`, machine-facing tracker
+/// producer/control REST endpoints are disabled. With no trusted approval
+/// clients, an MCP connection cannot authorize cross-epic ownership transfers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TrackerConfig {
-    /// Shared secret authorizing `work_item_defer`/`work_item_reinstate`. Keep
-    /// it in the user's local config; do not reveal it to the agent. `None`
-    /// (default) disables those user-authority operations.
+    /// Shared request credential for machine-facing tracker producer/control
+    /// REST endpoints. This can exclude unauthenticated network callers, but is
+    /// not a security boundary against processes running as the same local user.
+    /// `None` (default) disables those REST operations.
     #[serde(default)]
     pub user_token: Option<String>,
     /// MCP clients allowed to carry authoritative form-elicitation approvals.
@@ -4844,11 +4844,11 @@ impl Config {
                 .map_err(|e| PgmcpError::file_io(&config_path, e))?;
             toml::from_str(&content)?
         };
-        // The tracker trust-boundary credential. Prefer an env var over the
-        // config file: a config file may be committed to git, and pgmcp INDEXES
-        // toml config files into the searchable `file_chunks` corpus, so a token
-        // written there is retrievable via grep / semantic_search. The env
-        // override keeps the secret off disk and wins over file config.
+        // Request credential for machine-facing tracker producer/control REST
+        // endpoints. Prefer an env var over the config file because pgmcp indexes
+        // TOML files; this avoids corpus disclosure, but does not isolate the
+        // credential from processes running as the same local user. The env
+        // override wins over file config.
         if let Ok(token) = std::env::var("PGMCP_TRACKER_USER_TOKEN")
             && !token.is_empty()
         {
@@ -5379,10 +5379,11 @@ mod tests {
     }
 
     #[test]
-    fn tracker_user_token_env_override_wins_and_is_off_by_default() {
-        // The PGMCP_TRACKER_USER_TOKEN override keeps the trust-boundary secret
-        // off disk (config files are indexed into the searchable corpus). nextest
-        // runs each test in its own process, so this env mutation is isolated.
+    fn tracker_rest_token_env_override_wins_and_is_off_by_default() {
+        // The PGMCP_TRACKER_USER_TOKEN override keeps the REST request credential
+        // off disk (config files are indexed into the searchable corpus). It does
+        // not establish a boundary against same-user processes. nextest runs each
+        // test in its own process, so this env mutation is isolated.
         // Use a non-existent config path so `load` starts from Config::default()
         // (user_token = None) and then applies the env override deterministically.
         let missing = Path::new("/nonexistent/pgmcp/config-does-not-exist.toml");

@@ -609,8 +609,8 @@ async fn scheduler_orders_milestones_and_enforces_governance() {
         "quarantined proposals cannot manufacture completion evidence"
     );
 
-    // The helper has no configured user token: review must fail closed. Other
-    // tracker smoke coverage exercises successful user-token operations.
+    // A legacy token alone and an explicit false attestation cannot review the
+    // proposal. An affirmed user authorization can approve it.
     assert!(
         server
             .call_tool_cli(
@@ -623,8 +623,39 @@ async fn scheduler_orders_milestones_and_enforces_governance() {
                 }),
             )
             .await
-            .is_err()
+            .is_err(),
+        "a legacy token without user_authorized must be refused"
     );
+    assert!(
+        server
+            .call_tool_cli(
+                "scope_change_review",
+                json!({
+                    "proposal_id": scope["proposal_id"],
+                    "decision": "approve",
+                    "reason": "test",
+                    "user_authorized": false,
+                }),
+            )
+            .await
+            .is_err(),
+        "scope review with user_authorized=false must be refused"
+    );
+    let reviewed = server
+        .call_tool_cli(
+            "scope_change_review",
+            json!({
+                "proposal_id": scope["proposal_id"],
+                "decision": "approve",
+                "reason": "approved in the test conversation",
+                "user_authorized": true,
+            }),
+        )
+        .await
+        .expect("scope review with user authorization attested succeeds");
+    let reviewed: Value = serde_json::from_str(&text_of(&reviewed)).expect("review json");
+    assert_eq!(reviewed["scope_state"].as_str(), Some("approved"));
+    assert_eq!(reviewed["claimable"].as_bool(), Some(true));
 
     assert!(
         server

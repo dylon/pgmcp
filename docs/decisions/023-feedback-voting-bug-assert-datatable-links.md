@@ -66,7 +66,7 @@ The fix for gap 2 is modeled on the experiment-conclude path: the agent's claim 
 
 It **never** calls a Gatekeeper transition: `verified` is reachable only via the existing
 trusted seams — CI posting the `verification_command`'s result (`POST
-/api/tracker/ci_evidence` with the tracker user_token) or a decided bug-fix experiment,
+/api/tracker/ci_evidence` with its machine-producer request credential) or a decided bug-fix experiment,
 after which the gatekeeper flips it. The ADR-004 trust boundary is preserved (an
 `Actor::Agent` has no arm into a judgment state); the new tool is purely a *guard +
 convenience* that gives the previously-missing self-service "I fixed it" affordance.

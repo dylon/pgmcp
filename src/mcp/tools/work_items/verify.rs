@@ -306,9 +306,9 @@ pub async fn tool_work_item_attempt_verify(
 /// trust boundary allows (`claimed_done`). It does NOT — and cannot — mark the
 /// bug `verified`: per ADR-004 an `Actor::Agent` has no arm into a judgment
 /// state. Closing to `verified` happens only via trusted evidence — CI posting
-/// the `verification_command`'s result (`POST /api/tracker/ci_evidence` with the
-/// tracker user_token) or a decided bug-fix experiment — at which point the
-/// gatekeeper flips it. This tool freezes the bar (anti-tamper) and walks the
+/// the `verification_command`'s result (`POST /api/tracker/ci_evidence` with its
+/// machine-producer request credential) or a decided bug-fix experiment — at
+/// which point the gatekeeper flips it. This tool freezes the bar (anti-tamper) and walks the
 /// agent-legal part of the path, then reports exactly what trusted step remains.
 /// It is the self-service "I fixed it" affordance whose absence left agent-filed
 /// bugs stranded (ADR-023).
@@ -384,44 +384,41 @@ pub async fn tool_work_item_assert_fixed(
         "verified": false,
         "guidance": "Fix asserted with a frozen, machine-checkable criterion. This does NOT mark \
     the bug verified — an agent cannot self-verify (ADR-004 trust boundary). To close it, post TRUSTED \
-    evidence: run verification_command in CI and POST /api/tracker/ci_evidence with the tracker \
-    user_token, or decide a linked bug-fix experiment; the gatekeeper then flips it to verified.",
+    evidence: run verification_command in CI and POST /api/tracker/ci_evidence with the configured \
+    machine-producer request credential, or decide a linked bug-fix experiment; the gatekeeper then \
+    flips it to verified.",
     }))
 }
 
-/// Check the configured tracker user-token. This is the user-authority gate for
-/// every user-only operation (defer / reinstate / triage-confirm / resolve): the
-/// user passes the token (from their local config); the agent does not have it,
-/// so an agent cannot perform these. Shared with `bugs::tool_work_item_triage`
-/// and `bugs::tool_work_item_resolve`.
-pub(crate) fn check_user_token(ctx: &SystemContext, provided: &str) -> Result<(), McpError> {
-    let cfg = ctx.config().load();
-    match cfg.tracker.user_token.as_deref() {
-        None => Err(McpError::invalid_params(
-            "this user-authority operation is disabled: set [tracker] user_token in config and \
-             pass it as user_token (agents do not have it, so they cannot self-defer / confirm / \
-             resolve)",
+/// Require the caller to affirm that the user authorized a judgment operation.
+///
+/// This is deliberately an agent attestation, not authentication: a secret
+/// available to a same-user local process cannot distinguish the human from the
+/// agent. The specialized tools still act as [`Actor::User`], while the generic
+/// status tool remains pinned to [`Actor::Agent`]. Shared with bug triage,
+/// resolution, and scope-change review.
+pub(crate) fn require_user_authorized(user_authorized: bool) -> Result<(), McpError> {
+    if user_authorized {
+        Ok(())
+    } else {
+        Err(McpError::invalid_params(
+            "user_authorized must be true; call this judgment tool only after the user has \
+             explicitly authorized the operation",
             None,
-        )),
-        Some(tok) if tok == provided => Ok(()),
-        Some(_) => Err(McpError::invalid_params(
-            "invalid user_token: this is a user-authority operation (agents cannot self-defer / \
-             scope-cut / confirm / resolve)",
-            None,
-        )),
+        ))
     }
 }
 
-/// `work_item_defer` — USER-only: explicitly skip an item (excluded from
-/// completion roll-up). Requires the tracker user-token and records an
-/// append-only `scope_negotiations` row. Agents cannot reach this (no token,
-/// and `→deferred` has no agent arm in the transition matrix).
+/// `work_item_defer` — explicitly skip an item (excluded from completion
+/// roll-up) under agent-attested user authority. Records an append-only
+/// `scope_negotiations` row. The generic agent path cannot reach this because
+/// `→deferred` has no agent arm in the transition matrix.
 pub async fn tool_work_item_defer(
     ctx: &SystemContext,
     params: WorkItemDeferParams,
 ) -> Result<CallToolResult, McpError> {
     ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
-    check_user_token(ctx, &params.user_token)?;
+    require_user_authorized(params.user_authorized)?;
     let pool = pool_or_err(ctx)?;
     let reason = params.reason.trim();
     if reason.is_empty() {
@@ -453,14 +450,15 @@ pub async fn tool_work_item_defer(
     json_result(&updated)
 }
 
-/// `work_item_reinstate` — USER-only: undo a deferral (deferred → in_progress).
-/// Same token gate + scope-negotiation audit.
+/// `work_item_reinstate` — undo a deferral (deferred → in_progress) under
+/// agent-attested user authority. Uses the same assertion and scope-negotiation
+/// audit as defer.
 pub async fn tool_work_item_reinstate(
     ctx: &SystemContext,
     params: WorkItemReinstateParams,
 ) -> Result<CallToolResult, McpError> {
     ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
-    check_user_token(ctx, &params.user_token)?;
+    require_user_authorized(params.user_authorized)?;
     let pool = pool_or_err(ctx)?;
     let reason = params.reason.trim();
     if reason.is_empty() {

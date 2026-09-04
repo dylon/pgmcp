@@ -2014,9 +2014,10 @@ pub(crate) const TRUSTED_EVIDENCE_SOURCES: &[&str] = &[
 /// where it was.
 ///
 /// TRUST: this is the ONLY `Actor::Gatekeeper` path the REST surface exposes,
-/// and it is reachable only after the caller has passed the `user_token` gate
-/// and a TRUSTED `source`. `source` is recorded as the actor id on the
-/// status-history row.
+/// and it is reachable only after the caller has passed the `user_token`
+/// request gate and supplied a trusted `source`. The shared request credential
+/// excludes unauthenticated network callers, but not a process running as the
+/// same local user. `source` is recorded as the actor id on the history row.
 pub(crate) async fn try_auto_verify(pool: &sqlx::PgPool, item_id: i64, source: &str) -> bool {
     let ev = crate::db::queries::latest_passing_evidence_id(pool, item_id)
         .await
@@ -2038,8 +2039,8 @@ pub(crate) async fn try_auto_verify(pool: &sqlx::PgPool, item_id: i64, source: &
 
 #[derive(Debug, Deserialize)]
 pub struct TrackerEvidenceRequest {
-    /// Must match `[tracker] user_token` — the credential that distinguishes a
-    /// trusted producer (hook/CI) from the agent.
+    /// Must match `[tracker] user_token`, the machine-producer request
+    /// credential. This is not a boundary against same-user local processes.
     pub token: String,
     pub criterion_id: i64,
     pub verdict: String,
@@ -2060,10 +2061,10 @@ pub struct TrackerEvidenceRequest {
     pub detail_json: Option<String>,
 }
 
-/// Record TRUSTED-source verification evidence (the path agents cannot use — it
-/// is token-gated and only accepts trusted sources). On passing evidence it
-/// best-effort runs the gatekeeper `→verified` transition, closing the
-/// verification loop for CI / the Stop-hook.
+/// Record trusted-source verification evidence. The route is request-token
+/// gated and accepts only trusted source labels; that token is a network gate,
+/// not same-user process isolation. On passing evidence it best-effort runs the
+/// gatekeeper `→verified` transition, closing the loop for CI / the Stop-hook.
 pub async fn tracker_record_evidence(
     State(state): State<ApiState>,
     Json(req): Json<TrackerEvidenceRequest>,
@@ -2180,7 +2181,8 @@ pub struct ScannerFindingIngest {
 
 #[derive(Debug, Deserialize)]
 pub struct ScannerFindingsRequest {
-    /// Must match `[tracker] user_token` — the trusted-producer credential.
+    /// Must match `[tracker] user_token`, the machine-producer request
+    /// credential; it does not isolate same-user local processes.
     pub token: String,
     /// Project name (resolved to `project_id`).
     pub project: String,
@@ -2196,9 +2198,10 @@ pub struct ScannerFindingsRequest {
 /// (the no-file boundary keeps pgmcp from spawning it) and POSTs the parsed
 /// diagnostics here; pgmcp persists them in `external_scanner_findings` (idempotent
 /// on a derived fingerprint), tagging `finding_class='lint'` by default so they are
-/// queryable/trended without masquerading as vulnerabilities. Credential-gated by
-/// `[tracker] user_token` (a trusted-producer route, like `/api/tracker/ci_evidence`);
-/// it stores findings only — no work-item transitions.
+/// queryable/trended without masquerading as vulnerabilities. Request-gated by
+/// `[tracker] user_token` (like `/api/tracker/ci_evidence`); this excludes
+/// unauthenticated network callers, not same-user processes. It stores findings
+/// only — no work-item transitions.
 pub async fn scanner_findings_ingest(
     State(state): State<ApiState>,
     Json(req): Json<ScannerFindingsRequest>,
@@ -2346,14 +2349,15 @@ pub async fn scanner_findings_ingest(
 
 #[derive(Debug, Deserialize)]
 pub struct ControlRequest {
-    /// Must match `[tracker] user_token` — the operator credential.
+    /// Must match `[tracker] user_token`, the operator request credential. It
+    /// does not isolate same-user local processes.
     pub token: String,
     #[serde(default)]
     pub reason: Option<String>,
 }
 
-/// Credential gate shared by the control endpoints: the request `token` must
-/// equal `[tracker] user_token` (an agent does not have it).
+/// Request gate shared by the control endpoints: `token` must equal `[tracker]
+/// user_token`. This is a network-caller gate, not same-user process isolation.
 fn require_tracker_token(state: &ApiState, token: &str) -> Result<(), (StatusCode, String)> {
     let ok = {
         let cfg = state.config.load();
@@ -2470,7 +2474,8 @@ pub async fn control_resume(
 
 #[derive(Debug, Deserialize)]
 pub struct TrackerCiEvidenceRequest {
-    /// Must match `[tracker] user_token` — the trusted-producer credential.
+    /// Must match `[tracker] user_token`, the machine-producer request
+    /// credential; it does not isolate same-user local processes.
     pub token: String,
     /// The work item's `public_id` (CI knows the human id, not criterion ids).
     pub public_id: String,
@@ -2639,8 +2644,8 @@ pub async fn tracker_ci_evidence(
 
 #[derive(Debug, Deserialize)]
 pub struct TrackerPrEventRequest {
-    /// Must match `[tracker] user_token` (the trusted-producer credential — a
-    /// PR webhook forwarder holds it, the agent does not).
+    /// Must match `[tracker] user_token`, the PR producer request credential.
+    /// This does not isolate same-user local processes.
     pub token: String,
     /// The work item's `public_id`, if the forwarder knows it. Else resolved
     /// from `branch` (via an existing git-link) or by parsing the PR text.

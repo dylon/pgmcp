@@ -5,20 +5,23 @@ Status: focused user-authority slice for `work_item_defer` and
 
 ## Scope
 
-Defer and reinstate are user-token operations. They must be unreachable to
-agents, and their scope-negotiation audit rows must not become visible unless
-the paired status transition also commits.
+Defer and reinstate are user-judgment operations reached through an explicit
+agent attestation that the user authorized the action. The generic
+`Actor::Agent` transition path remains unable to reach them, and their
+scope-negotiation audit rows must not become visible unless the paired status
+transition also commits.
 
 Local correctness obligations:
 
 | Tools | Obligations | Evidence |
 | --- | --- | --- |
-| `work_item_defer`, `work_item_reinstate` | Validate the user token before opening a transaction; reject blank reasons before writes; commit scope-negotiation rows and status-history/status updates atomically; roll back negotiation rows if the transition is illegal; increment status-change counters only after commit. | `tla/WorkItemDeferReinstateAtomicity.tla`; `work_items_smoke` once sibling dependency compilation is restored. |
+| `work_item_defer`, `work_item_reinstate` | Require `user_authorized=true` before opening a transaction; reject blank reasons before writes; commit scope-negotiation rows and status-history/status updates atomically; roll back negotiation rows if the transition is illegal; increment status-change counters only after commit. | `tla/WorkItemDeferReinstateAtomicity.tla`; `work_items_smoke`. |
 
 ## Issues Found And Corrected
 
-The tools incremented `work_item_status_changes` before token validation and
-before a status transition could succeed. More importantly, `work_item_defer`
+The tools once incremented `work_item_status_changes` before authority
+validation and before a status transition could succeed. More importantly,
+`work_item_defer`
 inserted a `scope_negotiations` row before calling `set_work_item_status`; if
 the transition failed, the negotiation row could remain without a matching
 status transition.
@@ -31,14 +34,14 @@ only after commit.
 ## Formal Model
 
 `tla/WorkItemDeferReinstateAtomicity.tla` models valid defer/reinstate calls,
-bad token, blank reason, missing item, and a transition failure after the
-transaction starts.
+denied user authorization, blank reason, missing item, and a transition failure
+after the transaction starts.
 
 Checked invariants:
 
 | Invariant | Meaning |
 | --- | --- |
-| `UserTokenRequiredBeforeTx` | Bad tokens reject before transaction or writes. |
+| `UserAuthorizationRequiredBeforeTx` | A missing/false authorization attestation rejects before transaction or writes. |
 | `LocalRejectsWriteNothing` | Local rejects create no negotiation/status rows and do not increment counters. |
 | `TransitionFailureRollsBackNegotiation` | Transition failure after transaction start rolls back the negotiation row. |
 | `SuccessfulDeferAtomic` | A successful defer commits negotiation and status-history rows together. |

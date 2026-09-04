@@ -78,7 +78,7 @@ schedule revision authorizes the next epic claim.
 | `scheduler_revision_list` | List immutable scheduler revisions and their input versions, objectives, and orders. |
 | `work_item_effort_record` | Append active-time/spawn telemetry, monotonically increase the Fibonacci estimate when warranted, and signal decomposition/replanning. |
 | `scope_change_propose` | Quarantine a useful but out-of-scope tangent for explicit user review. |
-| `scope_change_review` | User-token approval/rejection of a scope proposal. |
+| `scope_change_review` | Approval/rejection of a scope proposal under explicit agent-attested user authorization. |
 | `work_item_tree_render` | Render a JSON epic tree/subtree with rollups and filters for agent, project, task, milestone, kind, status, completion, and depth. |
 
 Use the same surface from the CLI, for example

@@ -140,9 +140,9 @@ rationale. Work that changes the accepted outcome, adds optional product scope,
 or pursues an attractive tangent must be submitted through
 `scope_change_propose` with rationale and schedule/token/risk impact. The new
 task is stored with `scope_state=proposed` and is excluded from claims,
-schedules, rollups, and completion evidence. Only the user-token
-`scope_change_review` API can approve or reject it. Cross-epic reparenting is
-also rejected, closing a hierarchy-based bypass.
+schedules, rollups, and completion evidence. Only `scope_change_review`, with
+an explicit `user_authorized=true` agent attestation, can approve or reject it.
+Cross-epic reparenting is also rejected, closing a hierarchy-based bypass.
 
 ### Completion commits
 

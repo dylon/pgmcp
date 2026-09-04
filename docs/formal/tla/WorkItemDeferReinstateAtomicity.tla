@@ -2,9 +2,10 @@
 (***************************************************************************)
 (* `work_item_defer` / `work_item_reinstate` user-authority and atomicity.  *)
 (*                                                                         *)
-(* These tools require the user token, insert a scope_negotiations audit    *)
-(* row, and perform a status transition. The negotiation row and status     *)
-(* history must commit together, or neither may be visible.                *)
+(* These tools require an explicit agent attestation of user authorization, *)
+(* insert a scope_negotiations audit row, and perform a status transition.  *)
+(* The negotiation row and status history must commit together, or neither  *)
+(* may be visible.                                                          *)
 (***************************************************************************)
 
 EXTENDS Naturals
@@ -12,7 +13,7 @@ EXTENDS Naturals
 Requests ==
     {"valid_defer",
      "valid_reinstate",
-     "bad_token",
+     "authorization_denied",
      "blank_reason",
      "missing_item",
      "transition_failure"}
@@ -20,7 +21,7 @@ Requests ==
 NoReq == "none"
 
 Reasons ==
-    {"none", "bad_token", "blank_reason", "missing_item", "transition_failure"}
+    {"none", "authorization_denied", "blank_reason", "missing_item", "transition_failure"}
 
 Statuses == {"unchanged", "deferred", "in_progress"}
 
@@ -48,7 +49,7 @@ AcceptReinstate ==
 Evaluate(r) ==
     CASE r = "valid_defer" -> AcceptDefer
       [] r = "valid_reinstate" -> AcceptReinstate
-      [] r = "bad_token" -> Reject("bad_token", FALSE)
+      [] r = "authorization_denied" -> Reject("authorization_denied", FALSE)
       [] r = "blank_reason" -> Reject("blank_reason", FALSE)
       [] r = "missing_item" -> Reject("missing_item", FALSE)
       [] r = "transition_failure" -> Reject("transition_failure", TRUE)
@@ -80,7 +81,7 @@ Spec == Init /\ [][Next]_vars
 
 ----------------------------------------------------------------------------
 
-LocalRejects == {"bad_token", "blank_reason", "missing_item"}
+LocalRejects == {"authorization_denied", "blank_reason", "missing_item"}
 
 TypeOK ==
     /\ req \in Requests \cup {NoReq}
@@ -93,8 +94,8 @@ TypeOK ==
     /\ resp.status \in Statuses
     /\ resp.status_counter \in 0..1
 
-UserTokenRequiredBeforeTx ==
-    req = "bad_token" =>
+UserAuthorizationRequiredBeforeTx ==
+    req = "authorization_denied" =>
         /\ resp.tx_started = FALSE
         /\ resp.negotiation_rows = 0
         /\ resp.status_history_rows = 0
@@ -143,7 +144,7 @@ NoOrphanNegotiation ==
 THEOREM SpecImpliesInvariants ==
     Spec => [](
         TypeOK /\
-        UserTokenRequiredBeforeTx /\
+        UserAuthorizationRequiredBeforeTx /\
         LocalRejectsWriteNothing /\
         TransitionFailureRollsBackNegotiation /\
         SuccessfulDeferAtomic /\

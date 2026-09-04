@@ -36,10 +36,7 @@ use sqlx::PgPool;
 fn server_with_embed_dim(pool: PgPool, dim: usize) -> McpServer {
     let db: Arc<dyn DbClient> = Arc::new(pool);
     let stats = Arc::new(StatsTracker::new());
-    let mut cfg = Config::default();
-    // A user-token so the defer/reinstate (user-authority) tools are testable.
-    cfg.tracker.user_token = Some("smoke-token".to_string());
-    let config = Arc::new(ArcSwap::from_pointee(cfg));
+    let config = Arc::new(ArcSwap::from_pointee(Config::default()));
     let log_broadcaster = Arc::new(LogBroadcaster::new());
     let task_store = Arc::new(TaskStore::new());
     let embed_backend: Arc<dyn pgmcp::embed::EmbeddingBackend> =
@@ -692,8 +689,9 @@ async fn work_item_tracker_full_round_trip() {
         "rejected manual verification attempts leave status unchanged"
     );
 
-    // ── defer is USER-only: a wrong token is refused; the right token works;
-    //    then reinstate brings it back to in_progress. ──
+    // ── defer requires explicit user-authorization attestation; a legacy token
+    //    alone and a false assertion are refused, while true works. Reinstate
+    //    then brings the item back to in_progress. ──
     assert!(
         server
             .call_tool_cli(
@@ -702,15 +700,25 @@ async fn work_item_tracker_full_round_trip() {
             )
             .await
             .is_err(),
-        "defer with a wrong user_token must be refused (agents cannot self-defer)"
+        "a legacy token without user_authorized must be refused"
+    );
+    assert!(
+        server
+            .call_tool_cli(
+                "work_item_defer",
+                json!({ "public_id": task_id, "reason": "x", "user_authorized": false }),
+            )
+            .await
+            .is_err(),
+        "defer with user_authorized=false must be refused"
     );
     let deferred = server
         .call_tool_cli(
             "work_item_defer",
-            json!({ "public_id": task_id, "reason": "out of scope for now", "user_token": "smoke-token" }),
+            json!({ "public_id": task_id, "reason": "out of scope for now", "user_authorized": true }),
         )
         .await
-        .expect("defer with the correct user token must succeed");
+        .expect("defer with user authorization attested must succeed");
     let dv: Value = serde_json::from_str(&text_of(&deferred)).expect("defer body JSON");
     assert_eq!(dv["status"].as_str(), Some("deferred"));
 
@@ -726,7 +734,7 @@ async fn work_item_tracker_full_round_trip() {
         server
             .call_tool_cli(
                 "work_item_defer",
-                json!({ "public_id": task_id, "reason": "duplicate defer", "user_token": "smoke-token" }),
+                json!({ "public_id": task_id, "reason": "duplicate defer", "user_authorized": true }),
             )
             .await
             .is_err(),
@@ -745,10 +753,20 @@ async fn work_item_tracker_full_round_trip() {
         "failed defer transitions roll back their negotiation audit row"
     );
 
+    assert!(
+        server
+            .call_tool_cli(
+                "work_item_reinstate",
+                json!({ "public_id": task_id, "reason": "not authorized", "user_authorized": false }),
+            )
+            .await
+            .is_err(),
+        "reinstate with user_authorized=false must be refused"
+    );
     let reinstated = server
         .call_tool_cli(
             "work_item_reinstate",
-            json!({ "public_id": task_id, "reason": "back in scope", "user_token": "smoke-token" }),
+            json!({ "public_id": task_id, "reason": "back in scope", "user_authorized": true }),
         )
         .await
         .expect("reinstate must succeed");

@@ -26,13 +26,16 @@ activity feed.
 
 ## The load-bearing decision: trust boundary lives in the state machine
 
-An agent's word is not trusted. This is enforced *structurally*, not by
-convention, in `src/tracker/transition.rs`:
+An agent's completion claim is not trusted. That boundary is enforced
+*structurally* in `src/tracker/transition.rs`; conversational user judgments
+use the explicitly weaker convention that an agent's authorization attestation
+is truthful:
 
 - Status lifecycle (12 states): `pending → ready → in_progress → claimed_done →
   verifying → verified`, plus `blocked`, `rejected`, `deferred`, `cancelled`, and
-  the bug-triage states `triage → confirmed` (a reported bug awaits a user-token
-  confirmation before it is actionable; see "Bug tracking" below).
+  the bug-triage states `triage → confirmed` (a reported bug awaits an explicit
+  attestation of user confirmation before it is actionable; see "Bug tracking"
+  below).
 - `claimed_done` is the agent's self-report and is **explicitly not trusted**;
   `verified` is the only "done" the roll-up counts.
 - `check_transition(from, to, actor, ctx)` is the single chokepoint, called by
@@ -42,26 +45,27 @@ convention, in `src/tracker/transition.rs`:
      only with a passing `verification_evidence` row from a **trusted source ≠
      the agent**. There is **no `Agent` arm into `verified` anywhere** in the
      matrix — an agent cannot self-verify.
-  2. **`→deferred` is `User`-only** and requires a `scope_negotiations` row — an
-     agent cannot self-defer.
+  2. **`→deferred` is `User`-only** and requires a `scope_negotiations` row. The
+     specialized defer tool acts as `User` only after the caller explicitly
+     attests user authorization; the generic agent path cannot self-defer.
   3. **`→rejected` is `Gatekeeper`-only** (failing evidence) — an agent cannot
      mark its own work rejected to dodge re-verification.
   4. **`→confirmed` (bug triage) is `User`-only** — an agent may *report* a bug
-     (`→triage`) and propose a severity, but confirming it real is a human
-     judgment (token-gated `work_item_triage`, the same authority mechanism as
-     `defer`); there is no `Agent` arm into `confirmed`.
+     (`→triage`) and propose a severity. The specialized `work_item_triage`
+     path accepts an explicit agent attestation of user authorization; the
+     generic `Agent` path has no arm into `confirmed`.
 
-Actors: `User | Agent | Gatekeeper | System`. The `Gatekeeper`/`System` arms are
-reachable only server-side (CI/Stop-hook/auditor/experiment engine via the
-credential-gated REST endpoint or the experiment engine), never from an MCP tool
-whose caller is an agent.
+Actors: `User | Agent | Gatekeeper | System`. Specialized judgment MCP tools
+may select `User` after `user_authorized=true`; ordinary lifecycle tools remain
+pinned to `Agent`. The `Gatekeeper`/`System` arms are reachable only server-side.
 
-**Why hard to game:** the agent authors code and *claims* `claimed_done` but
-cannot (1) fake an exit code (produced by an external runner, posted with
-`source≠agent`), (2) fake an external-auditor verdict, (3) self-verify (no Agent
-arm), (4) self-defer (no Agent arm + `scope_negotiations.actor_kind='user'`), or
-(5) satisfy a universal clause with one case. MCP-posted evidence is forced to
-`source='manual'`, which does **not** satisfy the trusted-source set.
+**Boundary:** the agent authors code and *claims* `claimed_done`, but the MCP
+path cannot self-verify or satisfy a universal clause with one case. MCP-posted
+evidence is forced to `source='manual'`, which does **not** satisfy the trusted
+source set. User-judgment attestations are intentionally gameable under the
+gentleman's agreement; they preserve workflow semantics and auditability, not
+cryptographic proof of human approval. Machine-producer REST credentials exclude
+unauthenticated network callers but do not isolate same-user local processes.
 
 ## Data model
 
@@ -182,12 +186,12 @@ enum in `src/tracker/severity.rs`) and the existing **`priority`** (urgency);
 setting a severity with no explicit priority seeds a default urgency (and never
 clobbers an explicit one).
 
-Lifecycle: a bug is born in **`triage`**. The user-token **`work_item_triage`**
-tool confirms it (`triage → confirmed`), **requiring** a severity and
-reproduction to be present — then it flows through the normal `in_progress →
+Lifecycle: a bug is born in **`triage`**. The **`work_item_triage`** tool
+confirms it (`triage → confirmed`), **requiring** `user_authorized=true` as an
+agent attestation plus a severity and reproduction — then it flows through the normal `in_progress →
 claimed_done → verifying → verified` path (a fix is verified by the same
-un-fakeable gatekeeper+evidence gate as any other work). Closing a bug *without*
-a fix is the user-token **`work_item_resolve`** tool: it records a categorized
+separate gatekeeper+evidence gate as any other work). Closing a bug *without*
+a fix is the user-authorized **`work_item_resolve`** tool: it records a categorized
 **`resolution`** (`wont_fix | duplicate | cannot_reproduce | by_design`, the
 closed `BugResolution` enum; `duplicate` also records a `duplicates` relation) and
 transitions `→ cancelled` via the same `scope_negotiations` path as `defer`.

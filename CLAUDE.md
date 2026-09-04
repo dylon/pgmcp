@@ -101,12 +101,13 @@ Bugs are a first-class kind (`kind='bug'`, distinct from the code-marker
 `fixme`). A bug is born in `triage` and carries a `severity`
 (`critical | high | medium | low`; closed `Severity` enum, `src/tracker/severity.rs`)
 plus a 1:1 `work_item_bug_details` sidecar (reproduction / expected-vs-actual /
-environment / versions / root cause / resolution). A human confirms a bug with
-the user-token `work_item_triage` (`triage → confirmed`, requiring severity +
-reproduction); `work_item_resolve` closes one without a fix (`→ cancelled`) with
-a categorized `resolution` (closed `BugResolution` enum). `work_item_triage` /
-`work_item_resolve` / `work_item_defer` require `[tracker] user_token` — agents
-do not have it. Closed vocabularies follow the ADR-003 idiom (TEXT + CHECK built
+environment / versions / root cause / resolution). A human-authorized agent
+confirms a bug with `work_item_triage` (`triage → confirmed`, requiring
+`user_authorized=true`, severity, and reproduction); `work_item_resolve` closes
+one without a fix (`→ cancelled`) with a categorized `resolution` (closed
+`BugResolution` enum). `work_item_triage` / `work_item_resolve` /
+`work_item_defer` use an explicit agent attestation of user authorization, not a
+shared-secret authentication boundary. Closed vocabularies follow the ADR-003 idiom (TEXT + CHECK built
 from the Rust enum's `sql_in_list()` + a golden test pinning the set); the v12
 migration is `src/db/migrations/v12_bug_tracker.rs`.
 

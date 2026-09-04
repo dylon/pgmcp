@@ -59,9 +59,9 @@ pub struct WorkItemDeferParams {
     )]
     pub reason: String,
     #[schemars(
-        description = "The tracker user_token (user-authority gate; agents do not have it)"
+        description = "Affirm that the user authorized this deferral. Must be true; this is an agent attestation, not authentication."
     )]
-    pub user_token: String,
+    pub user_authorized: bool,
     #[schemars(description = "Who granted the deferral (default 'user')")]
     pub granted_by: Option<String>,
 }
@@ -72,8 +72,10 @@ pub struct WorkItemReinstateParams {
     pub public_id: String,
     #[schemars(description = "Why it is being reinstated (required)")]
     pub reason: String,
-    #[schemars(description = "The tracker user_token (user-authority gate)")]
-    pub user_token: String,
+    #[schemars(
+        description = "Affirm that the user authorized this reinstatement. Must be true; this is an agent attestation, not authentication."
+    )]
+    pub user_authorized: bool,
     #[schemars(description = "Who granted the reinstatement (default 'user')")]
     pub granted_by: Option<String>,
 }
@@ -83,9 +85,9 @@ pub struct WorkItemTriageParams {
     #[schemars(description = "The bug's public_id to confirm (triage → confirmed)")]
     pub public_id: String,
     #[schemars(
-        description = "The tracker user_token (user-authority gate; an agent cannot confirm a bug)"
+        description = "Affirm that the user authorized confirming this bug. Must be true; this is an agent attestation, not authentication."
     )]
-    pub user_token: String,
+    pub user_authorized: bool,
     #[schemars(
         description = "Severity (impact): critical|high|medium|low. Required to confirm unless already set."
     )]
@@ -104,8 +106,10 @@ pub struct WorkItemTriageParams {
 pub struct WorkItemResolveParams {
     #[schemars(description = "The bug's public_id to close without a fix (→ cancelled)")]
     pub public_id: String,
-    #[schemars(description = "The tracker user_token (user-authority gate)")]
-    pub user_token: String,
+    #[schemars(
+        description = "Affirm that the user authorized this resolution. Must be true; this is an agent attestation, not authentication."
+    )]
+    pub user_authorized: bool,
     #[schemars(
         description = "Resolution: wont_fix | duplicate | cannot_reproduce | by_design ('fixed' comes from the verify path, not here)"
     )]

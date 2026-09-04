@@ -37,14 +37,11 @@ use pgmcp_testing::require_test_db;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-/// Server with a real pool, a 1024-d deterministic embedder, and a configured
-/// tracker user-token (parity with the sibling tracker harnesses).
+/// Server with a real pool and a 1024-d deterministic embedder.
 fn server_1024(pool: PgPool) -> McpServer {
     let db: Arc<dyn DbClient> = Arc::new(pool);
     let stats = Arc::new(StatsTracker::new());
-    let mut cfg = Config::default();
-    cfg.tracker.user_token = Some("smoke-token".to_string());
-    let config = Arc::new(ArcSwap::from_pointee(cfg));
+    let config = Arc::new(ArcSwap::from_pointee(Config::default()));
     let log_broadcaster = Arc::new(LogBroadcaster::new());
     let task_store = Arc::new(TaskStore::new());
     let embed_backend: Arc<dyn pgmcp::embed::EmbeddingBackend> =
@@ -461,7 +458,8 @@ async fn work_item_bulk_partial_success() {
     // Move bulk-illegal to `triage` (agent-legal from pending). The matrix has
     // NO `triage → in_progress` arm, so the SAME bulk set_status → in_progress
     // is illegal for it (lands in `failed`) while it is legal for the pending
-    // bulk-legal item — a clean partial-success split that needs no user token.
+    // bulk-legal item — a clean partial-success split that needs no
+    // user-authorization attestation.
     server
         .call_tool_cli(
             "work_item_set_status",

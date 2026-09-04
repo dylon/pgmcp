@@ -1,14 +1,12 @@
-//! Bug-tracking tool bodies: `work_item_triage` (the user-token-gated
-//! triage → confirmed acceptance) and `work_item_resolve` (the user-token-gated
+//! Bug-tracking tool bodies: `work_item_triage` (agent-attested user acceptance,
+//! triage → confirmed) and `work_item_resolve` (agent-attested user authority,
 //! close-without-fix → cancelled with a categorized resolution).
 //!
-//! TRUST BOUNDARY: both run as [`Actor::User`] only AFTER
-//! [`super::verify::check_user_token`] succeeds — exactly like `defer` /
-//! `reinstate`. The transition matrix has no `Agent` arm into `confirmed`, and
-//! `→cancelled` is user-only, so an agent (which has neither the token nor a
-//! `User` actor on the generic `set_status` path) can neither confirm a bug as
-//! real nor close one as won't-fix. The evidence-backed `→verified` "fixed" path
-//! (`attempt_verify`) is untouched.
+//! AUTHORITY CONTRACT: both run as [`Actor::User`] only after the caller sets
+//! `user_authorized=true`, affirming that the user authorized the judgment.
+//! This is an explicit gentleman's agreement, not authentication. The generic
+//! status path remains [`Actor::Agent`] and cannot enter `confirmed` or
+//! `cancelled`; the evidence-backed `→verified` path is untouched.
 
 use std::sync::atomic::Ordering;
 
@@ -25,7 +23,7 @@ use crate::mcp::server::{WorkItemResolveParams, WorkItemTriageParams};
 use crate::mcp::tools::sota_helpers::{json_result, pool_or_err};
 use crate::mcp::tools::work_items::crud::{id_of_public, map_db_err, map_op_err};
 use crate::mcp::tools::work_items::nonblank;
-use crate::mcp::tools::work_items::verify::check_user_token;
+use crate::mcp::tools::work_items::verify::require_user_authorized;
 use crate::tracker::severity::{BugResolution, Severity};
 use crate::tracker::status::WorkItemStatus;
 use crate::tracker::transition::Actor;
@@ -42,7 +40,7 @@ pub async fn tool_work_item_triage(
     ctx.stats()
         .work_item_status_changes
         .fetch_add(1, Ordering::Relaxed);
-    check_user_token(ctx, &params.user_token)?;
+    require_user_authorized(params.user_authorized)?;
     let pool = pool_or_err(ctx)?;
 
     let item = get_work_item_by_public_id(pool, &params.public_id)
@@ -131,8 +129,8 @@ pub async fn tool_work_item_triage(
         .await
         .map_err(map_db_err)?;
 
-    // The user-authority transition triage → confirmed (Actor::User; the token
-    // was checked above, mirroring defer). The matrix refuses this for any
+    // The user-authority transition triage → confirmed (Actor::User; explicit
+    // user authorization was attested above). The matrix refuses this for any
     // non-user actor, so an agent on the generic set_status path cannot reach it.
     let updated = set_work_item_status(
         pool,
@@ -163,7 +161,7 @@ pub async fn tool_work_item_resolve(
     ctx.stats()
         .work_item_status_changes
         .fetch_add(1, Ordering::Relaxed);
-    check_user_token(ctx, &params.user_token)?;
+    require_user_authorized(params.user_authorized)?;
     let pool = pool_or_err(ctx)?;
 
     let resolution = params.resolution.trim();

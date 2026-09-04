@@ -32,7 +32,7 @@ the large-DAG policy must report a lower bound and must not claim optimality.
 | W07 | Automatic re-estimation is monotone and capped at 89 with overflow. | Closed order over `FibWeights` | `next_fibonacci_is_monotone_and_capped` | Re-estimation service |
 | W08 | Only the agent recorded as creator may decompose a heavy item or declare it indivisible. | `CreatorOwnsDecomposition`; `completed_decomposition_was_creator_authorized` | randomized governance trace plus creator/non-creator PostgreSQL smoke | Creator-attributed create/update reference monitor |
 | S01 | Agent-authored proposed scope is inactive. | `ProposalQuarantine`; `proposed_scope_is_quarantined` | `proposed_scope_never_claimable` | Scope/eligibility reference monitor |
-| S02 | Only a user actor can activate a proposal. | `UserOnlyActivation` | `randomized_governance_traces_preserve_every_tla_invariant`; scope-review token smoke | User-token approval transaction |
+| S02 | Only a user-authorized judgment path can activate a proposal. | `UserOnlyActivation` | `randomized_governance_traces_preserve_every_tla_invariant`; scope-review attestation smoke | Agent-attested user-authority transaction |
 | S03 | Rejected scope remains inactive and auditable. | `RejectedNeverActive` | `randomized_governance_traces_preserve_every_tla_invariant` | Proposal state transition |
 | S04 | Approval creates a strictly newer immutable scope version. | `UserOnlyActivation` | randomized governance scope-version monotonicity | Approval transaction |
 | S05 | Ambiguous classification fails closed. | Fail-closed refinement obligation | `epic_scope_reference_monitor_rejects_cross_boundary_assignment`; unclassified-create smoke | `work_item_create` scope classifier |

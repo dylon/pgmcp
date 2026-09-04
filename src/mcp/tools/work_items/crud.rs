@@ -356,9 +356,9 @@ pub async fn tool_work_item_create(
         .filter(|body| !body.trim().is_empty());
 
     // Bug fields. Severity is validated against the closed vocabulary; a bug is
-    // born in `triage` (awaiting a user-token confirmation); and a severity with
-    // no explicit priority seeds a default urgency (never clobbering an explicit
-    // priority).
+    // born in `triage` (awaiting agent-attested user confirmation); and a
+    // severity with no explicit priority seeds a default urgency (never
+    // clobbering an explicit priority).
     let is_bug = kind == WorkItemKind::Bug;
     let bug_field_supplied = nonblank(&params.severity).is_some()
         || nonblank(&params.reproduction_steps).is_some()

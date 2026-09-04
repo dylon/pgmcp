@@ -84,9 +84,10 @@ remaining trusted step."
     }
 
     #[tool(
-        description = "USER-only: defer (explicitly skip) an item so it is excluded from completion \
-roll-up. Requires the tracker user_token — an agent CANNOT self-defer (no token; →deferred has no agent arm \
-in the transition matrix). Records an append-only scope-negotiation."
+        description = "Defer (explicitly skip) an item so it is excluded from completion roll-up. \
+Requires user_authorized=true, affirming that the user authorized the judgment; this is agent attestation, \
+not authentication. The generic agent transition path still cannot self-defer. Records an append-only \
+scope-negotiation."
     )]
     async fn work_item_defer(
         &self,
@@ -105,8 +106,8 @@ in the transition matrix). Records an append-only scope-negotiation."
     }
 
     #[tool(
-        description = "USER-only: reinstate a deferred item (deferred → in_progress). Requires the tracker \
-user_token."
+        description = "Reinstate a deferred item (deferred → in_progress). Requires user_authorized=true, \
+affirming that the user authorized the judgment; this is agent attestation, not authentication."
     )]
     async fn work_item_reinstate(
         &self,
@@ -125,11 +126,11 @@ user_token."
     }
 
     #[tool(
-        description = "USER-only: triage-confirm a reported bug (triage → confirmed) so agents may work it. \
-Requires the tracker user_token — an agent CANNOT confirm a bug (no token; →confirmed has no agent arm in the \
-transition matrix). A severity and reproduction_steps must be present (pass them here, or set them earlier via \
-work_item_create/update). Records the triage milestone (triaged_at/by + optional root_cause). Returns \
-{item, bug_details}."
+        description = "Triage-confirm a reported bug (triage → confirmed) so agents may work it. Requires \
+user_authorized=true, affirming that the user authorized the judgment; this is agent attestation, not \
+authentication. The generic agent transition path still cannot confirm a bug. A severity and \
+reproduction_steps must be present (pass them here, or set them earlier via work_item_create/update). Records \
+the triage milestone (triaged_at/by + optional root_cause). Returns {item, bug_details}."
     )]
     async fn work_item_triage(
         &self,
@@ -148,11 +149,11 @@ work_item_create/update). Records the triage milestone (triaged_at/by + optional
     }
 
     #[tool(
-        description = "USER-only: resolve/close a bug WITHOUT a code fix (→ cancelled) with a categorized \
-resolution (wont_fix|duplicate|cannot_reproduce|by_design). Requires the tracker user_token. For \
-resolution=duplicate, pass duplicate_of to record a 'duplicates' relation. ('fixed' is reached via \
-work_item_attempt_verify, not here.) Records an append-only scope-negotiation. Returns {item, bug_details, \
-resolution}."
+        description = "Resolve/close a bug WITHOUT a code fix (→ cancelled) with a categorized resolution \
+(wont_fix|duplicate|cannot_reproduce|by_design). Requires user_authorized=true, affirming that the user \
+authorized the judgment; this is agent attestation, not authentication. For resolution=duplicate, pass \
+duplicate_of to record a 'duplicates' relation. ('fixed' is reached via work_item_attempt_verify, not here.) \
+Records an append-only scope-negotiation. Returns {item, bug_details, resolution}."
     )]
     async fn work_item_resolve(
         &self,

@@ -71,8 +71,10 @@ pub struct ScopeChangeReviewParams {
     pub decision: String,
     pub reviewed_by: Option<String>,
     pub reason: String,
-    #[schemars(description = "Configured [tracker] user_token; agents do not have this authority")]
-    pub user_token: String,
+    #[schemars(
+        description = "Affirm that the user authorized this decision. Must be true; this is an agent attestation, not authentication."
+    )]
+    pub user_authorized: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

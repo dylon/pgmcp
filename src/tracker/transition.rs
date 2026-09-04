@@ -171,9 +171,10 @@ pub fn legal_actors(from: WorkItemStatus, to: WorkItemStatus) -> &'static [Actor
         (Pending, Deferred) => U,
         (Pending, Cancelled) => U,
         // triage (bug intake): agents may report (→ triage) and propose a
-        // severity, but → confirmed (acceptance) is user-only — the
-        // `work_item_triage` tool checks the user token before acting as `User`,
-        // exactly as `defer` does. There is no agent arm into `confirmed`.
+        // severity, but → confirmed (acceptance) is user-only — the specialized
+        // `work_item_triage` tool requires an explicit agent attestation of user
+        // authorization before acting as `User`, exactly as `defer` does. There
+        // is no agent arm into `confirmed` on the generic transition path.
         (Triage, Confirmed) => U,
         // DISABLED 2026-06-20 (full revert of the experiment self-verification
         // loophole): `(Triage, Verified) => G`. It let an accepted experiment
@@ -428,8 +429,8 @@ mod tests {
         // Reaching `confirmed` (triage acceptance) is a human judgment about a
         // bug an agent may then fix — the same family as self-verify. No
         // agent/gatekeeper/system arm may enter `confirmed` from any state;
-        // the `work_item_triage` tool checks the user token before acting as
-        // `User`.
+        // the specialized `work_item_triage` tool requires explicit attestation
+        // of user authorization before acting as `User`.
         for from in WorkItemStatus::ALL {
             for actor in ACTORS {
                 if legal_actors(*from, Confirmed).contains(&actor) {

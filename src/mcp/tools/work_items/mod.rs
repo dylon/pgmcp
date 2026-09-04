@@ -4,9 +4,11 @@
 //!
 //! These are the agent-facing CRUD + lifecycle tools. The trust boundary is
 //! enforced in `lifecycle::tool_work_item_set_status`: the actor is ALWAYS
-//! [`crate::tracker::transition::Actor::Agent`], never read from params, so an
-//! agent can never self-`verify`/`defer`/`reject` (those belong to the
-//! user/gatekeeper paths). Each tool exposes `pub async fn tool_<name>(ctx:
+//! [`crate::tracker::transition::Actor::Agent`], never read from params, so the
+//! generic path can never self-`verify`/`defer`/`reject`. Specialized judgment
+//! tools may act as `User` only after the caller explicitly attests user
+//! authorization; verification remains gatekeeper-only. Each tool exposes
+//! `pub async fn tool_<name>(ctx:
 //! &SystemContext, params: <Name>Params) -> Result<CallToolResult, McpError>`;
 //! the `#[tool]`-annotated method on `McpServer` is a one-line forward into the
 //! corresponding `tool_<name>` here, mirroring `tool_experiments`.

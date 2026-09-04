@@ -288,7 +288,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "USER-only approval/rejection of a quarantined scope proposal. Requires [tracker] user_token; agents cannot approve their own tangents."
+        description = "Approve/reject a quarantined scope proposal. Requires user_authorized=true, affirming that the user authorized the decision; this is agent attestation, not authentication."
     )]
     async fn scope_change_review(
         &self,

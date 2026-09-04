@@ -2,9 +2,10 @@
 //!
 //! Exercises the bug lifecycle end-to-end against real Postgres: create a
 //! `kind='bug'` (born in `triage`, severity-derived priority, structured
-//! sidecar) → an agent CANNOT confirm it → the user-token `work_item_triage`
-//! confirms it (with the severity + reproduction gate) → `work_item_resolve`
-//! closes a duplicate to `cancelled` and records a `duplicates` relation.
+//! sidecar) → the generic agent status path CANNOT confirm it → the
+//! user-authorized `work_item_triage` confirms it (with the severity +
+//! reproduction gate) → `work_item_resolve` closes a duplicate to `cancelled`
+//! and records a `duplicates` relation.
 //! Self-skips (via `require_test_db!`) when `PGMCP_TEST_DATABASE_URL` is unset,
 //! while still satisfying `query_inventory_vs_coverage` (which greps for a
 //! `call_tool_cli("<tool>", …)` per dispatched tool — here `work_item_triage`
@@ -27,14 +28,11 @@ use pgmcp_testing::require_test_db;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-/// Server with a real pool, a 1024-d deterministic embedder, and a configured
-/// tracker user-token (so the user-authority triage/resolve tools are testable).
+/// Server with a real pool and a 1024-d deterministic embedder.
 fn server_1024(pool: PgPool) -> McpServer {
     let db: Arc<dyn DbClient> = Arc::new(pool);
     let stats = Arc::new(StatsTracker::new());
-    let mut cfg = Config::default();
-    cfg.tracker.user_token = Some("smoke-token".to_string());
-    let config = Arc::new(ArcSwap::from_pointee(cfg));
+    let config = Arc::new(ArcSwap::from_pointee(Config::default()));
     let log_broadcaster = Arc::new(LogBroadcaster::new());
     let task_store = Arc::new(TaskStore::new());
     let embed_backend: Arc<dyn pgmcp::embed::EmbeddingBackend> =
@@ -125,10 +123,11 @@ async fn work_item_bug_triage_resolve_flow() {
             )
             .await
             .is_err(),
-        "an agent cannot move a bug to confirmed (user-token gate; no agent arm in the matrix)"
+        "the generic agent path cannot move a bug to confirmed"
     );
 
-    // ── work_item_triage with a WRONG token is refused ──
+    // ── A legacy token alone and a false user-authorization assertion are
+    //    refused before triage. ──
     assert!(
         server
             .call_tool_cli(
@@ -137,22 +136,32 @@ async fn work_item_bug_triage_resolve_flow() {
             )
             .await
             .is_err(),
-        "triage with a wrong user_token is refused (agents cannot confirm a bug)"
+        "a legacy token without user_authorized must be refused"
+    );
+    assert!(
+        server
+            .call_tool_cli(
+                "work_item_triage",
+                json!({ "public_id": bug_id, "user_authorized": false }),
+            )
+            .await
+            .is_err(),
+        "triage with user_authorized=false must be refused"
     );
 
-    // ── work_item_triage with the correct token confirms it (severity + repro
-    //    are already present from create) ──
+    // ── work_item_triage with user authorization attested confirms it
+    //    (severity + repro are already present from create). ──
     let triaged = server
         .call_tool_cli(
             "work_item_triage",
             json!({
                 "public_id": bug_id,
-                "user_token": "smoke-token",
+                "user_authorized": true,
                 "root_cause": "missing bounds check on the argv slice",
             }),
         )
         .await
-        .expect("triage with the correct token must succeed");
+        .expect("triage with user authorization attested must succeed");
     let trv: Value = serde_json::from_str(&text_of(&triaged)).expect("triage body JSON");
     assert_eq!(trv["item"]["status"].as_str(), Some("confirmed"));
     assert!(
@@ -193,7 +202,7 @@ async fn work_item_bug_triage_resolve_flow() {
         server
             .call_tool_cli(
                 "work_item_triage",
-                json!({ "public_id": bug2_id, "user_token": "smoke-token" }),
+                json!({ "public_id": bug2_id, "user_authorized": true }),
             )
             .await
             .is_err(),
@@ -202,7 +211,7 @@ async fn work_item_bug_triage_resolve_flow() {
     let t2 = server
         .call_tool_cli(
             "work_item_triage",
-            json!({ "public_id": bug2_id, "user_token": "smoke-token", "severity": "low" }),
+            json!({ "public_id": bug2_id, "user_authorized": true, "severity": "low" }),
         )
         .await
         .expect("supplying a severity at triage time satisfies the gate");
@@ -225,7 +234,7 @@ async fn work_item_bug_triage_resolve_flow() {
         server
             .call_tool_cli(
                 "work_item_triage",
-                json!({ "public_id": bug3_id, "user_token": "smoke-token" }),
+                json!({ "public_id": bug3_id, "user_authorized": true }),
             )
             .await
             .is_err(),
@@ -238,7 +247,7 @@ async fn work_item_bug_triage_resolve_flow() {
             "work_item_resolve",
             json!({
                 "public_id": bug3_id,
-                "user_token": "smoke-token",
+                "user_authorized": true,
                 "resolution": "duplicate",
                 "duplicate_of": bug_id,
                 "reason": "same root cause as the first bug",
@@ -262,16 +271,16 @@ async fn work_item_bug_triage_resolve_flow() {
         "resolution=duplicate recorded a 'duplicates' item_relation"
     );
 
-    // ── resolve with a WRONG token is refused (agents cannot close a bug) ──
+    // ── resolve with a false authorization assertion is refused. ──
     assert!(
         server
             .call_tool_cli(
                 "work_item_resolve",
-                json!({ "public_id": bug2_id, "user_token": "WRONG", "resolution": "wont_fix", "reason": "x" }),
+                json!({ "public_id": bug2_id, "user_authorized": false, "resolution": "wont_fix", "reason": "x" }),
             )
             .await
             .is_err(),
-        "resolve with a wrong user_token is refused"
+        "resolve with user_authorized=false is refused"
     );
 
     // ── 'fixed' is NOT settable via resolve — it is reached via the evidence-
@@ -280,7 +289,7 @@ async fn work_item_bug_triage_resolve_flow() {
         server
             .call_tool_cli(
                 "work_item_resolve",
-                json!({ "public_id": bug2_id, "user_token": "smoke-token", "resolution": "fixed", "reason": "x" }),
+                json!({ "public_id": bug2_id, "user_authorized": true, "resolution": "fixed", "reason": "x" }),
             )
             .await
             .is_err(),
@@ -311,7 +320,7 @@ async fn work_item_bug_triage_resolve_flow() {
         server
             .call_tool_cli(
                 "work_item_triage",
-                json!({ "public_id": "bug-smoke-task", "user_token": "smoke-token", "severity": "low", "reproduction_steps": "x" }),
+                json!({ "public_id": "bug-smoke-task", "user_authorized": true, "severity": "low", "reproduction_steps": "x" }),
             )
             .await
             .is_err(),

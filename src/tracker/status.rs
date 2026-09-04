@@ -13,12 +13,13 @@ pub enum WorkItemStatus {
     /// Created, not yet actionable (e.g. unmet dependencies / not groomed).
     Pending,
     /// A reported bug awaiting triage; not yet actionable. Agents may report
-    /// (move an item here) and propose a severity, but only a token-bearing
-    /// user may confirm it real via `work_item_triage`. Counts as open for the
-    /// completion roll-up (an untriaged bug dilutes its parent).
+    /// (move an item here) and propose a severity; the specialized
+    /// `work_item_triage` path requires an explicit user-authorization
+    /// attestation before confirming it. Counts as open for the completion
+    /// roll-up (an untriaged bug dilutes its parent).
     Triage,
     /// A bug that has been triaged and accepted — reproduced, severity set,
-    /// ready to be worked. Reached only via the user-token-gated
+    /// ready to be worked. Reached only via the user-authorized
     /// `work_item_triage` tool. Counts as open for the completion roll-up.
     Confirmed,
     /// All `depends_on` satisfied; eligible to start.

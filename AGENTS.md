@@ -35,13 +35,15 @@ arm in `src/tracker/transition.rs`. Full design:
 Bugs are first-class. Create with `kind='bug'` — it is born in `triage` and
 carries a `severity` (`critical | high | medium | low`) plus structured
 reproduction / expected-vs-actual / environment fields. A human confirms a bug
-with the user-token `work_item_triage` (`triage → confirmed`; requires a severity
-and reproduction to be present); `work_item_resolve` closes one *without* a fix
+with `work_item_triage` (`triage → confirmed`; requires `user_authorized=true`
+as an explicit agent attestation plus a severity and reproduction);
+`work_item_resolve` closes one *without* a fix
 (`→ cancelled`) with a categorized `resolution` (`wont_fix | duplicate |
 cannot_reproduce | by_design`, `duplicate` recording a `duplicates` relation). A
 *fix* is verified through the normal gatekeeper+evidence path (`fixed` is not
 settable by hand). `work_item_triage` / `work_item_resolve` / `work_item_defer`
-require `[tracker] user_token`; agents do not have it.
+require `user_authorized=true`, by which the calling agent affirms the user
+authorized that judgment. This is a gentleman's agreement, not authentication.
 
 **Ergonomics (v16).** `work_item_view` runs a fixed smart-view (`my-work` /
 `needs-triage` / `overdue` / `blocked` / `next-actionable`);
