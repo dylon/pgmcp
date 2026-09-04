@@ -5,9 +5,10 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use uuid::Uuid;
 
-use super::{WorkItemRow, fetch_constraint_edges, get_work_item_subtree};
-use crate::scheduler::{SchedulableTask, SchedulePlan};
+use super::{WorkItemOpError, WorkItemRow, allocate_board_position_in_tx, get_work_item_subtree};
+use crate::scheduler::{BlockedTask, PrerequisiteBlocker, SchedulableTask, SchedulePlan};
 
 /// Resolve the milestone that governs an item, including an assignment made
 /// by an ancestor outside a subsequently filtered subtree. The nearest direct
@@ -48,6 +49,7 @@ pub struct ScheduleProjection {
     pub input_version: i64,
     pub unit_prior_seconds: f64,
     pub tasks: Vec<SchedulableTask>,
+    pub blocked_tasks: Vec<BlockedTask>,
     pub issues: Vec<String>,
     pub incumbent_ids: Vec<i64>,
 }
@@ -59,8 +61,26 @@ struct EffortAggregate {
     spawned_items: i64,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct ProjectionEdge {
+    pre: i64,
+    post: i64,
+    satisfaction_gate: String,
+    prerequisite_public_id: String,
+    prerequisite_status: String,
+}
+
+fn gate_satisfied(gate: &str, status: &str) -> bool {
+    match gate {
+        "verified" => status == "verified",
+        "claimed_done" => matches!(status, "claimed_done" | "verifying" | "verified"),
+        _ => false,
+    }
+}
+
 const CLOSED_STATUSES: &[&str] = &[
     "claimed_done",
+    "verifying",
     "verified",
     "deferred",
     "cancelled",
@@ -153,7 +173,29 @@ pub async fn load_schedule_projection(
         .map(|aggregate| (aggregate.item_id, aggregate))
         .collect();
 
-    let edges = fetch_constraint_edges(pool, Some(epic.id)).await?;
+    // The dependent belongs to this epic; the prerequisite may belong to any
+    // epic or project. This is the cross-epic projection boundary.
+    let edges: Vec<ProjectionEdge> = sqlx::query_as(
+        "WITH RECURSIVE subtree AS (
+           SELECT id FROM work_items WHERE id = $1
+           UNION ALL SELECT child.id FROM work_items child
+             JOIN subtree ON child.parent_id = subtree.id
+         ), edges AS (
+           SELECT to_item_id AS pre, from_item_id AS post, satisfaction_gate
+             FROM item_relations WHERE relation_type = 'depends_on'
+           UNION ALL
+           SELECT from_item_id AS pre, to_item_id AS post, satisfaction_gate
+             FROM item_relations WHERE relation_type = 'blocks'
+         )
+         SELECT e.pre, e.post, e.satisfaction_gate,
+                prerequisite.public_id AS prerequisite_public_id,
+                prerequisite.status AS prerequisite_status
+         FROM edges e JOIN subtree dependent ON dependent.id = e.post
+         JOIN work_items prerequisite ON prerequisite.id = e.pre",
+    )
+    .bind(epic.id)
+    .fetch_all(pool)
+    .await?;
     let mut issues = Vec::new();
     let mut tasks = Vec::new();
     for row in &rows {
@@ -205,6 +247,7 @@ pub async fn load_schedule_projection(
             milestone_id,
             milestone_rank,
             priority: row.priority,
+            board_position: row.board_position,
             weight,
             percent_complete: u8::try_from(row.claimed_percent).unwrap_or(0).min(100),
             dependencies: Vec::new(),
@@ -216,28 +259,90 @@ pub async fn load_schedule_projection(
     }
 
     let task_ids: HashSet<i64> = tasks.iter().map(|task| task.id).collect();
-    for (pre, post) in &edges {
-        if let Some(task) = tasks.iter_mut().find(|task| task.id == *post) {
-            if task_ids.contains(pre) {
-                task.dependencies.push(*pre);
-            } else if by_id
-                .get(pre)
-                .is_some_and(|dependency| !CLOSED_STATUSES.contains(&dependency.status.as_str()))
-            {
+    let mut blockers = HashMap::<i64, Vec<PrerequisiteBlocker>>::new();
+    for edge in &edges {
+        if let Some(task) = tasks.iter_mut().find(|task| task.id == edge.post) {
+            if task_ids.contains(&edge.pre) {
+                task.dependencies.push(edge.pre);
+            } else if !gate_satisfied(&edge.satisfaction_gate, &edge.prerequisite_status) {
                 task.blocked = true;
+                blockers
+                    .entry(task.id)
+                    .or_default()
+                    .push(PrerequisiteBlocker {
+                        public_id: edge.prerequisite_public_id.clone(),
+                        status: edge.prerequisite_status.clone(),
+                        satisfaction_gate: edge.satisfaction_gate.clone(),
+                        external: !by_id.contains_key(&edge.pre),
+                    });
                 issues.push(format!(
-                    "{} has an unavailable prerequisite {}; decompose/approve/estimate it before rescheduling",
+                    "{} waits for prerequisite {} to reach {} (currently {})",
                     task.public_id,
-                    by_id.get(pre).map_or("outside the executable projection", |row| row.public_id.as_str())
+                    edge.prerequisite_public_id,
+                    edge.satisfaction_gate,
+                    edge.prerequisite_status,
                 ));
             }
+        }
+    }
+    // If A is externally blocked and B depends on A, both stay visible in the
+    // structured blocked list while unrelated ready work remains schedulable.
+    loop {
+        let blocked_ids: HashSet<i64> = blockers.keys().copied().collect();
+        let additions: Vec<(i64, PrerequisiteBlocker)> = tasks
+            .iter()
+            .filter(|task| !blockers.contains_key(&task.id))
+            .filter_map(|task| {
+                let dep = task
+                    .dependencies
+                    .iter()
+                    .find(|dep| blocked_ids.contains(dep))?;
+                let label = tasks
+                    .iter()
+                    .find(|candidate| candidate.id == *dep)
+                    .map_or_else(|| dep.to_string(), |candidate| candidate.public_id.clone());
+                Some((
+                    task.id,
+                    PrerequisiteBlocker {
+                        public_id: label,
+                        status: "blocked".to_string(),
+                        satisfaction_gate: "runnable".to_string(),
+                        external: false,
+                    },
+                ))
+            })
+            .collect();
+        if additions.is_empty() {
+            break;
+        }
+        for (id, blocker) in additions {
+            blockers.entry(id).or_default().push(blocker);
         }
     }
     for task in &mut tasks {
         task.dependencies.sort_unstable();
         task.dependencies.dedup();
     }
+    let mut blocked_tasks = Vec::new();
+    tasks.retain(|task| {
+        if let Some(task_blockers) = blockers.remove(&task.id) {
+            blocked_tasks.push(BlockedTask {
+                public_id: task.public_id.clone(),
+                title: task.title.clone(),
+                blockers: task_blockers,
+            });
+            false
+        } else {
+            true
+        }
+    });
+    let runnable_ids: HashSet<i64> = tasks.iter().map(|task| task.id).collect();
+    for task in &mut tasks {
+        task.dependencies.retain(|dep| runnable_ids.contains(dep));
+        task.blocked = false;
+    }
     tasks.sort_by_key(|task| task.id);
+    blocked_tasks.sort_by(|a, b| a.public_id.cmp(&b.public_id));
 
     let incumbent_ids = agent_id.map_or_else(Vec::new, |agent| {
         tasks
@@ -258,12 +363,14 @@ pub async fn load_schedule_projection(
     struct RevisionInput<'a> {
         epic_id: i64,
         tasks: &'a [SchedulableTask],
+        blocked_tasks: &'a [BlockedTask],
         issues: &'a [String],
         unit_prior_seconds: f64,
     }
     let bytes = serde_json::to_vec(&RevisionInput {
         epic_id: epic.id,
         tasks: &tasks,
+        blocked_tasks: &blocked_tasks,
         issues: &issues,
         unit_prior_seconds,
     })
@@ -286,6 +393,7 @@ pub async fn load_schedule_projection(
         input_revision,
         unit_prior_seconds,
         tasks,
+        blocked_tasks,
         issues,
         incumbent_ids,
     })
@@ -327,4 +435,519 @@ pub async fn persist_schedule_revision(
     .bind(created_by)
     .fetch_one(pool)
     .await
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+pub struct TransferProposalRow {
+    pub id: i64,
+    pub item_id: i64,
+    pub source_epic_id: i64,
+    pub target_epic_id: i64,
+    pub old_parent_id: Option<i64>,
+    pub new_parent_id: i64,
+    pub source_version: i64,
+    pub target_version: i64,
+    #[serde(skip_serializing)]
+    pub snapshot_text: String,
+    pub snapshot_sha256: String,
+    pub requested_by: String,
+    pub rationale: String,
+    pub impact: String,
+    pub checkpoint_note: Option<String>,
+    pub status: String,
+    pub reviewed_by: Option<String>,
+    pub approval_client_fingerprint: Option<String>,
+    pub approval_session_id: Option<String>,
+    pub approval_request_nonce: Option<Uuid>,
+    pub review_reason: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub reviewed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+const TRANSFER_COLS: &str = "id, item_id, source_epic_id, target_epic_id,
+    old_parent_id, new_parent_id, source_version, target_version,
+    snapshot::text AS snapshot_text, snapshot_sha256, requested_by, rationale,
+    impact, checkpoint_note, status, reviewed_by, approval_client_fingerprint,
+    approval_session_id, approval_request_nonce, review_reason, created_at,
+    expires_at, reviewed_at";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferProposalResult {
+    pub proposal: Option<TransferProposalRow>,
+    pub item_count: i64,
+    pub active_items: i64,
+    pub source_epic_id: i64,
+    pub target_epic_id: i64,
+    pub snapshot_sha256: String,
+    pub dry_run: bool,
+}
+
+/// Create an immutable, expiring snapshot for a cross-epic move. The proposal
+/// is not authority: only a later direct trusted-client elicitation or the
+/// authenticated operator route can consume it.
+pub async fn create_transfer_proposal(
+    pool: &PgPool,
+    item_id: i64,
+    source_epic_id: i64,
+    target_epic_id: i64,
+    new_parent_id: i64,
+    requested_by: &str,
+    rationale: &str,
+    impact: &str,
+    checkpoint_note: Option<&str>,
+    dry_run: bool,
+) -> Result<TransferProposalResult, WorkItemOpError> {
+    if requested_by.trim().is_empty() || rationale.trim().is_empty() || impact.trim().is_empty() {
+        return Err(WorkItemOpError::Planning(
+            "requested_by, rationale, and impact must be non-empty".to_string(),
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(5784677197885690434)")
+        .execute(&mut *tx)
+        .await?;
+    let source: (Option<i32>, String, Option<i64>) = sqlx::query_as(
+        "SELECT project_id, kind, parent_id
+         FROM work_items WHERE id = $1 FOR UPDATE",
+    )
+    .bind(item_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(WorkItemOpError::NotFound)?;
+    if source.1 == "epic" {
+        return Err(WorkItemOpError::Planning(
+            "nested epic transfer is not supported".to_string(),
+        ));
+    }
+    let actual_source_epic: Option<i64> = sqlx::query_scalar(
+        "WITH RECURSIVE lineage AS (
+           SELECT id, parent_id, kind, 0 AS depth, ARRAY[id] AS path
+             FROM work_items WHERE id = $1
+           UNION ALL SELECT parent.id, parent.parent_id, parent.kind, child.depth + 1,
+                            child.path || parent.id
+             FROM work_items parent JOIN lineage child ON parent.id = child.parent_id
+             WHERE NOT parent.id = ANY(child.path)
+         ) SELECT id FROM lineage WHERE kind = 'epic' ORDER BY depth LIMIT 1",
+    )
+    .bind(item_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let actual_target_epic: Option<i64> = sqlx::query_scalar(
+        "WITH RECURSIVE lineage AS (
+           SELECT id, parent_id, kind, 0 AS depth, ARRAY[id] AS path
+             FROM work_items WHERE id = $1
+           UNION ALL SELECT parent.id, parent.parent_id, parent.kind, child.depth + 1,
+                            child.path || parent.id
+             FROM work_items parent JOIN lineage child ON parent.id = child.parent_id
+             WHERE NOT parent.id = ANY(child.path)
+         ) SELECT id FROM lineage WHERE kind = 'epic' ORDER BY depth LIMIT 1",
+    )
+    .bind(new_parent_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if actual_source_epic != Some(source_epic_id) || actual_target_epic != Some(target_epic_id) {
+        return Err(WorkItemOpError::Planning(
+            "source_epic_id or target_epic_id does not match the current hierarchy".to_string(),
+        ));
+    }
+    if source_epic_id == target_epic_id {
+        return Err(WorkItemOpError::Planning(
+            "same-epic moves must use the governed reparent operation".to_string(),
+        ));
+    }
+    let (contains_nested_epic, target_inside_subtree): (bool, bool) = sqlx::query_as(
+        "WITH RECURSIVE subtree AS (
+           SELECT id, ARRAY[id] AS path FROM work_items WHERE id = $1
+           UNION ALL SELECT child.id, subtree.path || child.id
+             FROM work_items child JOIN subtree ON child.parent_id = subtree.id
+             WHERE NOT child.id = ANY(subtree.path)
+         ) SELECT
+           EXISTS (SELECT 1 FROM subtree JOIN work_items w USING (id)
+                   WHERE subtree.id <> $1 AND w.kind = 'epic'),
+           EXISTS (SELECT 1 FROM subtree WHERE id = $2)",
+    )
+    .bind(item_id)
+    .bind(new_parent_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if contains_nested_epic {
+        return Err(WorkItemOpError::Planning(
+            "transfer subtree contains a nested epic; epic ownership boundaries cannot move inside a task transfer"
+                .to_string(),
+        ));
+    }
+    if target_inside_subtree {
+        return Err(WorkItemOpError::Planning(
+            "transfer target is inside the moved subtree and would create a hierarchy cycle"
+                .to_string(),
+        ));
+    }
+    let source_version: i64 =
+        sqlx::query_scalar("SELECT schedule_version FROM work_items WHERE id = $1 FOR UPDATE")
+            .bind(source_epic_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let (target_project, target_version): (Option<i32>, i64) = sqlx::query_as(
+        "SELECT project_id, schedule_version FROM work_items WHERE id = $1 FOR UPDATE",
+    )
+    .bind(target_epic_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let parent_project: Option<i32> =
+        sqlx::query_scalar("SELECT project_id FROM work_items WHERE id = $1")
+            .bind(new_parent_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if source.0 != target_project || source.0 != parent_project {
+        return Err(WorkItemOpError::Planning(
+            "cross-epic transfer is limited to epics in the same project".to_string(),
+        ));
+    }
+    let (item_count, active_count): (i64, i64) = sqlx::query_as(
+        "WITH RECURSIVE subtree AS (
+           SELECT id FROM work_items WHERE id = $1
+           UNION ALL SELECT child.id FROM work_items child
+             JOIN subtree ON child.parent_id = subtree.id
+         ) SELECT COUNT(*)::bigint,
+                  COUNT(*) FILTER (WHERE w.status = 'in_progress'
+                    OR (w.claimed_by IS NOT NULL AND w.lease_expires_at >= NOW()))::bigint
+           FROM work_items w JOIN subtree s ON s.id = w.id",
+    )
+    .bind(item_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active_count > 0 && checkpoint_note.is_none_or(|note| note.trim().is_empty()) {
+        return Err(WorkItemOpError::Planning(
+            "transferring active work requires a non-empty checkpoint_note".to_string(),
+        ));
+    }
+    let snapshot_text: String = sqlx::query_scalar(
+        "WITH RECURSIVE subtree AS (
+           SELECT id FROM work_items WHERE id = $1
+           UNION ALL SELECT child.id FROM work_items child
+             JOIN subtree ON child.parent_id = subtree.id
+         ) SELECT jsonb_build_object(
+             'item_id', $1, 'source_epic_id', $2, 'target_epic_id', $3,
+             'new_parent_id', $4, 'source_version', $5, 'target_version', $6,
+             'subtree', COALESCE(jsonb_agg(jsonb_build_object(
+               'id', w.id, 'public_id', w.public_id, 'parent_id', w.parent_id,
+               'status', w.status, 'milestone_id', w.milestone_id,
+               'board_position', w.board_position) ORDER BY w.id), '[]'::jsonb)
+           )::text FROM work_items w JOIN subtree s ON s.id = w.id",
+    )
+    .bind(item_id)
+    .bind(source_epic_id)
+    .bind(target_epic_id)
+    .bind(new_parent_id)
+    .bind(source_version)
+    .bind(target_version)
+    .fetch_one(&mut *tx)
+    .await?;
+    let digest = format!("{:x}", Sha256::digest(snapshot_text.as_bytes()));
+    if dry_run {
+        tx.rollback().await?;
+        return Ok(TransferProposalResult {
+            proposal: None,
+            item_count,
+            active_items: active_count,
+            source_epic_id,
+            target_epic_id,
+            snapshot_sha256: digest,
+            dry_run: true,
+        });
+    }
+    let proposal = sqlx::query_as::<_, TransferProposalRow>(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO work_item_transfer_proposals
+          (item_id, source_epic_id, target_epic_id, old_parent_id, new_parent_id,
+           source_version, target_version, snapshot, snapshot_sha256, requested_by,
+           rationale, impact, checkpoint_note)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13)
+         RETURNING {TRANSFER_COLS}"
+    )))
+    .bind(item_id)
+    .bind(source_epic_id)
+    .bind(target_epic_id)
+    .bind(source.2)
+    .bind(new_parent_id)
+    .bind(source_version)
+    .bind(target_version)
+    .bind(snapshot_text)
+    .bind(&digest)
+    .bind(requested_by.trim())
+    .bind(rationale.trim())
+    .bind(impact.trim())
+    .bind(checkpoint_note.map(str::trim))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(TransferProposalResult {
+        proposal: Some(proposal),
+        item_count,
+        active_items: active_count,
+        source_epic_id,
+        target_epic_id,
+        snapshot_sha256: digest,
+        dry_run: false,
+    })
+}
+
+pub async fn get_transfer_proposal(
+    pool: &PgPool,
+    proposal_id: i64,
+) -> Result<Option<TransferProposalRow>, sqlx::Error> {
+    sqlx::query_as::<_, TransferProposalRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {TRANSFER_COLS} FROM work_item_transfer_proposals WHERE id = $1"
+    )))
+    .bind(proposal_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferApproval<'a> {
+    pub reviewed_by: &'a str,
+    pub client_fingerprint: &'a str,
+    pub session_id: Option<&'a str>,
+    pub request_nonce: Uuid,
+    pub reason: Option<&'a str>,
+}
+
+/// Consume one proposal exactly once. Epic version locks make the immutable
+/// snapshot check and hierarchy mutation atomic with concurrent scheduler
+/// inputs. No agent-supplied approval value reaches this function.
+pub async fn approve_transfer_proposal(
+    pool: &PgPool,
+    proposal_id: i64,
+    approval: TransferApproval<'_>,
+) -> Result<TransferProposalRow, WorkItemOpError> {
+    approve_transfer_proposal_with_audit(pool, proposal_id, approval, None).await
+}
+
+/// Operator variant that commits the closed-vocabulary web audit row in the
+/// same transaction as proposal consumption and hierarchy migration.
+pub async fn approve_transfer_proposal_with_audit(
+    pool: &PgPool,
+    proposal_id: i64,
+    approval: TransferApproval<'_>,
+    audit: Option<&crate::api::audit::AuditEntry>,
+) -> Result<TransferProposalRow, WorkItemOpError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(5784677197885690434)")
+        .execute(&mut *tx)
+        .await?;
+    let proposal = sqlx::query_as::<_, TransferProposalRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {TRANSFER_COLS} FROM work_item_transfer_proposals WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(proposal_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(WorkItemOpError::Planning(
+        "transfer proposal not found".to_string(),
+    ))?;
+    if proposal.status != "proposed" {
+        return Err(WorkItemOpError::Planning(format!(
+            "transfer proposal is already {} and cannot be reused",
+            proposal.status
+        )));
+    }
+    if proposal.expires_at <= chrono::Utc::now() {
+        sqlx::query(
+            "UPDATE work_item_transfer_proposals
+             SET status = 'expired', reviewed_at = NOW() WHERE id = $1",
+        )
+        .bind(proposal.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Err(WorkItemOpError::Planning(
+            "transfer proposal expired; create a fresh immutable snapshot".to_string(),
+        ));
+    }
+    let snapshot_digest = format!("{:x}", Sha256::digest(proposal.snapshot_text.as_bytes()));
+    if snapshot_digest != proposal.snapshot_sha256 {
+        sqlx::query(
+            "UPDATE work_item_transfer_proposals
+             SET status = 'stale', reviewed_at = NOW() WHERE id = $1",
+        )
+        .bind(proposal.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Err(WorkItemOpError::Planning(
+            "transfer proposal snapshot failed its SHA-256 integrity check".to_string(),
+        ));
+    }
+    let versions: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, schedule_version FROM work_items WHERE id = ANY($1)
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(vec![proposal.source_epic_id, proposal.target_epic_id])
+    .fetch_all(&mut *tx)
+    .await?;
+    let source_current = versions
+        .iter()
+        .find(|(id, _)| *id == proposal.source_epic_id)
+        .map(|(_, version)| *version);
+    let target_current = versions
+        .iter()
+        .find(|(id, _)| *id == proposal.target_epic_id)
+        .map(|(_, version)| *version);
+    if source_current != Some(proposal.source_version)
+        || target_current != Some(proposal.target_version)
+    {
+        sqlx::query(
+            "UPDATE work_item_transfer_proposals
+             SET status = 'stale', reviewed_at = NOW() WHERE id = $1",
+        )
+        .bind(proposal.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Err(WorkItemOpError::Planning(
+            "transfer proposal is stale because a source or target epic changed".to_string(),
+        ));
+    }
+    let current_parent: Option<i64> =
+        sqlx::query_scalar("SELECT parent_id FROM work_items WHERE id = $1 FOR UPDATE")
+            .bind(proposal.item_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if current_parent != proposal.old_parent_id {
+        sqlx::query(
+            "UPDATE work_item_transfer_proposals
+             SET status = 'stale', reviewed_at = NOW() WHERE id = $1",
+        )
+        .bind(proposal.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Err(WorkItemOpError::Planning(
+            "transfer proposal is stale because the item parent changed".to_string(),
+        ));
+    }
+    let target_position =
+        allocate_board_position_in_tx(&mut tx, Some(proposal.new_parent_id), None).await?;
+    sqlx::query(
+        "UPDATE work_items SET parent_id = $2,
+           root_id = (SELECT COALESCE(root_id, id) FROM work_items WHERE id = $2),
+           board_position = $3, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(proposal.item_id)
+    .bind(proposal.new_parent_id)
+    .bind(target_position)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "WITH RECURSIVE moved AS (
+           SELECT id, COALESCE(root_id, id) AS new_root FROM work_items WHERE id = $1
+           UNION ALL SELECT child.id, moved.new_root FROM work_items child
+             JOIN moved ON child.parent_id = moved.id
+         ) UPDATE work_items w SET root_id = moved.new_root, updated_at = NOW()
+           FROM moved WHERE w.id = moved.id AND w.id <> $1",
+    )
+    .bind(proposal.item_id)
+    .execute(&mut *tx)
+    .await?;
+    // Milestones are epic-local. Preserve assignments to milestones in the
+    // target epic and clear every source-epic assignment in the moved subtree.
+    sqlx::query(
+        "WITH RECURSIVE moved AS (
+           SELECT id FROM work_items WHERE id = $1
+           UNION ALL SELECT child.id FROM work_items child JOIN moved ON child.parent_id = moved.id
+         ), target AS (
+           SELECT id FROM work_items WHERE id = $2
+           UNION ALL SELECT child.id FROM work_items child JOIN target ON child.parent_id = target.id
+         ) UPDATE work_items w SET milestone_id = NULL, updated_at = NOW()
+           WHERE w.id IN (SELECT id FROM moved) AND w.milestone_id IS NOT NULL
+             AND w.milestone_id NOT IN (SELECT id FROM target)",
+    )
+    .bind(proposal.item_id)
+    .bind(proposal.target_epic_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO work_item_reparent_history
+          (item_id, old_parent_id, new_parent_id, phase, changed_by,
+           rationale, impact, checkpoint_note, proposal_id)
+         VALUES ($1,$2,$3,'transfer',$4,$5,$6,$7,$8)",
+    )
+    .bind(proposal.item_id)
+    .bind(proposal.old_parent_id)
+    .bind(proposal.new_parent_id)
+    .bind(approval.reviewed_by)
+    .bind(&proposal.rationale)
+    .bind(&proposal.impact)
+    .bind(&proposal.checkpoint_note)
+    .bind(proposal.id)
+    .execute(&mut *tx)
+    .await?;
+    let updated = sqlx::query_as::<_, TransferProposalRow>(sqlx::AssertSqlSafe(format!(
+        "UPDATE work_item_transfer_proposals SET status = 'approved', reviewed_by = $2,
+           approval_client_fingerprint = $3, approval_session_id = $4,
+           approval_request_nonce = $5, review_reason = $6,
+           reviewed_at = NOW() WHERE id = $1 RETURNING {TRANSFER_COLS}"
+    )))
+    .bind(proposal.id)
+    .bind(approval.reviewed_by)
+    .bind(approval.client_fingerprint)
+    .bind(approval.session_id)
+    .bind(approval.request_nonce)
+    .bind(approval.reason.map(str::trim))
+    .fetch_one(&mut *tx)
+    .await?;
+    if let Some(entry) = audit {
+        crate::api::audit::audit_write_tx(&mut tx, entry).await?;
+    }
+    tx.commit().await?;
+    Ok(updated)
+}
+
+pub async fn reject_transfer_proposal(
+    pool: &PgPool,
+    proposal_id: i64,
+    reviewed_by: &str,
+    client_fingerprint: &str,
+    session_id: Option<&str>,
+    request_nonce: Uuid,
+    reason: Option<&str>,
+) -> Result<TransferProposalRow, WorkItemOpError> {
+    let row = sqlx::query_as::<_, TransferProposalRow>(sqlx::AssertSqlSafe(format!(
+        "UPDATE work_item_transfer_proposals SET status = 'rejected', reviewed_by = $2,
+         approval_client_fingerprint = $3, approval_session_id = $4,
+         approval_request_nonce = $5, review_reason = $6, reviewed_at = NOW()
+         WHERE id = $1 AND status = 'proposed' AND expires_at > NOW()
+         RETURNING {TRANSFER_COLS}"
+    )))
+    .bind(proposal_id)
+    .bind(reviewed_by)
+    .bind(client_fingerprint)
+    .bind(session_id)
+    .bind(request_nonce)
+    .bind(reason.map(str::trim))
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| {
+        WorkItemOpError::Planning("proposal is missing, expired, or already consumed".to_string())
+    })?;
+    Ok(row)
+}
+
+#[cfg(test)]
+mod planner_v2_tests {
+    use super::gate_satisfied;
+
+    #[test]
+    fn dependency_gate_truth_table_is_fail_closed() {
+        assert!(gate_satisfied("verified", "verified"));
+        assert!(!gate_satisfied("verified", "claimed_done"));
+        for status in ["claimed_done", "verifying", "verified"] {
+            assert!(gate_satisfied("claimed_done", status));
+        }
+        for status in ["deferred", "cancelled", "rejected", "pending"] {
+            assert!(!gate_satisfied("verified", status));
+            assert!(!gate_satisfied("claimed_done", status));
+        }
+        assert!(!gate_satisfied("unknown", "verified"));
+    }
 }

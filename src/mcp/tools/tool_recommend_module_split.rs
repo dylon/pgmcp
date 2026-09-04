@@ -158,9 +158,8 @@ pub async fn tool_recommend_module_split(
                 "topic_group_count": valid_groups.len(),
                 "severity": "low",
                 "verdict": "cohesive",
-                "why_it_matters": format!(
-                    "Large but cohesive: not a split candidate. Add tests to lock in behavior."
-                ),
+                "why_it_matters":
+                    "Large but cohesive: not a split candidate. Add tests to lock in behavior.",
                 "recommended_fix": fix_json,
             }));
             continue;

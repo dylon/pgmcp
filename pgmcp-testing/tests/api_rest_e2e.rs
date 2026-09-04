@@ -9,8 +9,57 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use pgmcp::db::queries::{NewWorkItem, create_transfer_proposal, insert_work_item};
 use pgmcp_testing::require_test_db;
+use rmcp::model::{
+    CallToolRequestParams, ClientCapabilities, ClientInfo, CreateElicitationRequestParams,
+    CreateElicitationResult, ElicitationAction, Implementation,
+};
+use rmcp::service::RequestContext;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::{ClientHandler, ErrorData as McpError, RoleClient, ServiceExt};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+
+#[derive(Clone, Copy)]
+struct TrustedClientConfig<'a> {
+    name: &'a str,
+    executable: &'a Path,
+    sha256: &'a str,
+}
+
+#[derive(Clone)]
+struct ApprovingTestClient;
+
+impl ClientHandler for ApprovingTestClient {
+    fn get_info(&self) -> ClientInfo {
+        ClientInfo::new(
+            ClientCapabilities::builder().enable_elicitation().build(),
+            Implementation::new("pgmcp-approval-e2e", "1.0"),
+        )
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: CreateElicitationRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<CreateElicitationResult, McpError> {
+        let request_json = serde_json::to_value(&request).expect("serialize elicitation request");
+        let message = request_json["message"]
+            .as_str()
+            .expect("form elicitation message");
+        assert!(message.contains("AUTHORITATIVE TRANSFER APPROVAL"));
+        assert!(message.contains("Immutable snapshot SHA-256"));
+        Ok(CreateElicitationResult {
+            action: ElicitationAction::Accept,
+            content: Some(serde_json::json!({
+                "decision": "approve",
+                "reason": "approved in trusted MCP client test UI",
+            })),
+            meta: None,
+        })
+    }
+}
 
 fn find_pgmcp_binary() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("PGMCP_TEST_BIN") {
@@ -65,6 +114,8 @@ fn write_daemon_config_ext(
     db_url: &str,
     mcp_port: u16,
     digest_enabled: bool,
+    operator_token: Option<&str>,
+    trusted_client: Option<TrustedClientConfig<'_>>,
 ) -> PathBuf {
     let (db_host, db_port, db_user, db_pass, db_name) = parse_postgres_url(db_url);
     let cfg_dir = home.join(".config").join("pgmcp");
@@ -92,6 +143,25 @@ fn write_daemon_config_ext(
     if digest_enabled {
         toml.push_str("\n[digest]\nenabled = true\nprompt = true\n");
     }
+    if let Some(token) = operator_token {
+        toml.push_str("\n[webui]\n");
+        toml.push_str("enabled = true\n");
+        toml.push_str(&format!("token = \"{}\"\n", token));
+        toml.push_str("writes_enabled = true\n");
+        toml.push_str(&format!(
+            "allowed_origins = [\"http://127.0.0.1:{}\"]\n",
+            mcp_port
+        ));
+    }
+    if let Some(trusted) = trusted_client {
+        toml.push_str("\n[[tracker.trusted_approval_clients]]\n");
+        toml.push_str(&format!("client_name = \"{}\"\n", trusted.name));
+        toml.push_str(&format!(
+            "executable = \"{}\"\n",
+            trusted.executable.display()
+        ));
+        toml.push_str(&format!("sha256 = \"{}\"\n", trusted.sha256));
+    }
     let path = cfg_dir.join("config.toml");
     std::fs::write(&path, toml).expect("write config");
     path
@@ -117,19 +187,39 @@ impl Drop for DaemonHandle {
 }
 
 fn spawn_daemon(db_url: &str) -> Option<DaemonHandle> {
-    spawn_daemon_ext(db_url, false)
+    spawn_daemon_ext(db_url, false, None, None)
 }
 
 /// Spawn a daemon with the proactive digest enabled (`[digest] enabled=true`).
 fn spawn_daemon_with_digest(db_url: &str) -> Option<DaemonHandle> {
-    spawn_daemon_ext(db_url, true)
+    spawn_daemon_ext(db_url, true, None, None)
 }
 
-fn spawn_daemon_ext(db_url: &str, digest_enabled: bool) -> Option<DaemonHandle> {
+fn spawn_daemon_with_authorities(
+    db_url: &str,
+    token: &str,
+    trusted_client: TrustedClientConfig<'_>,
+) -> Option<DaemonHandle> {
+    spawn_daemon_ext(db_url, false, Some(token), Some(trusted_client))
+}
+
+fn spawn_daemon_ext(
+    db_url: &str,
+    digest_enabled: bool,
+    operator_token: Option<&str>,
+    trusted_client: Option<TrustedClientConfig<'_>>,
+) -> Option<DaemonHandle> {
     let binary = find_pgmcp_binary()?;
     let home = TempDir::new().expect("tempdir");
     let port = ephemeral_port();
-    let config_path = write_daemon_config_ext(home.path(), db_url, port, digest_enabled);
+    let config_path = write_daemon_config_ext(
+        home.path(),
+        db_url,
+        port,
+        digest_enabled,
+        operator_token,
+        trusted_client,
+    );
 
     let mut cmd = Command::new(&binary);
     cmd.arg("-c")
@@ -402,6 +492,272 @@ async fn rest_api_concurrent_requests_share_daemon_resources() {
     while let Some(r) = joinset.join_next().await {
         r.expect("task");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transfer_approval_requires_header_authority_and_consumes_once() {
+    let db = require_test_db!();
+    let pool = db.pool();
+    let project_id: i32 = sqlx::query_scalar(
+        "INSERT INTO projects (workspace_path, path, name)
+         VALUES ('/tmp/rest-transfer-e2e', '/tmp/rest-transfer-e2e', 'rest-transfer-e2e')
+         RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("create transfer project");
+    let source_epic = insert_work_item(
+        pool,
+        NewWorkItem {
+            public_id: "rest-transfer-source-epic",
+            project_id: Some(project_id),
+            kind: "epic",
+            title: "REST transfer source epic",
+            created_by: Some("rest-transfer-e2e"),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create source epic");
+    let target_epic = insert_work_item(
+        pool,
+        NewWorkItem {
+            public_id: "rest-transfer-target-epic",
+            project_id: Some(project_id),
+            kind: "epic",
+            title: "REST transfer target epic",
+            created_by: Some("rest-transfer-e2e"),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create target epic");
+    let item_id = insert_work_item(
+        pool,
+        NewWorkItem {
+            public_id: "rest-transfer-item",
+            parent_id: Some(source_epic),
+            project_id: Some(project_id),
+            kind: "task",
+            title: "REST transfer item",
+            weight: 1.0,
+            scope_classification: "planned",
+            scope_rationale: Some("accepted REST transfer fixture"),
+            created_by: Some("rest-transfer-e2e"),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create transfer item");
+    let proposal = create_transfer_proposal(
+        pool,
+        item_id,
+        source_epic,
+        target_epic,
+        target_epic,
+        "rest-transfer-e2e",
+        "move ownership to the target epic",
+        "both epic schedules are invalidated",
+        None,
+        false,
+    )
+    .await
+    .expect("create transfer proposal")
+    .proposal
+    .expect("persisted proposal");
+    let mcp_item_id = insert_work_item(
+        pool,
+        NewWorkItem {
+            public_id: "mcp-transfer-item",
+            parent_id: Some(source_epic),
+            project_id: Some(project_id),
+            kind: "task",
+            title: "MCP transfer item",
+            weight: 1.0,
+            scope_classification: "planned",
+            scope_rationale: Some("accepted MCP transfer fixture"),
+            created_by: Some("mcp-transfer-e2e"),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create MCP transfer item");
+    let mcp_proposal = create_transfer_proposal(
+        pool,
+        mcp_item_id,
+        source_epic,
+        target_epic,
+        target_epic,
+        "mcp-transfer-e2e",
+        "move ownership through trusted client elicitation",
+        "both epic schedules are invalidated",
+        None,
+        false,
+    )
+    .await
+    .expect("create MCP transfer proposal")
+    .proposal
+    .expect("persisted MCP proposal");
+
+    let token = "transfer-e2e-operator-token";
+    let test_executable = std::env::current_exe()
+        .expect("current test executable")
+        .canonicalize()
+        .expect("canonical test executable");
+    let test_executable_sha256 = format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(&test_executable).expect("read current test executable"))
+    );
+    let trusted_client = TrustedClientConfig {
+        name: "pgmcp-approval-e2e",
+        executable: &test_executable,
+        sha256: &test_executable_sha256,
+    };
+    let Some(daemon) = spawn_daemon_with_authorities(&db.connection_url(), token, trusted_client)
+    else {
+        eprintln!("SKIPPED: pgmcp binary not found");
+        return;
+    };
+    wait_for_listen(daemon.port, Duration::from_secs(20)).await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{}", daemon.port);
+    let url = format!(
+        "http://127.0.0.1:{}/api/work_item_transfers/{}/approve",
+        daemon.port, proposal.id
+    );
+
+    // The outer operator middleware accepts query tokens for ordinary console
+    // requests, but the judgment endpoint itself must still reject one.
+    let query_only = client
+        .post(format!("{url}?token={token}"))
+        .header("Origin", &origin)
+        .json(&serde_json::json!({"reason": "query tokens are not authority"}))
+        .send()
+        .await
+        .expect("send query-token approval attempt");
+    assert_eq!(query_only.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let still_proposed: String =
+        sqlx::query_scalar("SELECT status FROM work_item_transfer_proposals WHERE id = $1")
+            .bind(proposal.id)
+            .fetch_one(pool)
+            .await
+            .expect("read refused proposal");
+    assert_eq!(still_proposed, "proposed");
+
+    let approved = client
+        .post(&url)
+        .header("Origin", &origin)
+        .bearer_auth(token)
+        .json(&serde_json::json!({"reason": "reviewed by the operator"}))
+        .send()
+        .await
+        .expect("send authoritative approval");
+    let approved_status = approved.status();
+    let approved_text = approved.text().await.expect("approval response body");
+    assert!(
+        approved_status.is_success(),
+        "header-authorized approval failed: {} {}",
+        approved_status,
+        approved_text
+    );
+    let body: serde_json::Value = serde_json::from_str(&approved_text).expect("approval JSON");
+    assert_eq!(
+        body["authoritative_channel"].as_str(),
+        Some("authenticated_operator_rest")
+    );
+    assert_eq!(body["proposal"]["status"].as_str(), Some("approved"));
+    assert_eq!(
+        body["proposal"]["approval_client_fingerprint"].as_str(),
+        Some("webui-token+origin")
+    );
+
+    let moved_parent: Option<i64> =
+        sqlx::query_scalar("SELECT parent_id FROM work_items WHERE id = $1")
+            .bind(item_id)
+            .fetch_one(pool)
+            .await
+            .expect("read transferred item");
+    assert_eq!(moved_parent, Some(target_epic));
+    let audit_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM webui_audit_log
+         WHERE action = 'work_item_transfer_approve' AND target_id = $1",
+    )
+    .bind(proposal.id.to_string())
+    .fetch_one(pool)
+    .await
+    .expect("read transfer audit");
+    assert_eq!(audit_rows, 1, "approval and its audit must commit together");
+
+    let replay = client
+        .post(&url)
+        .header("Origin", &origin)
+        .bearer_auth(token)
+        .json(&serde_json::json!({"reason": "must not replay"}))
+        .send()
+        .await
+        .expect("send replay attempt");
+    assert_eq!(replay.status(), reqwest::StatusCode::CONFLICT);
+
+    // This is a real Streamable-HTTP MCP session. The daemon attributes the
+    // live socket to this test process, matches its canonical executable hash,
+    // then issues a server-to-client form elicitation. Approval content never
+    // appears in the tool arguments.
+    let transport =
+        StreamableHttpClientTransport::from_uri(format!("http://127.0.0.1:{}/mcp", daemon.port));
+    let mcp_client = ApprovingTestClient
+        .serve(transport)
+        .await
+        .expect("start trusted MCP client");
+    let arguments = serde_json::json!({"proposal_id": mcp_proposal.id})
+        .as_object()
+        .expect("tool arguments object")
+        .clone();
+    let review = mcp_client
+        .call_tool(
+            CallToolRequestParams::new("work_item_transfer_review").with_arguments(arguments),
+        )
+        .await
+        .expect("trusted MCP review call");
+    assert_ne!(review.is_error, Some(true));
+    let review_json = serde_json::to_value(&review).expect("serialize MCP review response");
+    assert!(
+        review_json.to_string().contains("mcp_form_elicitation"),
+        "review response must identify the authoritative elicitation channel"
+    );
+    mcp_client.cancel().await.expect("close trusted MCP client");
+
+    let mcp_reviewed: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status, approval_client_fingerprint, approval_session_id, review_reason
+         FROM work_item_transfer_proposals WHERE id = $1",
+    )
+    .bind(mcp_proposal.id)
+    .fetch_one(pool)
+    .await
+    .expect("read MCP-reviewed proposal");
+    assert_eq!(mcp_reviewed.0, "approved");
+    assert!(
+        mcp_reviewed
+            .1
+            .as_deref()
+            .is_some_and(|value| value.starts_with("pgmcp-approval-e2e:sha256:"))
+    );
+    assert!(
+        mcp_reviewed
+            .2
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert_eq!(
+        mcp_reviewed.3.as_deref(),
+        Some("approved in trusted MCP client test UI")
+    );
+    let mcp_moved_parent: Option<i64> =
+        sqlx::query_scalar("SELECT parent_id FROM work_items WHERE id = $1")
+            .bind(mcp_item_id)
+            .fetch_one(pool)
+            .await
+            .expect("read MCP-transferred item");
+    assert_eq!(mcp_moved_parent, Some(target_epic));
 }
 
 #[tokio::test(flavor = "multi_thread")]

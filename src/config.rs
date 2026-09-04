@@ -867,7 +867,8 @@ fn default_ontology_max_per_run() -> i64 {
 }
 
 /// `[tracker]` configuration. Inert by default: with no `user_token`, the
-/// defer/reinstate tools are disabled (they tell the user to set it).
+/// user-authority tools are disabled, and with no trusted approval clients an
+/// MCP connection cannot authorize cross-epic ownership transfers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TrackerConfig {
     /// Shared secret authorizing `work_item_defer`/`work_item_reinstate`. Keep
@@ -875,6 +876,18 @@ pub struct TrackerConfig {
     /// (default) disables those user-authority operations.
     #[serde(default)]
     pub user_token: Option<String>,
+    /// MCP clients allowed to carry authoritative form-elicitation approvals.
+    /// Empty by default (fail closed). Each entry binds the declared MCP name
+    /// to the canonical OS executable and its SHA-256 fingerprint.
+    #[serde(default)]
+    pub trusted_approval_clients: Vec<TrustedApprovalClient>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrustedApprovalClient {
+    pub client_name: String,
+    pub executable: PathBuf,
+    pub sha256: String,
 }
 
 /// `[experiments]` — defaults the experiment-protocol engine prescribes and
@@ -5399,6 +5412,31 @@ mod tests {
         );
 
         unsafe { std::env::remove_var("PGMCP_TRACKER_USER_TOKEN") };
+    }
+
+    #[test]
+    fn trusted_approval_clients_are_opt_in_and_bind_all_identity_fields() {
+        assert!(
+            TrackerConfig::default().trusted_approval_clients.is_empty(),
+            "approval clients must fail closed unless explicitly configured"
+        );
+        let parsed: Config = toml::from_str(
+            r#"
+            [[tracker.trusted_approval_clients]]
+            client_name = "codex"
+            executable = "/opt/codex/bin/codex"
+            sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            "#,
+        )
+        .expect("trusted approval client config parses");
+        assert_eq!(parsed.tracker.trusted_approval_clients.len(), 1);
+        let trusted = &parsed.tracker.trusted_approval_clients[0];
+        assert_eq!(trusted.client_name, "codex");
+        assert_eq!(trusted.executable, PathBuf::from("/opt/codex/bin/codex"));
+        assert_eq!(
+            trusted.sha256,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ version = 4
 name = "adaptive-msm"
 version = "0.1.0"
 dependencies = [
- "liblevenshtein",
+ "liblevenshtein 4.0.0-rc.6",
  "rand 0.8.7",
 ]
 
@@ -995,9 +995,9 @@ version = "0.1.0"
 dependencies = [
  "duallity",
  "hex",
- "libdictenstein",
- "liblevenshtein",
- "lling-llang",
+ "libdictenstein 4.0.0-rc.4",
+ "liblevenshtein 4.0.0-rc.4",
+ "lling-llang 4.0.0-rc.4",
  "memmap2",
  "pathmap 0.3.0",
  "rhai",
@@ -1512,11 +1512,13 @@ dependencies = [
 
 [[package]]
 name = "duallity"
-version = "0.3.0"
+version = "4.0.0-rc.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1864da0aa5bd1cada68bafa1c9ae160001ba93eab39b221f393a15323edb02f9"
 dependencies = [
- "libdictenstein",
- "liblevenshtein",
- "lling-llang",
+ "libdictenstein 4.0.0-rc.4",
+ "liblevenshtein 4.0.0-rc.4",
+ "lling-llang 4.0.0-rc.4",
  "rand 0.9.5",
  "rustc-hash 2.1.3",
  "smallvec",
@@ -2559,7 +2561,7 @@ dependencies = [
  "libc",
  "log",
  "rand 0.9.5",
- "reqwest",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 2.0.19",
@@ -3121,12 +3123,29 @@ dependencies = [
 [[package]]
 name = "libdictenstein"
 version = "4.0.0-rc.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3107cc65fec16a66624be386df12a0c8f4786c665c2088124bccc63350587842"
+dependencies = [
+ "arc-swap",
+ "bincode-next",
+ "llattice 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "log",
+ "parking_lot",
+ "rustc-hash 2.1.3",
+ "serde",
+ "smallvec",
+ "thiserror 2.0.19",
+]
+
+[[package]]
+name = "libdictenstein"
+version = "4.0.0-rc.6"
 dependencies = [
  "arc-swap",
  "bincode-next",
  "crossbeam-channel",
  "dashmap",
- "llattice",
+ "llattice 0.1.0",
  "log",
  "lru",
  "memmap2",
@@ -3158,9 +3177,9 @@ dependencies = [
  "hf-hub 0.3.2",
  "hnsw_rs",
  "lazy_static",
- "libdictenstein",
- "liblevenshtein",
- "lling-llang",
+ "libdictenstein 4.0.0-rc.6",
+ "liblevenshtein 4.0.0-rc.6",
+ "lling-llang 0.2.0",
  "log",
  "lru",
  "memmap2",
@@ -3197,11 +3216,29 @@ dependencies = [
 [[package]]
 name = "liblevenshtein"
 version = "4.0.0-rc.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "016fea81cd6ac523e7c1321a920c8c22044dcc1be5b3440d9faaf7566fb070aa"
 dependencies = [
  "ahash",
  "arc-swap",
  "bincode-next",
- "libdictenstein",
+ "libdictenstein 4.0.0-rc.4",
+ "parking_lot",
+ "rustc-hash 2.1.3",
+ "serde",
+ "smallvec",
+ "thiserror 2.0.19",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "liblevenshtein"
+version = "4.0.0-rc.6"
+dependencies = [
+ "ahash",
+ "arc-swap",
+ "bincode-next",
+ "libdictenstein 4.0.0-rc.6",
  "memmap2",
  "parking_lot",
  "pathmap 0.2.2",
@@ -3300,8 +3337,8 @@ name = "llammer-pipeline"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "liblevenshtein",
- "lling-llang",
+ "liblevenshtein 4.0.0-rc.4",
+ "lling-llang 4.0.0-rc.4",
  "serde",
  "serde_json",
  "thiserror 2.0.19",
@@ -3314,6 +3351,12 @@ name = "llattice"
 version = "0.1.0"
 
 [[package]]
+name = "llattice"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11b2da71811803fafc6a1f2aff2fb8d8f25be26ee38678a89cf4008e7374f567"
+
+[[package]]
 name = "lling-llang"
 version = "0.2.0"
 dependencies = [
@@ -3322,8 +3365,8 @@ dependencies = [
  "dashmap",
  "getrandom 0.3.4",
  "indexmap",
- "libdictenstein",
- "liblevenshtein",
+ "libdictenstein 4.0.0-rc.6",
+ "liblevenshtein 4.0.0-rc.6",
  "moniker",
  "num-bigint",
  "num-rational",
@@ -3335,6 +3378,33 @@ dependencies = [
  "regex-automata",
  "rustc-hash 2.1.3",
  "serde",
+ "smallvec",
+ "z3",
+]
+
+[[package]]
+name = "lling-llang"
+version = "4.0.0-rc.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c827b5417a0ad3bf2e45ee98ce198c12cb2bbdca6243beff020924909f8871ae"
+dependencies = [
+ "ahash",
+ "blake3",
+ "dashmap",
+ "getrandom 0.3.4",
+ "indexmap",
+ "libdictenstein 4.0.0-rc.4",
+ "liblevenshtein 4.0.0-rc.4",
+ "moniker",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "ordered-float",
+ "rand 0.9.5",
+ "rayon",
+ "regex",
+ "regex-automata",
+ "rustc-hash 2.1.3",
  "smallvec",
  "z3",
 ]
@@ -4202,11 +4272,11 @@ dependencies = [
  "latex-parser",
  "libc",
  "libcpg",
- "libdictenstein",
+ "libdictenstein 4.0.0-rc.6",
  "libgrammstein",
- "liblevenshtein",
+ "liblevenshtein 4.0.0-rc.6",
  "llammer-pipeline",
- "lling-llang",
+ "lling-llang 0.2.0",
  "memmap2",
  "mimalloc",
  "ndarray 0.16.1",
@@ -4225,7 +4295,7 @@ dependencies = [
  "quote 1.0.47",
  "rand 0.9.5",
  "regex",
- "reqwest",
+ "reqwest 0.12.28",
  "rholang-tree-sitter",
  "rmcp",
  "rust-stemmers",
@@ -4284,8 +4354,8 @@ dependencies = [
  "dirs 6.0.0",
  "libc",
  "libcpg",
- "libdictenstein",
- "liblevenshtein",
+ "libdictenstein 4.0.0-rc.6",
+ "liblevenshtein 4.0.0-rc.6",
  "ndarray 0.16.1",
  "parking_lot",
  "petgraph 0.7.1",
@@ -4294,10 +4364,11 @@ dependencies = [
  "postcard",
  "predicates",
  "proptest",
- "reqwest",
+ "reqwest 0.12.28",
  "rmcp",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "thiserror 2.0.19",
@@ -5084,9 +5155,43 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm-streams",
+ "wasm-streams 0.4.2",
  "web-sys",
  "webpki-roots 1.0.9",
+]
+
+[[package]]
+name = "reqwest"
+version = "0.13.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "219c5811de6525e5416c7d5d53bb656d3afdbc6c5af816e0802bcfa42dbdc1c3"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-core",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "js-sys",
+ "log",
+ "percent-encoding",
+ "pin-project-lite",
+ "serde",
+ "serde_json",
+ "sync_wrapper",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tower-service",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-streams 0.5.0",
+ "web-sys",
 ]
 
 [[package]]
@@ -5166,6 +5271,7 @@ dependencies = [
  "pastey",
  "pin-project-lite",
  "rand 0.10.2",
+ "reqwest 0.13.4",
  "rmcp-macros",
  "schemars",
  "serde",
@@ -5177,6 +5283,7 @@ dependencies = [
  "tokio-util",
  "tower-service",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -7212,6 +7319,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasm-streams"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.103"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7946,3 +8066,7 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
+
+[[patch.unused]]
+name = "creusot-std"
+version = "0.12.0-dev"

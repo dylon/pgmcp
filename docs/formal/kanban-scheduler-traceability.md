@@ -67,13 +67,21 @@ the large-DAG policy must report a lower bound and must not claim optimality.
 | P01 | Claude, Codex, and Pi expose equivalent scope/task/scheduler capabilities. | Closed-client parity obligation | client-profile and per-client banner unit tests | Profiles, banners, routers |
 | P02 | Pi ingestion excludes credentials, reasoning internals, cache/state, and oversized output. | Information-flow obligation | Pi allowlist, credential, malformed, and generated-sensitive-argument tests | Pi scanner/chunker |
 | P03 | A Pi A2A leaf invokes only a fingerprinted coding-agent executable and cannot load tools or extension resources. | Executable/resource-boundary obligation derived from P01 | coding-agent signature and fixed-argv unit tests plus CLI conformance | Canonical executable resolver and fixed leaf argv |
+| V201 | Concurrent ordering-edge inserts cannot commit a global cycle. | `KanbanRestructuring!GlobalDependencyDAG` | cycle witness and transaction-lock query tests | `insert_relation_guarded` advisory-lock transaction |
+| V202 | New dependency gates default to verified; disposition states never satisfy an edge. | `KanbanPlannerV2.disposition_never_satisfies` | scheduler gate truth-table tests | claim, scheduler, and auto-unblock predicates |
+| V203 | Same-epic execution moves require rationale/impact; live moves require a checkpoint. | `ExecutionMoveJustified`; `ActiveMoveCheckpointed` | reparent/reorder validation tests | hierarchy mutation transactions |
+| V204 | An agent parameter or generic CLI call cannot approve a transfer. | `AuthoritativeApproval`; `NoAgentOrCliApproval`; Rocq channel-exclusion lemmas | tool-schema and CLI refusal tests | trusted-client elicitation / operator router |
+| V205 | A transfer approval is fresh, expiring, and consumed once. | `FreshApproval`; `OneUseApproval` | proposal stale/reuse integration tests | proposal row + ordered epic locks + status CAS |
+| V206 | Cross-epic blockers do not suppress unrelated runnable work. | projection refinement obligation | blocked-task scheduler test | runnable projection + structured `blocked_tasks` |
 
 ## Verification commands
 
 ```bash
 scripts/tlc-capped.sh docs/formal/tla/KanbanGovernance.tla
 scripts/tlc-capped.sh docs/formal/tla/KanbanStickyFlow.tla
+scripts/tlc-capped.sh docs/formal/tla/KanbanRestructuring.tla
 coqc docs/formal/rocq/KanbanScheduler.v
+coqc docs/formal/rocq/KanbanPlannerV2.v
 cargo test -p pgmcp-testing --test all kanban_scheduler_properties
 ```
 

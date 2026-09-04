@@ -6,7 +6,7 @@ pub struct SchedulerPlanParams {
     #[schemars(description = "Epic public_id whose executable leaves should be ordered")]
     pub epic_public_id: String,
     #[schemars(
-        description = "milestone_priority (default) | shortest_remaining | critical_path | risk_adjusted_shortest"
+        description = "milestone_priority (default) | shortest_remaining | critical_path | risk_adjusted_shortest | manual"
     )]
     pub policy: Option<String>,
     #[schemars(description = "Agent whose WIP=1 incumbent should remain sticky")]
@@ -97,4 +97,32 @@ pub struct WorkItemTreeRenderParams {
     pub max_depth: Option<u32>,
     #[schemars(description = "Maximum nodes (default 10000, max 100000)")]
     pub max_rows: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WorkItemTransferProposeParams {
+    pub public_id: String,
+    pub new_parent_public_id: String,
+    pub requested_by: String,
+    pub rationale: String,
+    pub impact: String,
+    #[schemars(description = "Required if the moved subtree contains active or claimed work")]
+    pub checkpoint_note: Option<String>,
+    #[schemars(description = "Validate and report the transfer without creating a proposal")]
+    pub dry_run: Option<bool>,
+}
+
+/// Deliberately contains no approval/decision/token field. The MCP handler
+/// obtains the decision from a direct server-to-client elicitation channel.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WorkItemTransferReviewParams {
+    pub proposal_id: i64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PortfolioPlanParams {
+    #[schemars(description = "Optional project name; omit for all projects")]
+    pub project: Option<String>,
+    #[schemars(description = "Parallel capacity warning threshold (default 4)")]
+    pub capacity: Option<usize>,
 }

@@ -1,6 +1,7 @@
 //! End-to-end PostgreSQL/MCP coverage for Fibonacci planning and scheduling.
 
 use crate::common::text_of;
+use pgmcp::db::queries::{TransferApproval, approve_transfer_proposal, insert_relation_guarded};
 use pgmcp_testing::pool_tool_helpers::server_with_pool;
 use pgmcp_testing::require_test_db;
 use serde_json::{Value, json};
@@ -145,27 +146,33 @@ async fn scheduler_orders_milestones_and_enforces_governance() {
         server
             .call_tool_cli(
                 "work_item_reparent",
-                json!({"public_id": first, "new_parent_public_id": other_epic}),
+                json!({
+                    "public_id": first,
+                    "new_parent_public_id": other_epic,
+                    "changed_by": "kanban-smoke",
+                }),
             )
             .await
             .is_err(),
         "agents cannot widen scope by cross-epic reparenting"
     );
-    assert!(
-        server
-            .call_tool_cli(
-                "work_item_link",
-                json!({
-                    "from_public_id": first,
-                    "to_public_id": other_leaf,
-                    "relation_type": "depends_on",
-                    "created_by": "kanban-smoke",
-                }),
-            )
-            .await
-            .is_err(),
-        "ordering dependencies cannot bypass the epic scope boundary"
-    );
+    let cross_epic_preview = server
+        .call_tool_cli(
+            "work_item_link",
+            json!({
+                "from_public_id": first,
+                "to_public_id": other_leaf,
+                "relation_type": "depends_on",
+                "satisfaction_gate": "verified",
+                "created_by": "kanban-smoke",
+                "dry_run": true,
+            }),
+        )
+        .await
+        .expect("cross-epic dependency preview");
+    let cross_epic_preview: Value =
+        serde_json::from_str(&text_of(&cross_epic_preview)).expect("dependency preview json");
+    assert_eq!(cross_epic_preview["cross_epic"].as_bool(), Some(true));
     create(
         &server,
         "task",
@@ -659,4 +666,625 @@ async fn scheduler_orders_milestones_and_enforces_governance() {
         invalid.is_err(),
         "database must reject non-Fibonacci weights"
     );
+}
+
+#[tokio::test]
+async fn governed_reorder_dependencies_portfolio_and_transfer_proposal() {
+    let db = require_test_db!();
+    let pool = db.pool().clone();
+    let server = server_with_pool(pool.clone());
+    let project_name = unique("kanban-v2-project");
+    let project_path = format!("/tmp/{project_name}");
+    let project_id: i32 = sqlx::query_scalar(
+        "INSERT INTO projects (workspace_path, path, name)
+         VALUES ($1, $1, $2) RETURNING id",
+    )
+    .bind(&project_path)
+    .bind(&project_name)
+    .fetch_one(&pool)
+    .await
+    .expect("create planner-v2 project");
+
+    let plan = unique("kanban-v2-plan");
+    let epic_a = unique("kanban-v2-epic-a");
+    let epic_b = unique("kanban-v2-epic-b");
+    create(&server, "plan", "Planner v2 portfolio", &plan, None, 90, 0).await;
+    sqlx::query("UPDATE work_items SET project_id = $1 WHERE public_id = $2")
+        .bind(project_id)
+        .bind(&plan)
+        .execute(&pool)
+        .await
+        .expect("scope portfolio to project");
+    // Both epics deliberately share one plan root. Portfolio classification
+    // must use the nearest epic, not the materialized root id.
+    create(
+        &server,
+        "epic",
+        "Planner v2 epic A",
+        &epic_a,
+        Some(&plan),
+        80,
+        0,
+    )
+    .await;
+    create(
+        &server,
+        "epic",
+        "Planner v2 epic B",
+        &epic_b,
+        Some(&plan),
+        70,
+        0,
+    )
+    .await;
+
+    let first = unique("kanban-v2-first");
+    let second = unique("kanban-v2-second");
+    let prerequisite = unique("kanban-v2-prerequisite");
+    create(&server, "task", "First card", &first, Some(&epic_a), 50, 1).await;
+    create(
+        &server,
+        "task",
+        "Second card",
+        &second,
+        Some(&epic_a),
+        50,
+        1,
+    )
+    .await;
+    create(
+        &server,
+        "task",
+        "External prerequisite",
+        &prerequisite,
+        Some(&epic_b),
+        50,
+        1,
+    )
+    .await;
+
+    let reordered = server
+        .call_tool_cli(
+            "work_item_reorder",
+            json!({
+                "public_id": second,
+                "before_public_id": first,
+                "changed_by": "kanban-v2-smoke",
+            }),
+        )
+        .await
+        .expect("planning-phase reorder");
+    let reordered: Value =
+        serde_json::from_str(&text_of(&reordered)).expect("reorder response json");
+    assert_eq!(reordered["impact"]["phase"].as_str(), Some("planning"));
+    let positions: (i64, i64) = sqlx::query_as(
+        "SELECT
+           (SELECT board_position FROM work_items WHERE public_id = $1),
+           (SELECT board_position FROM work_items WHERE public_id = $2)",
+    )
+    .bind(&second)
+    .bind(&first)
+    .fetch_one(&pool)
+    .await
+    .expect("read reordered positions");
+    assert!(
+        positions.0 < positions.1,
+        "second card must move before first"
+    );
+
+    server
+        .call_tool_cli(
+            "work_item_link",
+            json!({
+                "from_public_id": first,
+                "to_public_id": prerequisite,
+                "relation_type": "depends_on",
+                "satisfaction_gate": "verified",
+                "created_by": "kanban-v2-smoke",
+            }),
+        )
+        .await
+        .expect("cross-epic verified dependency");
+    let cycle = server
+        .call_tool_cli(
+            "work_item_link",
+            json!({
+                "from_public_id": prerequisite,
+                "to_public_id": first,
+                "relation_type": "depends_on",
+                "satisfaction_gate": "claimed_done",
+                "created_by": "kanban-v2-smoke",
+            }),
+        )
+        .await;
+    assert!(
+        cycle.is_err(),
+        "reverse edge must be rejected as a global cycle"
+    );
+
+    let (first_id, prerequisite_id, plan_id): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+           (SELECT id FROM work_items WHERE public_id = $1),
+           (SELECT id FROM work_items WHERE public_id = $2),
+           (SELECT id FROM work_items WHERE public_id = $3)",
+    )
+    .bind(&first)
+    .bind(&prerequisite)
+    .bind(&plan)
+    .fetch_one(&pool)
+    .await
+    .expect("resolve direct-SQL guard fixtures");
+    let direct_cycle = sqlx::query(
+        "INSERT INTO item_relations
+          (from_item_id, to_item_id, relation_type, satisfaction_gate, created_by)
+         VALUES ($1, $2, 'depends_on', 'verified', 'direct-sql-cycle-test')",
+    )
+    .bind(prerequisite_id)
+    .bind(first_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        direct_cycle.is_err(),
+        "database trigger must reject ordering cycles from direct SQL writers"
+    );
+    let direct_parent_cycle = sqlx::query("UPDATE work_items SET parent_id = $1 WHERE id = $2")
+        .bind(first_id)
+        .bind(plan_id)
+        .execute(&pool)
+        .await;
+    assert!(
+        direct_parent_cycle.is_err(),
+        "database trigger must reject hierarchy cycles from direct SQL writers"
+    );
+
+    let concurrent_a = unique("kanban-v2-concurrent-a");
+    let concurrent_b = unique("kanban-v2-concurrent-b");
+    let concurrent_a_row = create(
+        &server,
+        "task",
+        "Concurrent edge endpoint A",
+        &concurrent_a,
+        Some(&epic_a),
+        45,
+        1,
+    )
+    .await;
+    let concurrent_b_row = create(
+        &server,
+        "task",
+        "Concurrent edge endpoint B",
+        &concurrent_b,
+        Some(&epic_b),
+        45,
+        1,
+    )
+    .await;
+    let concurrent_a_id = concurrent_a_row["id"].as_i64().expect("concurrent A id");
+    let concurrent_b_id = concurrent_b_row["id"].as_i64().expect("concurrent B id");
+    let (forward, reverse) = tokio::join!(
+        insert_relation_guarded(
+            &pool,
+            concurrent_a_id,
+            concurrent_b_id,
+            "depends_on",
+            Some("verified"),
+            Some("concurrent-forward"),
+            false,
+        ),
+        insert_relation_guarded(
+            &pool,
+            concurrent_b_id,
+            concurrent_a_id,
+            "depends_on",
+            Some("verified"),
+            Some("concurrent-reverse"),
+            false,
+        ),
+    );
+    let concurrent_results = [
+        forward.expect("forward edge transaction"),
+        reverse.expect("reverse edge transaction"),
+    ];
+    assert_eq!(
+        concurrent_results
+            .iter()
+            .filter(|result| result.is_ok())
+            .count(),
+        1,
+        "exactly one opposing concurrent edge may commit"
+    );
+    assert_eq!(
+        concurrent_results
+            .iter()
+            .filter(|result| result.is_err())
+            .count(),
+        1,
+        "the serialized loser must receive a concrete cycle witness"
+    );
+
+    // Seed a second project's cross-epic edge. A project-filtered portfolio
+    // must never leak this unrelated coordination edge.
+    let other_project_name = unique("kanban-v2-other-project");
+    let other_project_path = format!("/tmp/{other_project_name}");
+    let other_project_id: i32 = sqlx::query_scalar(
+        "INSERT INTO projects (workspace_path, path, name)
+         VALUES ($1, $1, $2) RETURNING id",
+    )
+    .bind(&other_project_path)
+    .bind(&other_project_name)
+    .fetch_one(&pool)
+    .await
+    .expect("create unrelated project");
+    let other_epic_a = unique("kanban-v2-other-epic-a");
+    let other_epic_b = unique("kanban-v2-other-epic-b");
+    create(
+        &server,
+        "epic",
+        "Unrelated epic A",
+        &other_epic_a,
+        None,
+        10,
+        0,
+    )
+    .await;
+    create(
+        &server,
+        "epic",
+        "Unrelated epic B",
+        &other_epic_b,
+        None,
+        10,
+        0,
+    )
+    .await;
+    sqlx::query("UPDATE work_items SET project_id = $1 WHERE public_id = ANY($2)")
+        .bind(other_project_id)
+        .bind(vec![other_epic_a.as_str(), other_epic_b.as_str()])
+        .execute(&pool)
+        .await
+        .expect("scope unrelated epics");
+    let other_dependent = unique("kanban-v2-other-dependent");
+    let other_prerequisite = unique("kanban-v2-other-prerequisite");
+    create(
+        &server,
+        "task",
+        "Unrelated dependent",
+        &other_dependent,
+        Some(&other_epic_a),
+        10,
+        1,
+    )
+    .await;
+    create(
+        &server,
+        "task",
+        "Unrelated prerequisite",
+        &other_prerequisite,
+        Some(&other_epic_b),
+        10,
+        1,
+    )
+    .await;
+    server
+        .call_tool_cli(
+            "work_item_link",
+            json!({
+                "from_public_id": other_dependent,
+                "to_public_id": other_prerequisite,
+                "relation_type": "depends_on",
+                "created_by": "kanban-v2-smoke",
+            }),
+        )
+        .await
+        .expect("unrelated cross-epic dependency");
+
+    let portfolio = server
+        .call_tool_cli(
+            "portfolio_plan",
+            json!({"project": project_name, "capacity": 1}),
+        )
+        .await
+        .expect("portfolio projection");
+    let portfolio: Value =
+        serde_json::from_str(&text_of(&portfolio)).expect("portfolio response json");
+    assert_eq!(portfolio["authority"].as_str(), Some("advisory_only"));
+    assert!(
+        portfolio["cross_epic_edges"]
+            .as_array()
+            .is_some_and(|edges| edges.iter().any(|edge| {
+                edge["prerequisite"] == prerequisite && edge["dependent"] == first
+            })),
+        "portfolio must surface the cross-epic dependency"
+    );
+    assert!(
+        portfolio["cross_epic_edges"]
+            .as_array()
+            .is_some_and(|edges| edges.iter().all(|edge| {
+                edge["prerequisite"] != other_prerequisite && edge["dependent"] != other_dependent
+            })),
+        "project-filtered portfolio must exclude unrelated project edges"
+    );
+
+    let active = unique("kanban-v2-active");
+    create(
+        &server,
+        "task",
+        "Active transfer candidate",
+        &active,
+        Some(&epic_a),
+        40,
+        1,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE work_items SET status = 'in_progress', started_at = NOW()
+         WHERE public_id = $1",
+    )
+    .bind(&active)
+    .execute(&pool)
+    .await
+    .expect("make transfer candidate active");
+    let unjustified_execution_reorder = server
+        .call_tool_cli(
+            "work_item_reorder",
+            json!({
+                "public_id": first,
+                "after_public_id": second,
+                "changed_by": "kanban-v2-smoke",
+            }),
+        )
+        .await;
+    assert!(
+        unjustified_execution_reorder.is_err(),
+        "execution-phase ordering changes require rationale and impact"
+    );
+    let active_without_reorder_checkpoint = server
+        .call_tool_cli(
+            "work_item_reorder",
+            json!({
+                "public_id": active,
+                "before_public_id": first,
+                "changed_by": "kanban-v2-smoke",
+                "rationale": "align the active card with the execution handoff",
+                "impact": "changes the remaining manual order",
+            }),
+        )
+        .await;
+    assert!(
+        active_without_reorder_checkpoint.is_err(),
+        "moving a live card requires a durable checkpoint"
+    );
+    let execution_preview = server
+        .call_tool_cli(
+            "work_item_reorder",
+            json!({
+                "public_id": active,
+                "before_public_id": first,
+                "changed_by": "kanban-v2-smoke",
+                "rationale": "align the active card with the execution handoff",
+                "impact": "changes the remaining manual order",
+                "checkpoint_note": "active work is saved at the handoff boundary",
+                "dry_run": true,
+            }),
+        )
+        .await
+        .expect("fully justified execution reorder preview");
+    let execution_preview: Value =
+        serde_json::from_str(&text_of(&execution_preview)).expect("execution preview json");
+    assert_eq!(
+        execution_preview["impact"]["phase"].as_str(),
+        Some("execution")
+    );
+    assert_eq!(
+        execution_preview["impact"]["active_items"].as_i64(),
+        Some(1)
+    );
+    assert_eq!(execution_preview["impact"]["dry_run"].as_bool(), Some(true));
+
+    let active_without_checkpoint = server
+        .call_tool_cli(
+            "work_item_transfer_propose",
+            json!({
+                "public_id": active,
+                "new_parent_public_id": epic_b,
+                "requested_by": "kanban-v2-smoke",
+                "rationale": "move active ownership",
+                "impact": "changes the executing epic",
+                "dry_run": true,
+            }),
+        )
+        .await;
+    assert!(
+        active_without_checkpoint.is_err(),
+        "dry-run must execute the live-work checkpoint validation"
+    );
+
+    let container = unique("kanban-v2-container");
+    let nested_epic = unique("kanban-v2-nested-epic");
+    create(
+        &server,
+        "task",
+        "Container with nested epic",
+        &container,
+        Some(&epic_a),
+        30,
+        1,
+    )
+    .await;
+    create(
+        &server,
+        "epic",
+        "Nested ownership boundary",
+        &nested_epic,
+        Some(&container),
+        30,
+        0,
+    )
+    .await;
+    let nested_transfer = server
+        .call_tool_cli(
+            "work_item_transfer_propose",
+            json!({
+                "public_id": container,
+                "new_parent_public_id": epic_b,
+                "requested_by": "kanban-v2-smoke",
+                "rationale": "attempt to move nested ownership",
+                "impact": "would blur epic ownership",
+                "dry_run": true,
+            }),
+        )
+        .await;
+    assert!(
+        nested_transfer.is_err(),
+        "dry-run must reject a subtree containing a nested epic"
+    );
+
+    let proposal_count_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM work_item_transfer_proposals")
+            .fetch_one(&pool)
+            .await
+            .expect("count proposals before dry-run");
+    let valid_preview = server
+        .call_tool_cli(
+            "work_item_transfer_propose",
+            json!({
+                "public_id": second,
+                "new_parent_public_id": epic_b,
+                "requested_by": "kanban-v2-smoke",
+                "rationale": "preview an independent ownership move",
+                "impact": "would invalidate both epic schedules",
+                "dry_run": true,
+            }),
+        )
+        .await
+        .expect("fully validated transfer dry-run");
+    let valid_preview: Value =
+        serde_json::from_str(&text_of(&valid_preview)).expect("transfer preview json");
+    assert_eq!(valid_preview["dry_run"].as_bool(), Some(true));
+    assert_eq!(valid_preview["would_create_proposal"].as_bool(), Some(true));
+    assert_eq!(
+        valid_preview["snapshot_sha256"].as_str().map(str::len),
+        Some(64)
+    );
+    let proposal_count_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM work_item_transfer_proposals")
+            .fetch_one(&pool)
+            .await
+            .expect("count proposals after dry-run");
+    assert_eq!(
+        proposal_count_after, proposal_count_before,
+        "dry-run must roll back without persisting a proposal"
+    );
+
+    let proposal = server
+        .call_tool_cli(
+            "work_item_transfer_propose",
+            json!({
+                "public_id": second,
+                "new_parent_public_id": epic_b,
+                "requested_by": "kanban-v2-smoke",
+                "rationale": "move an independent card to the owning epic",
+                "impact": "invalidates both epic schedules",
+            }),
+        )
+        .await
+        .expect("create immutable transfer proposal");
+    let proposal: Value =
+        serde_json::from_str(&text_of(&proposal)).expect("transfer proposal json");
+    assert_eq!(proposal["proposal"]["status"].as_str(), Some("proposed"));
+    let proposal_id = proposal["proposal"]["id"].as_i64().expect("proposal id");
+    let parent_after_proposal: Option<String> = sqlx::query_scalar(
+        "SELECT parent.public_id FROM work_items child
+         LEFT JOIN work_items parent ON parent.id = child.parent_id
+         WHERE child.public_id = $1",
+    )
+    .bind(&second)
+    .fetch_one(&pool)
+    .await
+    .expect("read unchanged parent");
+    assert_eq!(parent_after_proposal.as_deref(), Some(epic_a.as_str()));
+
+    let spoofed_review = server
+        .call_tool_cli(
+            "work_item_transfer_review",
+            json!({"proposal_id": proposal_id, "decision": "approve"}),
+        )
+        .await;
+    assert!(
+        spoofed_review.is_err(),
+        "CLI/model arguments must never carry transfer approval authority"
+    );
+    let persisted_status: String =
+        sqlx::query_scalar("SELECT status FROM work_item_transfer_proposals WHERE id = $1")
+            .bind(proposal_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read proposal after refused CLI review");
+    assert_eq!(persisted_status, "proposed");
+
+    let immutable_mutation =
+        sqlx::query("UPDATE work_item_transfer_proposals SET rationale = 'tampered' WHERE id = $1")
+            .bind(proposal_id)
+            .execute(&pool)
+            .await;
+    assert!(
+        immutable_mutation.is_err(),
+        "database trigger must seal proposal intent and snapshot fields"
+    );
+
+    let nonce = Uuid::new_v4();
+    let approved = approve_transfer_proposal(
+        &pool,
+        proposal_id,
+        TransferApproval {
+            reviewed_by: "integration-test-user",
+            client_fingerprint: "test-client:sha256:pid:start-ticks",
+            session_id: Some("integration-test-session"),
+            request_nonce: nonce,
+            reason: Some("ownership boundary reviewed"),
+        },
+    )
+    .await
+    .expect("consume transfer proposal once");
+    assert_eq!(approved.status, "approved");
+    assert_eq!(
+        approved.reviewed_by.as_deref(),
+        Some("integration-test-user")
+    );
+    assert_eq!(
+        approved.approval_client_fingerprint.as_deref(),
+        Some("test-client:sha256:pid:start-ticks")
+    );
+    assert_eq!(
+        approved.approval_session_id.as_deref(),
+        Some("integration-test-session")
+    );
+    assert_eq!(approved.approval_request_nonce, Some(nonce));
+    assert_eq!(
+        approved.review_reason.as_deref(),
+        Some("ownership boundary reviewed")
+    );
+    let parent_after_approval: Option<String> = sqlx::query_scalar(
+        "SELECT parent.public_id FROM work_items child
+         LEFT JOIN work_items parent ON parent.id = child.parent_id
+         WHERE child.public_id = $1",
+    )
+    .bind(&second)
+    .fetch_one(&pool)
+    .await
+    .expect("read transferred parent");
+    assert_eq!(parent_after_approval.as_deref(), Some(epic_b.as_str()));
+    let replay = approve_transfer_proposal(
+        &pool,
+        proposal_id,
+        TransferApproval {
+            reviewed_by: "integration-test-user",
+            client_fingerprint: "test-client:sha256:pid:start-ticks",
+            session_id: Some("integration-test-session"),
+            request_nonce: Uuid::new_v4(),
+            reason: None,
+        },
+    )
+    .await;
+    assert!(replay.is_err(), "terminal proposals must be single-use");
 }

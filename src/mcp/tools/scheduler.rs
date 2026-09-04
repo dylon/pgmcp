@@ -8,12 +8,14 @@ use serde_json::{Value, json};
 
 use crate::context::SystemContext;
 use crate::db::queries::{
-    NewWorkItem, get_work_item, get_work_item_by_public_id, insert_work_item_in_tx,
-    load_schedule_projection, nearest_effective_milestone_id, persist_schedule_revision,
+    NewWorkItem, create_transfer_proposal, get_work_item, get_work_item_by_public_id,
+    get_work_item_subtree, insert_work_item_in_tx, load_schedule_projection,
+    nearest_effective_milestone_id, persist_schedule_revision,
 };
 use crate::mcp::server::{
-    SchedulerPlanParams, SchedulerRevisionListParams, ScopeChangeProposeParams,
-    ScopeChangeReviewParams, WorkItemEffortRecordParams, WorkItemTreeRenderParams,
+    PortfolioPlanParams, SchedulerPlanParams, SchedulerRevisionListParams,
+    ScopeChangeProposeParams, ScopeChangeReviewParams, WorkItemEffortRecordParams,
+    WorkItemTransferProposeParams, WorkItemTransferReviewParams, WorkItemTreeRenderParams,
 };
 use crate::mcp::tools::sota_helpers::{json_result, pool_or_err};
 use crate::mcp::tools::work_items::{
@@ -49,7 +51,7 @@ pub async fn tool_scheduler_plan(
         .unwrap_or("milestone_priority")
         .trim();
     let policy = SchedulePolicy::parse(policy_raw).ok_or_else(|| {
-        invalid("policy must be milestone_priority|shortest_remaining|critical_path|risk_adjusted_shortest")
+        invalid("policy must be milestone_priority|shortest_remaining|critical_path|risk_adjusted_shortest|manual")
     })?;
     let agent_id = nonblank(&params.agent_id);
     let mut projection = load_schedule_projection(pool, epic, agent_id)
@@ -89,6 +91,7 @@ pub async fn tool_scheduler_plan(
     };
     let mut plan = schedule(&projection.tasks, policy, &sticky)
         .map_err(|error| invalid(format!("epic is unschedulable: {error}")))?;
+    plan.blocked_tasks = std::mem::take(&mut projection.blocked_tasks);
     plan.issues.append(&mut projection.issues);
     let reason = params
         .reason
@@ -294,6 +297,10 @@ pub async fn tool_scope_change_propose(
     let weight = params.weight.unwrap_or(0.0);
     FibonacciWeight::from_f32(weight)
         .ok_or_else(|| invalid("weight must be Fibonacci (0 through 89)"))?;
+    let priority = params.priority.unwrap_or(0);
+    if !(0..=100).contains(&priority) {
+        return Err(invalid("priority must be between 0 and 100"));
+    }
     let milestone_id = match nonblank(&params.milestone_public_id) {
         None => None,
         Some(public_id) => {
@@ -321,7 +328,7 @@ pub async fn tool_scope_change_propose(
             kind: "task",
             title,
             body: nonblank(&params.body),
-            priority: params.priority.unwrap_or(0).clamp(0, 100),
+            priority,
             weight,
             milestone_id,
             scope_state: "proposed",
@@ -706,6 +713,7 @@ pub async fn tool_work_item_tree_render(
             "verified_percent_complete": verified.round() as u8,
             "weight": row.weight,
             "priority": row.priority,
+            "board_position": row.board_position,
             "milestone": milestone,
             "epic_id": epic_public_id.as_deref(),
             "working_agent": row.claimed_by,
@@ -728,5 +736,227 @@ pub async fn tool_work_item_tree_render(
             "status": params.status,
         },
         "nodes": nodes,
+    }))
+}
+
+pub async fn tool_work_item_transfer_propose(
+    ctx: &SystemContext,
+    params: WorkItemTransferProposeParams,
+) -> Result<CallToolResult, McpError> {
+    ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
+    let pool = pool_or_err(ctx)?;
+    let requested_by = params.requested_by.trim();
+    let rationale = params.rationale.trim();
+    let impact = params.impact.trim();
+    if requested_by.is_empty() || rationale.is_empty() || impact.is_empty() {
+        return Err(invalid(
+            "requested_by, rationale, and impact must be non-empty",
+        ));
+    }
+    let item = get_work_item_by_public_id(pool, params.public_id.trim())
+        .await
+        .map_err(map_db_err)?
+        .ok_or_else(|| invalid("item not found"))?;
+    let parent = get_work_item_by_public_id(pool, params.new_parent_public_id.trim())
+        .await
+        .map_err(map_db_err)?
+        .ok_or_else(|| invalid("new parent not found"))?;
+    if item.kind == "epic" {
+        return Err(invalid("nested epic transfer is not supported"));
+    }
+    let source_epic_id = nearest_epic_id(pool, item.id)
+        .await?
+        .ok_or_else(|| invalid("item is not currently inside an epic"))?;
+    let target_epic_id = nearest_epic_id(pool, parent.id)
+        .await?
+        .ok_or_else(|| invalid("new parent is not inside an epic"))?;
+    if source_epic_id == target_epic_id {
+        return Err(invalid(
+            "source and target are in the same epic; use work_item_reparent",
+        ));
+    }
+    if item.project_id != parent.project_id {
+        return Err(invalid(
+            "work-item ownership transfers are same-project only; use a cross-project dependency instead",
+        ));
+    }
+    let dry_run = params.dry_run.unwrap_or(false);
+    let result = create_transfer_proposal(
+        pool,
+        item.id,
+        source_epic_id,
+        target_epic_id,
+        parent.id,
+        requested_by,
+        rationale,
+        impact,
+        nonblank(&params.checkpoint_note),
+        dry_run,
+    )
+    .await
+    .map_err(crate::mcp::tools::work_items::map_op_err)?;
+    if dry_run {
+        return json_result(&json!({
+            "dry_run": true,
+            "would_create_proposal": true,
+            "item": item.public_id,
+            "new_parent": parent.public_id,
+            "source_epic_id": result.source_epic_id,
+            "target_epic_id": result.target_epic_id,
+            "item_count": result.item_count,
+            "active_items": result.active_items,
+            "snapshot_sha256": result.snapshot_sha256,
+            "schedule_invalidated": [result.source_epic_id, result.target_epic_id],
+            "milestones": "source-epic milestone assignments will be cleared",
+        }));
+    }
+    let proposal = result.proposal.ok_or_else(|| {
+        McpError::internal_error("transfer proposal transaction returned no proposal", None)
+    })?;
+    json_result(&json!({
+        "proposal": proposal,
+        "item_public_id": item.public_id,
+        "new_parent_public_id": parent.public_id,
+        "item_count": result.item_count,
+        "active_items": result.active_items,
+        "approval_required": true,
+        "approval_channel": "trusted MCP client form elicitation or authenticated operator REST",
+        "guidance": "Call work_item_transfer_review with only proposal_id. It has no approval parameter and fails closed for CLI/untrusted clients.",
+    }))
+}
+
+/// CLI/meta-tool fallback for the catalog-wide dispatcher. It intentionally
+/// cannot review transfers because it has no protected MCP request context.
+pub async fn tool_work_item_transfer_review(
+    _ctx: &SystemContext,
+    _params: WorkItemTransferReviewParams,
+) -> Result<CallToolResult, McpError> {
+    Err(McpError::invalid_params(
+        "transfer approval requires a trusted interactive MCP client or authenticated operator REST; CLI dispatch has no approval authority",
+        None,
+    ))
+}
+
+pub async fn tool_portfolio_plan(
+    ctx: &SystemContext,
+    params: PortfolioPlanParams,
+) -> Result<CallToolResult, McpError> {
+    ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
+    let pool = pool_or_err(ctx)?;
+    let epics: Vec<crate::db::queries::WorkItemRow> = sqlx::query_as(sqlx::AssertSqlSafe(
+        format!(
+            "SELECT {} FROM work_items w
+             LEFT JOIN projects p ON p.id = w.project_id
+             WHERE w.kind = 'epic' AND w.status NOT IN ('verified','cancelled','deferred','rejected')
+               AND ($1::text IS NULL OR p.name = $1)
+             ORDER BY w.priority DESC, w.board_position, w.id",
+            crate::db::queries::work_item_columns()
+        ),
+    ))
+    .bind(nonblank(&params.project))
+    .fetch_all(pool)
+    .await
+    .map_err(map_db_err)?;
+    let mut lanes = Vec::new();
+    let mut version_vector = serde_json::Map::new();
+    let mut ready_count = 0_usize;
+    for epic in epics {
+        version_vector.insert(epic.public_id.clone(), json!(epic.schedule_version));
+        match load_schedule_projection(pool, epic.clone(), None).await {
+            Ok(projection) => {
+                let blocked_tasks = projection.blocked_tasks.clone();
+                match schedule(
+                    &projection.tasks,
+                    SchedulePolicy::CriticalPath,
+                    &StickyContext::default(),
+                ) {
+                    Ok(plan) => {
+                        let ready_front = plan.order.first().map(|task| task.public_id.clone());
+                        ready_count += usize::from(ready_front.is_some());
+                        lanes.push(json!({
+                            "epic": {"public_id": epic.public_id, "title": epic.title, "priority": epic.priority},
+                            "schedule_version": epic.schedule_version,
+                            "ready_front": ready_front,
+                            "eta_seconds": plan.objective.epic_completion_seconds,
+                            "critical_chain": plan.order.iter().map(|task| task.public_id.as_str()).collect::<Vec<_>>(),
+                            "blocked_tasks": blocked_tasks,
+                            "issues": projection.issues,
+                        }));
+                    }
+                    Err(error) => lanes.push(json!({
+                        "epic": {"public_id": epic.public_id, "title": epic.title},
+                        "schedule_version": epic.schedule_version,
+                        "error": error.to_string(),
+                        "blocked_tasks": blocked_tasks,
+                    })),
+                }
+            }
+            Err(error) => lanes.push(json!({
+                "epic": {"public_id": epic.public_id, "title": epic.title},
+                "schedule_version": epic.schedule_version,
+                "error": error.to_string(),
+            })),
+        }
+    }
+    #[derive(sqlx::FromRow, serde::Serialize)]
+    struct CrossEdge {
+        prerequisite: String,
+        dependent: String,
+        prerequisite_epic: Option<String>,
+        dependent_epic: Option<String>,
+        satisfaction_gate: String,
+        prerequisite_status: String,
+    }
+    let cross_edges: Vec<CrossEdge> = sqlx::query_as(
+        "WITH RECURSIVE edges AS (
+           SELECT to_item_id AS pre, from_item_id AS post, satisfaction_gate
+             FROM item_relations WHERE relation_type = 'depends_on'
+           UNION ALL
+           SELECT from_item_id, to_item_id, satisfaction_gate
+             FROM item_relations WHERE relation_type = 'blocks'
+         ), endpoints AS (
+           SELECT pre AS id FROM edges UNION SELECT post FROM edges
+         ), lineage(start_id, id, parent_id, kind, depth, path) AS (
+           SELECT w.id, w.id, w.parent_id, w.kind, 0, ARRAY[w.id]
+             FROM work_items w JOIN endpoints ON endpoints.id = w.id
+           UNION ALL
+           SELECT child.start_id, parent.id, parent.parent_id, parent.kind,
+                  child.depth + 1, child.path || parent.id
+             FROM lineage child JOIN work_items parent ON parent.id = child.parent_id
+            WHERE NOT parent.id = ANY(child.path)
+         ), epic_map AS (
+           SELECT DISTINCT ON (start_id) start_id, id AS epic_id
+             FROM lineage WHERE kind = 'epic' ORDER BY start_id, depth
+         ) SELECT pre.public_id AS prerequisite, post.public_id AS dependent,
+                  pre_epic.public_id AS prerequisite_epic,
+                  post_epic.public_id AS dependent_epic,
+                  e.satisfaction_gate, pre.status AS prerequisite_status
+         FROM edges e JOIN work_items pre ON pre.id = e.pre
+         JOIN work_items post ON post.id = e.post
+         LEFT JOIN epic_map pre_map ON pre_map.start_id = pre.id
+         LEFT JOIN epic_map post_map ON post_map.start_id = post.id
+         LEFT JOIN work_items pre_epic ON pre_epic.id = pre_map.epic_id
+         LEFT JOIN work_items post_epic ON post_epic.id = post_map.epic_id
+         LEFT JOIN projects pre_project
+           ON pre_project.id = COALESCE(pre_epic.project_id, pre.project_id)
+         LEFT JOIN projects post_project
+           ON post_project.id = COALESCE(post_epic.project_id, post.project_id)
+         WHERE pre_map.epic_id IS DISTINCT FROM post_map.epic_id
+           AND ($1::text IS NULL OR pre_project.name = $1 OR post_project.name = $1)
+         ORDER BY pre.public_id, post.public_id",
+    )
+    .bind(nonblank(&params.project))
+    .fetch_all(pool)
+    .await
+    .map_err(map_db_err)?;
+    let capacity = params.capacity.unwrap_or(4).max(1);
+    json_result(&json!({
+        "authority": "advisory_only",
+        "lanes": lanes,
+        "cross_epic_edges": cross_edges,
+        "version_vector": version_vector,
+        "capacity": capacity,
+        "ready_lane_count": ready_count,
+        "capacity_warning": (ready_count > capacity).then(|| format!("{ready_count} epic fronts are ready for capacity {capacity}")),
     }))
 }

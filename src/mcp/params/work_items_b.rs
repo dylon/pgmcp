@@ -258,6 +258,12 @@ pub struct WorkItemLinkParams {
         description = "Relation type: blocks | depends_on | relates_to | duplicates | supersedes | derived_from. The ordering relations (depends_on/blocks) are rejected if they would create a dependency cycle."
     )]
     pub relation_type: String,
+    #[schemars(
+        description = "Ordering-edge completion gate: verified (default for new edges) | claimed_done. Ignored for non-ordering relations."
+    )]
+    pub satisfaction_gate: Option<String>,
+    #[schemars(description = "Validate and report impact without inserting (default false)")]
+    pub dry_run: Option<bool>,
     #[schemars(description = "Optional free-text author attribution for the relation")]
     pub created_by: Option<String>,
 }

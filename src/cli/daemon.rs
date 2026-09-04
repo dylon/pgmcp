@@ -1670,6 +1670,18 @@ async fn run_daemon_server(config: Config, config_path: PathBuf) -> anyhow::Resu
                 axum::routing::post(api::work_items_write::confirm_work_item),
             )
             .route(
+                "/api/work_items/{public_id}/reorder",
+                axum::routing::post(api::work_items_write::reorder_work_item_route),
+            )
+            .route(
+                "/api/work_items/{public_id}/reparent",
+                axum::routing::post(api::work_items_write::reparent_work_item_route),
+            )
+            .route(
+                "/api/work_item_transfers/{proposal_id}/approve",
+                axum::routing::post(api::work_items_write::approve_transfer_route),
+            )
+            .route(
                 "/api/work_items/tree",
                 axum::routing::get(api::handlers::work_item_tree),
             )

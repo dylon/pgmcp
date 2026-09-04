@@ -27,6 +27,9 @@ pub enum SchedulePolicy {
     CriticalPath,
     /// Earliest milestone, then shortest duration after uncertainty inflation.
     RiskAdjustedShortest,
+    /// Operator-authored board order within the milestone/priority bands.
+    /// Precedence remains stronger than position.
+    Manual,
 }
 
 impl SchedulePolicy {
@@ -36,6 +39,7 @@ impl SchedulePolicy {
             "shortest_remaining" => Some(Self::ShortestRemaining),
             "critical_path" => Some(Self::CriticalPath),
             "risk_adjusted_shortest" => Some(Self::RiskAdjustedShortest),
+            "manual" => Some(Self::Manual),
             _ => None,
         }
     }
@@ -46,6 +50,7 @@ impl SchedulePolicy {
             Self::ShortestRemaining => "shortest_remaining",
             Self::CriticalPath => "critical_path",
             Self::RiskAdjustedShortest => "risk_adjusted_shortest",
+            Self::Manual => "manual",
         }
     }
 }
@@ -60,6 +65,7 @@ pub struct SchedulableTask {
     /// explicit milestone by the projection layer.
     pub milestone_rank: u32,
     pub priority: i32,
+    pub board_position: i64,
     pub weight: u8,
     pub percent_complete: u8,
     pub dependencies: Vec<i64>,
@@ -132,6 +138,9 @@ pub struct SchedulePlan {
     pub exact: bool,
     pub policy: String,
     pub order: Vec<ScheduledTask>,
+    /// Open leaves that cannot currently run. Keeping these separate lets the
+    /// ready front proceed when another epic owns a prerequisite.
+    pub blocked_tasks: Vec<BlockedTask>,
     pub objective: ScheduleObjective,
     /// Valid relaxation bound: dependencies and delivery partitions are
     /// removed for weighted flow, so no feasible schedule can beat it.
@@ -143,6 +152,21 @@ pub struct SchedulePlan {
     pub certification: String,
     pub issues: Vec<String>,
     pub preemption: PreemptionDecision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockedTask {
+    pub public_id: String,
+    pub title: String,
+    pub blockers: Vec<PrerequisiteBlocker>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrerequisiteBlocker {
+    pub public_id: String,
+    pub status: String,
+    pub satisfaction_gate: String,
+    pub external: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -193,7 +217,7 @@ pub fn schedule(
         return Err(ScheduleError::DuplicateTask);
     }
     let critical = critical_paths(tasks);
-    let exact = tasks.len() <= EXACT_TASK_LIMIT;
+    let exact = policy != SchedulePolicy::Manual && tasks.len() <= EXACT_TASK_LIMIT;
     let ids = if exact {
         exact_order(tasks, policy, &critical)?
     } else {
@@ -335,6 +359,7 @@ fn task_order_key(
             .get(&b.id)
             .unwrap_or(&0.0)
             .total_cmp(critical.get(&a.id).unwrap_or(&0.0)),
+        SchedulePolicy::Manual => a.board_position.cmp(&b.board_position),
     };
     common
         .then(policy_order)
@@ -490,6 +515,7 @@ fn materialize(
         exact,
         policy: policy.as_str().to_string(),
         order: tasks,
+        blocked_tasks: Vec::new(),
         objective,
         lower_bound,
         optimality_gap_upper_bound,
@@ -658,6 +684,7 @@ mod tests {
             milestone_id: None,
             milestone_rank: milestone,
             priority,
+            board_position: id * 1024,
             weight: 1,
             percent_complete: 0,
             dependencies: deps.to_vec(),
@@ -754,5 +781,39 @@ mod tests {
         assert_eq!(plan.order[0].public_id, "t2");
         assert!(plan.preemption.switch_allowed);
         assert!(plan.preemption.reason.contains("blocked"));
+    }
+
+    #[test]
+    fn manual_policy_uses_board_position_inside_hard_bands() {
+        let mut late = task(1, 0, 10, 1.0, &[]);
+        late.board_position = 4096;
+        let mut early = task(2, 0, 10, 100.0, &[]);
+        early.board_position = 1024;
+        let plan = schedule(
+            &[late, early],
+            SchedulePolicy::Manual,
+            &StickyContext::default(),
+        )
+        .unwrap();
+        assert!(
+            !plan.exact,
+            "manual is conformance ordering, not optimization"
+        );
+        assert_eq!(plan.order[0].public_id, "t2");
+    }
+
+    #[test]
+    fn precedence_overrides_manual_board_position() {
+        let mut dependent = task(1, 0, 10, 1.0, &[2]);
+        dependent.board_position = 1;
+        let mut prerequisite = task(2, 0, 10, 1.0, &[]);
+        prerequisite.board_position = 10_000;
+        let plan = schedule(
+            &[dependent, prerequisite],
+            SchedulePolicy::Manual,
+            &StickyContext::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.order[0].public_id, "t2");
     }
 }

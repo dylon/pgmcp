@@ -1,5 +1,5 @@
 //! Token-gated operator WRITE handlers for the work-item / bug tracker (ADR-034
-//! admin-console amendment). Four endpoints on the `webui_api` sub-router — so
+//! admin-console amendment). These endpoints live on the `webui_api` sub-router — so
 //! all are token + origin gated by `require_webui_auth` — plus the `[webui]
 //! writes_enabled` kill-switch:
 //!
@@ -7,6 +7,11 @@
 //! - `POST  /api/work_items/{public_id}/triage`     — record severity + repro
 //! - `POST  /api/work_items/{public_id}/confirm`    — triage → confirmed
 //! - `PATCH /api/work_items/{public_id}`            — edit title/priority/body
+//! - `POST  /api/work_items/{public_id}/reorder`    — audited sibling ordering
+//! - `POST  /api/work_items/{public_id}/reparent`   — governed same-epic move
+//! - `POST  /api/work_item_transfers/{id}/approve`  — consume an immutable
+//!   ownership-transfer proposal; requires a configured bearer token even on
+//!   loopback
 //!
 //! THE TRUST BOUNDARY. Every status transition runs as [`Actor::User`] (the
 //! console holds operator authority via `require_webui_auth`) through the SAME
@@ -27,7 +32,7 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use super::ApiState;
@@ -36,8 +41,10 @@ use super::operator::{
     OPERATOR, OptionalPeer, map_db_500, operator_pool, request_ip, writes_enabled_or_403,
 };
 use crate::db::queries::{
-    BugDetailFields, BugDetailsRow, WorkItemOpError, WorkItemRow, fetch_bug_details,
-    get_work_item_by_public_id, set_work_item_status_in_tx, update_work_item_fields_in_tx,
+    BugDetailFields, BugDetailsRow, ReparentRequest, TransferApproval, TransferProposalRow,
+    WorkItemOpError, WorkItemRow, approve_transfer_proposal_with_audit, fetch_bug_details,
+    get_transfer_proposal, get_work_item_by_public_id, reorder_work_item_with_audit,
+    reparent_work_item_with_audit, set_work_item_status_in_tx, update_work_item_fields_in_tx,
     upsert_bug_details_in_tx,
 };
 use crate::realtime::{RealtimeEvent, emit_in_tx};
@@ -502,6 +509,267 @@ pub(crate) async fn patch_work_item(
     Ok(Json(ItemResponse { item: updated }))
 }
 
+// ============================================================================
+// Governed Kanban reorder / transfer approval
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct ReorderRequest {
+    pub before_public_id: Option<String>,
+    pub after_public_id: Option<String>,
+    pub rationale: Option<String>,
+    pub impact: Option<String>,
+    pub checkpoint_note: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReparentHttpRequest {
+    pub new_parent_public_id: Option<String>,
+    pub rationale: Option<String>,
+    pub impact: Option<String>,
+    pub checkpoint_note: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReparentResponse {
+    pub item: Option<WorkItemRow>,
+    pub impact: crate::db::queries::ReparentImpact,
+}
+
+pub(crate) async fn reparent_work_item_route(
+    State(state): State<ApiState>,
+    peer: OptionalPeer,
+    Path(public_id): Path<String>,
+    Json(req): Json<ReparentHttpRequest>,
+) -> Result<Json<ReparentResponse>, (StatusCode, String)> {
+    writes_enabled_or_403(&state)?;
+    let pool = operator_pool(&state)?;
+    let item = get_work_item_by_public_id(pool, &public_id)
+        .await
+        .map_err(map_db_500)?
+        .ok_or((StatusCode::NOT_FOUND, format!("no work item '{public_id}'")))?;
+    let new_parent_id = match req.new_parent_public_id.as_deref() {
+        Some(value) => Some(
+            get_work_item_by_public_id(pool, value)
+                .await
+                .map_err(map_db_500)?
+                .ok_or((StatusCode::BAD_REQUEST, "new parent not found".to_string()))?
+                .id,
+        ),
+        None => None,
+    };
+    let audit = AuditEntry {
+        actor: OPERATOR.to_string(),
+        action: AuditAction::WorkItemReparent,
+        target_kind: Some("work_item".to_string()),
+        target_id: Some(public_id.clone()),
+        request_ip: request_ip(peer),
+        before: Some(serde_json::json!({"parent_id": item.parent_id})),
+        after: Some(serde_json::json!({
+            "new_parent_public_id": req.new_parent_public_id.clone()
+        })),
+        reason: req.rationale.clone(),
+        ok: true,
+        error: None,
+    };
+    let impact = reparent_work_item_with_audit(
+        pool,
+        item.id,
+        new_parent_id,
+        ReparentRequest {
+            changed_by: OPERATOR,
+            rationale: req.rationale.as_deref(),
+            impact: req.impact.as_deref(),
+            checkpoint_note: req.checkpoint_note.as_deref(),
+            dry_run: req.dry_run,
+        },
+        (!req.dry_run).then_some(&audit),
+    )
+    .await
+    .map_err(op_err_to_http)?;
+    let updated = if req.dry_run {
+        None
+    } else {
+        get_work_item_by_public_id(pool, &public_id)
+            .await
+            .map_err(map_db_500)?
+    };
+    Ok(Json(ReparentResponse {
+        item: updated,
+        impact,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReorderResponse {
+    pub item: Option<WorkItemRow>,
+    pub impact: crate::db::queries::ReorderImpact,
+}
+
+pub(crate) async fn reorder_work_item_route(
+    State(state): State<ApiState>,
+    peer: OptionalPeer,
+    Path(public_id): Path<String>,
+    Json(req): Json<ReorderRequest>,
+) -> Result<Json<ReorderResponse>, (StatusCode, String)> {
+    writes_enabled_or_403(&state)?;
+    let pool = operator_pool(&state)?;
+    let item = get_work_item_by_public_id(pool, &public_id)
+        .await
+        .map_err(map_db_500)?
+        .ok_or((StatusCode::NOT_FOUND, format!("no work item '{public_id}'")))?;
+    let before_id = match req.before_public_id.as_deref() {
+        Some(value) => Some(
+            get_work_item_by_public_id(pool, value)
+                .await
+                .map_err(map_db_500)?
+                .ok_or((StatusCode::BAD_REQUEST, "before item not found".to_string()))?
+                .id,
+        ),
+        None => None,
+    };
+    let after_id = match req.after_public_id.as_deref() {
+        Some(value) => Some(
+            get_work_item_by_public_id(pool, value)
+                .await
+                .map_err(map_db_500)?
+                .ok_or((StatusCode::BAD_REQUEST, "after item not found".to_string()))?
+                .id,
+        ),
+        None => None,
+    };
+    let audit = AuditEntry {
+        actor: OPERATOR.to_string(),
+        action: AuditAction::WorkItemReorder,
+        target_kind: Some("work_item".to_string()),
+        target_id: Some(public_id.clone()),
+        request_ip: request_ip(peer),
+        before: Some(serde_json::json!({"board_position": item.board_position})),
+        after: Some(serde_json::json!({
+            "before_public_id": req.before_public_id.clone(),
+            "after_public_id": req.after_public_id.clone()
+        })),
+        reason: req.rationale.clone(),
+        ok: true,
+        error: None,
+    };
+    let impact = reorder_work_item_with_audit(
+        pool,
+        item.id,
+        before_id,
+        after_id,
+        ReparentRequest {
+            changed_by: OPERATOR,
+            rationale: req.rationale.as_deref(),
+            impact: req.impact.as_deref(),
+            checkpoint_note: req.checkpoint_note.as_deref(),
+            dry_run: req.dry_run,
+        },
+        (!req.dry_run).then_some(&audit),
+    )
+    .await
+    .map_err(op_err_to_http)?;
+    let updated = if req.dry_run {
+        None
+    } else {
+        get_work_item_by_public_id(pool, &public_id)
+            .await
+            .map_err(map_db_500)?
+    };
+    Ok(Json(ReorderResponse {
+        item: updated,
+        impact,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TransferApproveRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TransferApproveResponse {
+    pub proposal: TransferProposalRow,
+    pub authoritative_channel: &'static str,
+}
+
+pub(crate) async fn approve_transfer_route(
+    State(state): State<ApiState>,
+    peer: OptionalPeer,
+    Path(proposal_id): Path<i64>,
+    headers: HeaderMap,
+    Json(req): Json<TransferApproveRequest>,
+) -> Result<Json<TransferApproveResponse>, (StatusCode, String)> {
+    writes_enabled_or_403(&state)?;
+    // Unlike ordinary loopback reads, a judgment-bearing approval never falls
+    // back to "local host implies user". Require a configured secret and the
+    // Authorization header specifically; query-string tokens can leak through
+    // URLs, history, and access logs and therefore carry no approval authority.
+    let expected_token = state
+        .config
+        .load()
+        .webui
+        .token
+        .clone()
+        .filter(|token| !token.trim().is_empty())
+        .ok_or((
+            StatusCode::FORBIDDEN,
+            "transfer approval requires a non-empty [webui] token".to_string(),
+        ))?;
+    if !pgmcp_webui::security::token_authorized(&headers, None, Some(&expected_token)) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "transfer approval requires Authorization: Bearer <webui token>".to_string(),
+        ));
+    }
+    let pool = operator_pool(&state)?;
+    let before = get_transfer_proposal(pool, proposal_id)
+        .await
+        .map_err(map_db_500)?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "transfer proposal not found".to_string(),
+        ))?;
+    let ip = request_ip(peer);
+    let session = ip.as_deref().map(|value| format!("rest:{value}"));
+    let reason = nonblank(req.reason.as_deref());
+    let audit = AuditEntry {
+        actor: OPERATOR.to_string(),
+        action: AuditAction::WorkItemTransferApprove,
+        target_kind: Some("work_item_transfer_proposal".to_string()),
+        target_id: Some(proposal_id.to_string()),
+        request_ip: ip,
+        before: Some(serde_json::json!({"status": before.status})),
+        after: Some(serde_json::json!({"status": "approved"})),
+        reason: reason.clone(),
+        ok: true,
+        error: None,
+    };
+    let proposal = approve_transfer_proposal_with_audit(
+        pool,
+        proposal_id,
+        TransferApproval {
+            reviewed_by: OPERATOR,
+            client_fingerprint: "webui-token+origin",
+            session_id: session.as_deref(),
+            request_nonce: uuid::Uuid::new_v4(),
+            reason: reason.as_deref(),
+        },
+        Some(&audit),
+    )
+    .await
+    .map_err(op_err_to_http)?;
+    Ok(Json(TransferApproveResponse {
+        proposal,
+        authoritative_channel: "authenticated_operator_rest",
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,6 +843,9 @@ mod tests {
             AuditAction::WorkItemTriage,
             AuditAction::WorkItemConfirm,
             AuditAction::WorkItemUpdate,
+            AuditAction::WorkItemReparent,
+            AuditAction::WorkItemReorder,
+            AuditAction::WorkItemTransferApprove,
         ] {
             assert!(
                 AuditAction::ALL.contains(&a),

@@ -101,9 +101,10 @@ active research problem, reinforcing the need to state the model and replan as
 evidence changes ([Jäger 2023](https://arxiv.org/abs/2307.07739)).
 
 The caller can choose `milestone_priority`, `shortest_remaining`,
-`critical_path`, or `risk_adjusted_shortest`. All retain the milestone and
+`critical_path`, `risk_adjusted_shortest`, or `manual`. All retain the milestone and
 priority partitions; the policy changes the principled tie-break within the
-current eligible partition.
+current eligible partition. Governed restructuring, board position, cross-epic
+dependencies, and authoritative transfer approval are specified by ADR-047.
 
 ### Dynamic replanning and sticky flow
 

@@ -143,6 +143,25 @@ itself or one of its own descendants — that is rejected to prevent a cycle. Re
     }
 
     #[tool(
+        description = "Move a card before or after a sibling without changing its 0..100 priority. Uses gapped positions, transactionally rebalances a crowded lane, and requires execution justification/checkpoint safeguards."
+    )]
+    async fn work_item_reorder(
+        &self,
+        Parameters(params): Parameters<WorkItemReorderParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        instrumented_tool_wrap(
+            self.stats(),
+            "work_item_reorder",
+            30,
+            &_ctx,
+            &summarize_debug(&params),
+            crate::mcp::tools::work_items::tool_work_item_reorder(self.ctx(), params),
+        )
+        .await
+    }
+
+    #[tool(
         description = "Transition a work item's lifecycle status by public_id, AS THE AGENT. USE WHEN advancing \
 your own work (ready, in_progress, blocked, claimed_done, verifying, cancelled). DO NOT USE to mark work \
 verified/deferred/rejected — the agent actor cannot reach those states (they require user negotiation or \

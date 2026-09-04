@@ -21,6 +21,9 @@ pub enum AuditAction {
     WorkItemUpdate,
     WorkItemTriage,
     WorkItemConfirm,
+    WorkItemReparent,
+    WorkItemReorder,
+    WorkItemTransferApprove,
     ExperimentUpdate,
     ControlHalt,
     ControlResume,
@@ -37,6 +40,9 @@ impl AuditAction {
         AuditAction::WorkItemUpdate,
         AuditAction::WorkItemTriage,
         AuditAction::WorkItemConfirm,
+        AuditAction::WorkItemReparent,
+        AuditAction::WorkItemReorder,
+        AuditAction::WorkItemTransferApprove,
         AuditAction::ExperimentUpdate,
         AuditAction::ControlHalt,
         AuditAction::ControlResume,
@@ -53,6 +59,9 @@ impl AuditAction {
             AuditAction::WorkItemUpdate => "work_item_update",
             AuditAction::WorkItemTriage => "work_item_triage",
             AuditAction::WorkItemConfirm => "work_item_confirm",
+            AuditAction::WorkItemReparent => "work_item_reparent",
+            AuditAction::WorkItemReorder => "work_item_reorder",
+            AuditAction::WorkItemTransferApprove => "work_item_transfer_approve",
             AuditAction::ExperimentUpdate => "experiment_update",
             AuditAction::ControlHalt => "control_halt",
             AuditAction::ControlResume => "control_resume",
@@ -116,7 +125,7 @@ mod tests {
 
     #[test]
     fn action_vocabulary_is_closed_and_pinned() {
-        assert_eq!(AuditAction::ALL.len(), 12);
+        assert_eq!(AuditAction::ALL.len(), 15);
         let list = AuditAction::sql_in_list();
         for action in AuditAction::ALL {
             assert!(

@@ -1174,6 +1174,7 @@ impl McpServer {
             "work_item_list"         => work_item_list(WorkItemListParams) in work_items,
             "work_item_tree"         => work_item_tree(WorkItemTreeParams) in work_items,
             "work_item_reparent"     => work_item_reparent(WorkItemReparentParams) in work_items,
+            "work_item_reorder"      => work_item_reorder(WorkItemReorderParams) in work_items,
             "work_item_set_status"   => work_item_set_status(WorkItemSetStatusParams) in work_items,
             // Sibling Kanban scheduler + governed scope/effort feedback loop.
             "scheduler_plan"          => scheduler_plan(SchedulerPlanParams) in scheduler,
@@ -1182,6 +1183,9 @@ impl McpServer {
             "scope_change_propose"    => scope_change_propose(ScopeChangeProposeParams) in scheduler,
             "scope_change_review"     => scope_change_review(ScopeChangeReviewParams) in scheduler,
             "work_item_tree_render"   => work_item_tree_render(WorkItemTreeRenderParams) in scheduler,
+            "work_item_transfer_propose" => work_item_transfer_propose(WorkItemTransferProposeParams) in scheduler,
+            "work_item_transfer_review"  => work_item_transfer_review(WorkItemTransferReviewParams) in scheduler,
+            "portfolio_plan"             => portfolio_plan(PortfolioPlanParams) in scheduler,
             // Work-item tracker Phase 2 — tags + progress (share the work_items module).
             "tag_create"             => tag_create(TagCreateParams) in work_items,
             "tag_list"               => tag_list(TagListParams) in work_items,

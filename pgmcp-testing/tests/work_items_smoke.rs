@@ -378,16 +378,23 @@ async fn work_item_tracker_full_round_trip() {
 
     // ── reparent: detach the task to a root, then re-attach under the plan ──
     let detached = server
-        .call_tool_cli("work_item_reparent", json!({ "public_id": task_id }))
+        .call_tool_cli(
+            "work_item_reparent",
+            json!({ "public_id": task_id, "changed_by": "work-items-smoke" }),
+        )
         .await
         .expect("work_item_reparent (to root) must succeed");
     let dv: Value = serde_json::from_str(&text_of(&detached)).expect("reparent body JSON");
-    assert!(dv["parent_id"].is_null(), "task is now a root");
+    assert!(dv["item"]["parent_id"].is_null(), "task is now a root");
 
     server
         .call_tool_cli(
             "work_item_reparent",
-            json!({ "public_id": task_id, "new_parent_public_id": plan_id }),
+            json!({
+                "public_id": task_id,
+                "new_parent_public_id": plan_id,
+                "changed_by": "work-items-smoke",
+            }),
         )
         .await
         .expect("work_item_reparent (back under plan) must succeed");
@@ -397,7 +404,11 @@ async fn work_item_tracker_full_round_trip() {
         server
             .call_tool_cli(
                 "work_item_reparent",
-                json!({ "public_id": plan_id, "new_parent_public_id": task_id }),
+                json!({
+                    "public_id": plan_id,
+                    "new_parent_public_id": task_id,
+                    "changed_by": "work-items-smoke",
+                }),
             )
             .await
             .is_err(),
@@ -408,7 +419,11 @@ async fn work_item_tracker_full_round_trip() {
         server
             .call_tool_cli(
                 "work_item_reparent",
-                json!({ "public_id": plan_id, "new_parent_public_id": plan_id }),
+                json!({
+                    "public_id": plan_id,
+                    "new_parent_public_id": plan_id,
+                    "changed_by": "work-items-smoke",
+                }),
             )
             .await
             .is_err(),

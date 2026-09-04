@@ -37,6 +37,8 @@ pub struct WorkItemRow {
     pub parametric_corpus: Option<String>,
     pub parametric_expected: Option<i32>,
     pub priority: i32,
+    #[sqlx(default)]
+    pub board_position: i64,
     pub weight: f32,
     #[sqlx(default)]
     pub milestone_id: Option<i64>,
@@ -94,11 +96,15 @@ pub struct WorkItemRow {
 /// Explicit column list (no `embedding`) shared by every `SELECT`.
 const WORK_ITEM_COLS: &str = "id, public_id, parent_id, project_id, definition_id, root_id, \
      kind, status, title, body, parametric, parametric_corpus, parametric_expected, \
-     priority, weight, milestone_id, indivisible_reason, estimate_revision, \
+     priority, board_position, weight, milestone_id, indivisible_reason, estimate_revision, \
      estimate_updated_at, scope_state, scope_classification, scope_rationale, completion_commit_required, schedule_version, computed_score, claimed_percent, origin, created_by, \
      created_at, updated_at, started_at, completed_at, verified_at, due_at, snooze_until, \
      severity, claimed_by, claimed_at, lease_expires_at, claim_count, \
      assignee, assigned_at, assigned_by";
+
+pub(crate) const fn work_item_columns() -> &'static str {
+    WORK_ITEM_COLS
+}
 
 /// One row of the append-only transition audit.
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
@@ -216,6 +222,58 @@ pub async fn insert_work_item(pool: &PgPool, item: NewWorkItem<'_>) -> Result<i6
     Ok(new_id)
 }
 
+/// Allocate the next gapped position in a sibling lane. Structural writers
+/// share the restructuring lock with the cycle triggers, preventing duplicate
+/// positions under concurrent inserts. If a legacy/direct writer has consumed
+/// the top of `BIGINT`, rebalance deterministically before allocating.
+pub(crate) async fn allocate_board_position_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    parent_id: Option<i64>,
+    exclude_id: Option<i64>,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(5784677197885690434)")
+        .execute(&mut **tx)
+        .await?;
+    let mut max_position: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(board_position) FROM work_items
+         WHERE parent_id IS NOT DISTINCT FROM $1
+           AND ($2::bigint IS NULL OR id <> $2)",
+    )
+    .bind(parent_id)
+    .bind(exclude_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if max_position.is_some_and(|position| position.checked_add(1024).is_none()) {
+        sqlx::query(
+            "WITH ranked AS (
+               SELECT id, ROW_NUMBER() OVER (ORDER BY board_position, id) * 1024 AS position
+                 FROM work_items
+                WHERE parent_id IS NOT DISTINCT FROM $1
+                  AND ($2::bigint IS NULL OR id <> $2)
+             ) UPDATE work_items w SET board_position = ranked.position
+                 FROM ranked WHERE w.id = ranked.id",
+        )
+        .bind(parent_id)
+        .bind(exclude_id)
+        .execute(&mut **tx)
+        .await?;
+        max_position = sqlx::query_scalar(
+            "SELECT MAX(board_position) FROM work_items
+             WHERE parent_id IS NOT DISTINCT FROM $1
+               AND ($2::bigint IS NULL OR id <> $2)",
+        )
+        .bind(parent_id)
+        .bind(exclude_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    }
+    max_position
+        .map_or(Some(1024), |position| position.checked_add(1024))
+        .ok_or_else(|| {
+            sqlx::Error::Protocol("board lane has exhausted BIGINT positions".to_string())
+        })
+}
+
 /// Transactional variant used when callers must commit the spine row together
 /// with sidecar rows. If a parent is supplied, lock it while deriving `root_id`
 /// so a concurrent reparent/delete cannot race the child insert.
@@ -223,6 +281,7 @@ pub async fn insert_work_item_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     item: &NewWorkItem<'_>,
 ) -> Result<i64, sqlx::Error> {
+    let board_position = allocate_board_position_in_tx(tx, item.parent_id, None).await?;
     let root_id = match item.parent_id {
         None => None,
         Some(parent_id) => Some(
@@ -239,12 +298,12 @@ pub async fn insert_work_item_in_tx(
     sqlx::query_scalar::<_, i64>(
         "INSERT INTO work_items
             (public_id, parent_id, project_id, definition_id, root_id, kind, status,
-             title, body, priority, weight, milestone_id, indivisible_reason,
+             title, body, priority, board_position, weight, milestone_id, indivisible_reason,
              scope_state, scope_classification, scope_rationale, estimate_updated_at, parametric, parametric_corpus,
              parametric_expected, origin, created_by, embedding, severity)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-             $14, $15, $16, CASE WHEN $11 = 0.0 THEN NULL ELSE NOW() END, $17, $18, $19,
-             $20, $21, $22, $23)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+             $15, $16, $17, CASE WHEN $12 = 0.0 THEN NULL ELSE NOW() END, $18, $19, $20,
+             $21, $22, $23, $24)
          RETURNING id",
     )
     .bind(item.public_id)
@@ -257,6 +316,7 @@ pub async fn insert_work_item_in_tx(
     .bind(item.title)
     .bind(item.body)
     .bind(item.priority)
+    .bind(board_position)
     .bind(item.weight)
     .bind(item.milestone_id)
     .bind(item.indivisible_reason)
@@ -913,14 +973,17 @@ pub async fn set_work_item_status_in_tx(
     )
     .await?;
 
-    // Auto-unblock cascade: when an item reaches `verified`, dependents that
-    // were `blocked` solely on it may now be actionable. In the SAME tx, move
+    // Auto-unblock cascade: when an item reaches a possible configured gate,
+    // dependents that were `blocked` solely on it may now be actionable. In the SAME tx, move
     // each such dependent `blocked → ready` as `Actor::System` — legal
     // (System is in the Blocked→Ready actor set) and provably incapable of
     // reaching a judgment state (System has NO arm into verified/rejected/
     // deferred/confirmed; see `transition.rs::system_absent_from_judgment_columns`).
     // Routed through `check_transition` so the gate is never bypassed.
-    if to == WorkItemStatus::Verified {
+    if matches!(
+        to,
+        WorkItemStatus::ClaimedDone | WorkItemStatus::Verifying | WorkItemStatus::Verified
+    ) {
         let candidates: Vec<i64> = sqlx::query_scalar(
             "SELECT DISTINCT w.id FROM work_items w
              JOIN item_relations r ON (
@@ -940,7 +1003,10 @@ pub async fn set_work_item_status_in_tx(
                     SELECT 1 FROM item_relations r JOIN work_items b ON (
                         (r.relation_type = 'depends_on' AND r.from_item_id = $1 AND b.id = r.to_item_id)
                         OR (r.relation_type = 'blocks' AND r.to_item_id = $1 AND b.id = r.from_item_id))
-                    WHERE b.status NOT IN ('verified','claimed_done','deferred','cancelled'))",
+                    WHERE NOT (
+                      (r.satisfaction_gate = 'verified' AND b.status = 'verified')
+                      OR (r.satisfaction_gate = 'claimed_done'
+                          AND b.status IN ('claimed_done','verifying','verified'))))",
             )
             .bind(dep_id)
             .fetch_one(&mut **tx)
@@ -967,7 +1033,7 @@ pub async fn set_work_item_status_in_tx(
                 "INSERT INTO work_item_status_history
                     (item_id, from_status, to_status, actor_kind, actor_id, reason)
                  VALUES ($1, 'blocked', 'ready', 'system', 'system',
-                         'auto-unblocked: last blocker verified')",
+                         'auto-unblocked: last prerequisite reached its configured satisfaction gate')",
             )
             .bind(dep_id)
             .execute(&mut **tx)
@@ -1145,24 +1211,217 @@ pub async fn get_work_item_subtree(
     .await
 }
 
-/// Re-parent an item (move its subtree) and recompute `root_id` for the whole
-/// moved subtree. Passing `new_parent_id = None` makes it a root.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReparentImpact {
+    pub item_count: i64,
+    pub phase: String,
+    pub active_items: i64,
+    pub source_epic_id: Option<i64>,
+    pub target_epic_id: Option<i64>,
+    pub schedule_invalidated: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReparentRequest<'a> {
+    pub changed_by: &'a str,
+    pub rationale: Option<&'a str>,
+    pub impact: Option<&'a str>,
+    pub checkpoint_note: Option<&'a str>,
+    pub dry_run: bool,
+}
+
+async fn nearest_epic_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    item_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE ancestors AS (
+           SELECT id, parent_id, kind, 0 AS depth, ARRAY[id] AS path
+           FROM work_items WHERE id = $1
+           UNION ALL
+           SELECT parent.id, parent.parent_id, parent.kind, child.depth + 1,
+                  child.path || parent.id
+           FROM work_items parent JOIN ancestors child ON parent.id = child.parent_id
+           WHERE NOT parent.id = ANY(child.path)
+         ) SELECT id FROM ancestors WHERE kind = 'epic' ORDER BY depth LIMIT 1",
+    )
+    .bind(item_id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// Re-parent an item within one epic and recompute `root_id` for the moved
+/// subtree. All hierarchy validation runs under a transaction-scoped global
+/// lock, so two individually valid concurrent moves cannot jointly make a
+/// cycle. Cross-epic moves are deliberately routed through transfer proposals.
 pub async fn reparent_work_item(
     pool: &PgPool,
     id: i64,
     new_parent_id: Option<i64>,
-) -> Result<(), WorkItemOpError> {
+    request: ReparentRequest<'_>,
+) -> Result<ReparentImpact, WorkItemOpError> {
+    reparent_work_item_with_audit(pool, id, new_parent_id, request, None).await
+}
+
+/// REST/operator variant that commits its closed-vocabulary audit row in the
+/// same transaction as the hierarchy mutation.
+pub async fn reparent_work_item_with_audit(
+    pool: &PgPool,
+    id: i64,
+    new_parent_id: Option<i64>,
+    request: ReparentRequest<'_>,
+    audit: Option<&crate::api::audit::AuditEntry>,
+) -> Result<ReparentImpact, WorkItemOpError> {
+    let changed_by = request.changed_by.trim();
+    if changed_by.is_empty() {
+        return Err(WorkItemOpError::Planning(
+            "changed_by must be non-empty".to_string(),
+        ));
+    }
     let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(5784677197885690434)")
+        .execute(&mut *tx)
+        .await?;
+    let current: (Option<i64>, Option<i32>, String) = sqlx::query_as(
+        "SELECT parent_id, project_id, kind FROM work_items WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(WorkItemOpError::NotFound)?;
+    if current.2 == "epic" {
+        return Err(WorkItemOpError::Planning(
+            "nested epic moves require explicit portfolio restructuring and are not supported"
+                .to_string(),
+        ));
+    }
+    if new_parent_id == Some(id) {
+        return Err(WorkItemOpError::Planning(
+            "cannot reparent an item under itself".to_string(),
+        ));
+    }
+    if let Some(parent_id) = new_parent_id {
+        let parent_project: Option<i32> =
+            sqlx::query_scalar("SELECT project_id FROM work_items WHERE id = $1 FOR UPDATE")
+                .bind(parent_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(WorkItemOpError::Planning(
+                    "new parent does not exist".to_string(),
+                ))?;
+        if parent_project != current.1 {
+            return Err(WorkItemOpError::Planning(
+                "reparenting cannot change project ownership".to_string(),
+            ));
+        }
+        let cycle_path: Option<Vec<i64>> = sqlx::query_scalar(
+            "WITH RECURSIVE subtree AS (
+               SELECT id, ARRAY[id]::bigint[] AS path FROM work_items WHERE id = $1
+               UNION ALL
+               SELECT child.id, subtree.path || child.id
+               FROM work_items child JOIN subtree ON child.parent_id = subtree.id
+               WHERE NOT child.id = ANY(subtree.path)
+             ) SELECT path FROM subtree WHERE id = $2
+               ORDER BY cardinality(path), path LIMIT 1",
+        )
+        .bind(id)
+        .bind(parent_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(mut path) = cycle_path {
+            path.push(id);
+            let witness: Vec<String> = sqlx::query_scalar(
+                "SELECT public_id FROM unnest($1::bigint[]) WITH ORDINALITY wanted(id, n)
+                 JOIN work_items w ON w.id = wanted.id ORDER BY wanted.n",
+            )
+            .bind(path)
+            .fetch_all(&mut *tx)
+            .await?;
+            return Err(WorkItemOpError::Planning(format!(
+                "reparenting would create hierarchy cycle: {}",
+                witness.join(" -> ")
+            )));
+        }
+    }
+    let source_epic_id = nearest_epic_in_tx(&mut tx, id).await?;
+    let target_epic_id = match new_parent_id {
+        Some(parent_id) => nearest_epic_in_tx(&mut tx, parent_id).await?,
+        None => None,
+    };
+    if source_epic_id != target_epic_id {
+        return Err(WorkItemOpError::Planning(
+            "cross-epic moves require work_item_transfer_propose and authoritative user approval"
+                .to_string(),
+        ));
+    }
+    let planning = match source_epic_id {
+        Some(epic_id) => {
+            !sqlx::query_scalar::<_, bool>(
+                "WITH RECURSIVE subtree AS (
+                   SELECT id FROM work_items WHERE id = $1
+                   UNION ALL SELECT child.id FROM work_items child
+                     JOIN subtree ON child.parent_id = subtree.id
+                 ) SELECT EXISTS (
+                   SELECT 1 FROM work_items w JOIN subtree s ON s.id = w.id
+                   WHERE w.started_at IS NOT NULL)",
+            )
+            .bind(epic_id)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+        None => true,
+    };
+    let (item_count, active_items): (i64, i64) = sqlx::query_as(
+        "WITH RECURSIVE subtree AS (
+           SELECT id FROM work_items WHERE id = $1
+           UNION ALL SELECT child.id FROM work_items child
+             JOIN subtree ON child.parent_id = subtree.id
+         ) SELECT COUNT(*)::bigint,
+                  COUNT(*) FILTER (WHERE w.status = 'in_progress'
+                    OR (w.claimed_by IS NOT NULL AND w.lease_expires_at >= NOW()))::bigint
+           FROM work_items w JOIN subtree s ON s.id = w.id",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let nonblank = |value: Option<&str>| value.is_some_and(|v| !v.trim().is_empty());
+    if !planning && (!nonblank(request.rationale) || !nonblank(request.impact)) {
+        return Err(WorkItemOpError::Planning(
+            "execution-phase reparenting requires non-empty rationale and impact".to_string(),
+        ));
+    }
+    if active_items > 0 && !nonblank(request.checkpoint_note) {
+        return Err(WorkItemOpError::Planning(
+            "moving active work requires a non-empty checkpoint_note".to_string(),
+        ));
+    }
+    let result = ReparentImpact {
+        item_count,
+        phase: if planning { "planning" } else { "execution" }.to_string(),
+        active_items,
+        source_epic_id,
+        target_epic_id,
+        schedule_invalidated: source_epic_id.is_some(),
+        dry_run: request.dry_run,
+    };
+    if request.dry_run {
+        tx.rollback().await?;
+        return Ok(result);
+    }
+    let target_position = allocate_board_position_in_tx(&mut tx, new_parent_id, Some(id)).await?;
     // Update the moved node's parent + root.
     sqlx::query(
         "UPDATE work_items SET
             parent_id = $2,
             root_id = (SELECT COALESCE(p.root_id, p.id) FROM work_items p WHERE p.id = $2),
+            board_position = $3,
             updated_at = NOW()
          WHERE id = $1",
     )
     .bind(id)
     .bind(new_parent_id)
+    .bind(target_position)
     .execute(&mut *tx)
     .await?;
     // Recompute root_id for all descendants: their root is the moved node's new
@@ -1180,8 +1439,242 @@ pub async fn reparent_work_item(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    sqlx::query(
+        "INSERT INTO work_item_reparent_history
+            (item_id, old_parent_id, new_parent_id, phase, changed_by,
+             rationale, impact, checkpoint_note)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(id)
+    .bind(current.0)
+    .bind(new_parent_id)
+    .bind(&result.phase)
+    .bind(changed_by)
+    .bind(request.rationale.map(str::trim))
+    .bind(request.impact.map(str::trim))
+    .bind(request.checkpoint_note.map(str::trim))
+    .execute(&mut *tx)
+    .await?;
+    if let Some(entry) = audit {
+        crate::api::audit::audit_write_tx(&mut tx, entry).await?;
+    }
     tx.commit().await?;
-    Ok(())
+    Ok(result)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReorderImpact {
+    pub parent_id: Option<i64>,
+    pub old_position: i64,
+    pub new_position: i64,
+    pub rebalanced: bool,
+    pub phase: String,
+    pub schedule_invalidated: bool,
+    pub dry_run: bool,
+}
+
+/// Reorder one card among siblings. Positions are separated by 1024; when no
+/// integer midpoint remains, the sibling lane is rebalanced in the same tx.
+pub async fn reorder_work_item(
+    pool: &PgPool,
+    id: i64,
+    before_id: Option<i64>,
+    after_id: Option<i64>,
+    request: ReparentRequest<'_>,
+) -> Result<ReorderImpact, WorkItemOpError> {
+    reorder_work_item_with_audit(pool, id, before_id, after_id, request, None).await
+}
+
+/// REST/operator variant that commits its audit row with the position update.
+pub async fn reorder_work_item_with_audit(
+    pool: &PgPool,
+    id: i64,
+    before_id: Option<i64>,
+    after_id: Option<i64>,
+    request: ReparentRequest<'_>,
+    audit: Option<&crate::api::audit::AuditEntry>,
+) -> Result<ReorderImpact, WorkItemOpError> {
+    if before_id.is_some() == after_id.is_some() {
+        return Err(WorkItemOpError::Planning(
+            "provide exactly one of before_public_id or after_public_id".to_string(),
+        ));
+    }
+    if request.changed_by.trim().is_empty() {
+        return Err(WorkItemOpError::Planning(
+            "changed_by must be non-empty".to_string(),
+        ));
+    }
+    let anchor_id = before_id.or(after_id).expect("validated anchor");
+    if anchor_id == id {
+        return Err(WorkItemOpError::Planning(
+            "cannot reorder an item relative to itself".to_string(),
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(5784677197885690434)")
+        .execute(&mut *tx)
+        .await?;
+    let item: (Option<i64>, i64, String, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT parent_id, board_position, status, lease_expires_at
+         FROM work_items WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(WorkItemOpError::NotFound)?;
+    let anchor: (Option<i64>, i64) =
+        sqlx::query_as("SELECT parent_id, board_position FROM work_items WHERE id = $1 FOR UPDATE")
+            .bind(anchor_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(WorkItemOpError::Planning(
+                "anchor item not found".to_string(),
+            ))?;
+    if item.0 != anchor.0 {
+        return Err(WorkItemOpError::Planning(
+            "board reorder anchors must be siblings".to_string(),
+        ));
+    }
+    let epic_id = nearest_epic_in_tx(&mut tx, id).await?;
+    let planning = match epic_id {
+        Some(epic) => {
+            !sqlx::query_scalar::<_, bool>(
+                "WITH RECURSIVE subtree AS (
+                   SELECT id FROM work_items WHERE id = $1
+                   UNION ALL SELECT child.id FROM work_items child
+                     JOIN subtree ON child.parent_id = subtree.id
+                 ) SELECT EXISTS (SELECT 1 FROM work_items w
+                   JOIN subtree s ON s.id = w.id WHERE w.started_at IS NOT NULL)",
+            )
+            .bind(epic)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+        None => true,
+    };
+    let nonblank = |value: Option<&str>| value.is_some_and(|v| !v.trim().is_empty());
+    if !planning && (!nonblank(request.rationale) || !nonblank(request.impact)) {
+        return Err(WorkItemOpError::Planning(
+            "execution-phase reorder requires non-empty rationale and impact".to_string(),
+        ));
+    }
+    let active = item.2 == "in_progress" || item.3.is_some_and(|expiry| expiry >= Utc::now());
+    if active && !nonblank(request.checkpoint_note) {
+        return Err(WorkItemOpError::Planning(
+            "reordering active work requires a non-empty checkpoint_note".to_string(),
+        ));
+    }
+
+    async fn candidate_position(
+        tx: &mut Transaction<'_, Postgres>,
+        parent_id: Option<i64>,
+        anchor_id: i64,
+        anchor_position: i64,
+        before: bool,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        let neighbor: Option<i64> = if before {
+            sqlx::query_scalar(
+                "SELECT board_position FROM work_items
+                 WHERE parent_id IS NOT DISTINCT FROM $1 AND id <> $2
+                   AND board_position < $3 ORDER BY board_position DESC, id DESC LIMIT 1",
+            )
+            .bind(parent_id)
+            .bind(anchor_id)
+            .bind(anchor_position)
+            .fetch_optional(&mut **tx)
+            .await?
+        } else {
+            sqlx::query_scalar(
+                "SELECT board_position FROM work_items
+                 WHERE parent_id IS NOT DISTINCT FROM $1 AND id <> $2
+                   AND board_position > $3 ORDER BY board_position, id LIMIT 1",
+            )
+            .bind(parent_id)
+            .bind(anchor_id)
+            .bind(anchor_position)
+            .fetch_optional(&mut **tx)
+            .await?
+        };
+        let midpoint = |left: i64, right: i64| {
+            let left = i128::from(left);
+            let right = i128::from(right);
+            (right - left > 1)
+                .then(|| left + (right - left) / 2)
+                .and_then(|value| i64::try_from(value).ok())
+        };
+        let position = match (before, neighbor) {
+            (true, Some(previous)) => midpoint(previous, anchor_position),
+            (true, None) => anchor_position.checked_sub(1024),
+            (false, Some(next)) => midpoint(anchor_position, next),
+            (false, None) => anchor_position.checked_add(1024),
+        };
+        Ok(position)
+    }
+
+    let before = before_id.is_some();
+    let mut rebalanced = false;
+    let mut new_position = candidate_position(&mut tx, item.0, anchor_id, anchor.1, before).await?;
+    if new_position.is_none() {
+        sqlx::query(
+            "WITH ranked AS (
+               SELECT id, ROW_NUMBER() OVER (ORDER BY board_position, id) * 1024 AS position
+               FROM work_items WHERE parent_id IS NOT DISTINCT FROM $1
+             ) UPDATE work_items w SET board_position = ranked.position
+               FROM ranked WHERE w.id = ranked.id",
+        )
+        .bind(item.0)
+        .execute(&mut *tx)
+        .await?;
+        let refreshed_anchor: i64 =
+            sqlx::query_scalar("SELECT board_position FROM work_items WHERE id = $1")
+                .bind(anchor_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        new_position =
+            candidate_position(&mut tx, item.0, anchor_id, refreshed_anchor, before).await?;
+        rebalanced = true;
+    }
+    let new_position = new_position.ok_or_else(|| {
+        WorkItemOpError::Planning("unable to allocate board position".to_string())
+    })?;
+    let result = ReorderImpact {
+        parent_id: item.0,
+        old_position: item.1,
+        new_position,
+        rebalanced,
+        phase: if planning { "planning" } else { "execution" }.to_string(),
+        schedule_invalidated: epic_id.is_some(),
+        dry_run: request.dry_run,
+    };
+    if request.dry_run {
+        tx.rollback().await?;
+        return Ok(result);
+    }
+    sqlx::query("UPDATE work_items SET board_position = $2, updated_at = NOW() WHERE id = $1")
+        .bind(id)
+        .bind(new_position)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO work_item_reparent_history
+          (item_id, old_parent_id, new_parent_id, phase, changed_by,
+           rationale, impact, checkpoint_note)
+         VALUES ($1, $2, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(id)
+    .bind(item.0)
+    .bind(&result.phase)
+    .bind(request.changed_by.trim())
+    .bind(request.rationale.map(str::trim))
+    .bind(request.impact.map(str::trim))
+    .bind(request.checkpoint_note.map(str::trim))
+    .execute(&mut *tx)
+    .await?;
+    if let Some(entry) = audit {
+        crate::api::audit::audit_write_tx(&mut tx, entry).await?;
+    }
+    tx.commit().await?;
+    Ok(result)
 }
 
 /// Resolve an optional project name to its id. `None` or an unknown name yields
@@ -1835,9 +2328,10 @@ pub async fn latest_passing_evidence_id(
 }
 
 /// Upsert one ingested plan node by `public_id` (idempotent re-ingest). On a
-/// fresh insert the seed `status` is used; on conflict the structural fields
-/// (title/body/parametric/parent/root/definition) are refreshed but `status`
-/// is **preserved** so re-ingesting an edited plan never resets work progress.
+/// fresh insert the seed `status` is used; on conflict descriptive fields and
+/// the definition are refreshed, but `status` and hierarchy are **preserved**.
+/// Existing nodes must move through the governed reparent/transfer paths so a
+/// plan re-ingest cannot bypass execution-phase justification or approval.
 /// Returns `(id, inserted)` — `inserted=true` only for a brand-new row (via the
 /// `xmax = 0` trick), so the caller adds acceptance criteria only once.
 #[allow(clippy::too_many_arguments)]
@@ -1890,6 +2384,7 @@ pub async fn upsert_ingested_item_in_tx(
     parametric: bool,
     parametric_corpus: Option<&str>,
 ) -> Result<(i64, bool), sqlx::Error> {
+    let board_position = allocate_board_position_in_tx(tx, parent_id, None).await?;
     let root_id = match parent_id {
         None => None,
         Some(parent_id) => Some(
@@ -1906,12 +2401,13 @@ pub async fn upsert_ingested_item_in_tx(
     sqlx::query_as::<_, (i64, bool)>(
         "INSERT INTO work_items
             (public_id, parent_id, project_id, definition_id, root_id, kind, status, title, body,
-             parametric, parametric_corpus, origin)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'ingest_plan')
+             parametric, parametric_corpus, origin, board_position)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'ingest_plan',
+           $12)
          ON CONFLICT (public_id) DO UPDATE SET
             title = EXCLUDED.title, body = EXCLUDED.body, parametric = EXCLUDED.parametric,
-            parametric_corpus = EXCLUDED.parametric_corpus, parent_id = EXCLUDED.parent_id,
-            root_id = EXCLUDED.root_id, definition_id = EXCLUDED.definition_id, updated_at = NOW()
+            parametric_corpus = EXCLUDED.parametric_corpus,
+            definition_id = EXCLUDED.definition_id, updated_at = NOW()
          RETURNING id, (xmax = 0) AS inserted",
     )
     .bind(public_id)
@@ -1925,6 +2421,7 @@ pub async fn upsert_ingested_item_in_tx(
     .bind(body)
     .bind(parametric)
     .bind(parametric_corpus)
+    .bind(board_position)
     .fetch_one(&mut **tx)
     .await
 }
@@ -1983,7 +2480,10 @@ const NOT_BLOCKED: &str = "NOT EXISTS (
         SELECT 1 FROM item_relations r JOIN work_items b ON (
             (r.relation_type = 'depends_on' AND r.from_item_id = w.id AND b.id = r.to_item_id)
             OR (r.relation_type = 'blocks' AND r.to_item_id = w.id AND b.id = r.from_item_id))
-        WHERE b.status NOT IN ('verified','claimed_done','deferred','cancelled'))";
+        WHERE NOT (
+          (r.satisfaction_gate = 'verified' AND b.status = 'verified')
+          OR (r.satisfaction_gate = 'claimed_done'
+              AND b.status IN ('claimed_done','verifying','verified'))))";
 
 /// Atomically claim a specific item: the single-row CAS only succeeds if it is
 /// unclaimed (or already ours, or the lease expired), not terminal, and not
@@ -2736,6 +3236,8 @@ pub struct RelationRow {
     pub from_item_id: i64,
     pub to_item_id: i64,
     pub relation_type: String,
+    #[sqlx(default)]
+    pub satisfaction_gate: Option<String>,
     pub created_by: Option<String>,
 }
 
@@ -2761,9 +3263,12 @@ pub async fn insert_relation(
     relation_type: &str,
     created_by: Option<&str>,
 ) -> Result<i64, sqlx::Error> {
+    let satisfaction_gate =
+        matches!(relation_type, "depends_on" | "blocks").then_some("claimed_done");
     let (id,): (i64,) = sqlx::query_as(
-        "INSERT INTO item_relations (from_item_id, to_item_id, relation_type, created_by)
-         VALUES ($1, $2, $3, $4)
+        "INSERT INTO item_relations
+            (from_item_id, to_item_id, relation_type, satisfaction_gate, created_by)
+         VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (from_item_id, to_item_id, relation_type)
          DO UPDATE SET created_by = COALESCE(EXCLUDED.created_by, item_relations.created_by)
          RETURNING id",
@@ -2771,10 +3276,129 @@ pub async fn insert_relation(
     .bind(from_item_id)
     .bind(to_item_id)
     .bind(relation_type)
+    .bind(satisfaction_gate)
     .bind(created_by)
     .fetch_one(pool)
     .await?;
     Ok(id)
+}
+
+/// Insert an ordering edge under the global graph mutation lock. Cycle
+/// discovery and insertion share this transaction, eliminating the classic
+/// check-then-write race. Returns the inserted id or an exact public-id path
+/// that the proposed edge would close into a cycle.
+fn dependency_path(edges: &[(i64, i64)], start: i64, goal: i64) -> Option<Vec<i64>> {
+    let mut outgoing = std::collections::HashMap::<i64, Vec<i64>>::new();
+    for &(pre, post) in edges {
+        outgoing.entry(pre).or_default().push(post);
+    }
+    for dependents in outgoing.values_mut() {
+        dependents.sort_unstable();
+        dependents.dedup();
+    }
+    let mut queue = std::collections::VecDeque::from([start]);
+    let mut seen = std::collections::HashSet::from([start]);
+    let mut previous = std::collections::HashMap::<i64, i64>::new();
+    while let Some(node) = queue.pop_front() {
+        if node == goal {
+            let mut path = vec![goal];
+            while path.last().copied() != Some(start) {
+                let current = path.last().copied()?;
+                path.push(*previous.get(&current)?);
+            }
+            path.reverse();
+            return Some(path);
+        }
+        for &dependent in outgoing.get(&node).into_iter().flatten() {
+            if seen.insert(dependent) {
+                previous.insert(dependent, node);
+                queue.push_back(dependent);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod dependency_path_tests {
+    use super::dependency_path;
+
+    #[test]
+    fn returns_a_deterministic_shortest_witness_without_enumerating_paths() {
+        let edges = [(1, 3), (1, 2), (2, 4), (3, 4), (4, 5)];
+        assert_eq!(dependency_path(&edges, 1, 5), Some(vec![1, 2, 4, 5]));
+        assert_eq!(dependency_path(&edges, 5, 1), None);
+        assert_eq!(dependency_path(&edges, 3, 3), Some(vec![3]));
+    }
+}
+
+pub async fn insert_relation_guarded(
+    pool: &PgPool,
+    from_item_id: i64,
+    to_item_id: i64,
+    relation_type: &str,
+    satisfaction_gate: Option<&str>,
+    created_by: Option<&str>,
+    dry_run: bool,
+) -> Result<Result<i64, Vec<String>>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(5784677197885690433)")
+        .execute(&mut *tx)
+        .await?;
+
+    if let Some((pre, post)) = match relation_type {
+        "depends_on" => Some((to_item_id, from_item_id)),
+        "blocks" => Some((from_item_id, to_item_id)),
+        _ => None,
+    } {
+        let edges: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT to_item_id, from_item_id FROM item_relations
+              WHERE relation_type = 'depends_on'
+             UNION ALL
+             SELECT from_item_id, to_item_id FROM item_relations
+              WHERE relation_type = 'blocks'",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let witness = dependency_path(&edges, post, pre);
+        if let Some(mut path) = witness {
+            path.push(post);
+            let labels: Vec<String> = sqlx::query_scalar(
+                "SELECT public_id FROM unnest($1::bigint[]) WITH ORDINALITY wanted(id, n)
+                 JOIN work_items w ON w.id = wanted.id ORDER BY wanted.n",
+            )
+            .bind(path)
+            .fetch_all(&mut *tx)
+            .await?;
+            tx.rollback().await?;
+            return Ok(Err(labels));
+        }
+    }
+
+    if dry_run {
+        tx.rollback().await?;
+        return Ok(Ok(0));
+    }
+
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO item_relations
+            (from_item_id, to_item_id, relation_type, satisfaction_gate, created_by)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (from_item_id, to_item_id, relation_type)
+         DO UPDATE SET
+           satisfaction_gate = EXCLUDED.satisfaction_gate,
+           created_by = COALESCE(EXCLUDED.created_by, item_relations.created_by)
+         RETURNING id",
+    )
+    .bind(from_item_id)
+    .bind(to_item_id)
+    .bind(relation_type)
+    .bind(satisfaction_gate)
+    .bind(created_by)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Ok(id))
 }
 
 /// Remove a typed relation. Returns true iff a row was deleted.
@@ -2802,7 +3426,7 @@ pub async fn list_item_relations(
     item_id: i64,
 ) -> Result<Vec<RelationRow>, sqlx::Error> {
     sqlx::query_as::<_, RelationRow>(
-        "SELECT id, from_item_id, to_item_id, relation_type, created_by
+        "SELECT id, from_item_id, to_item_id, relation_type, satisfaction_gate, created_by
            FROM item_relations
           WHERE from_item_id = $1 OR to_item_id = $1
           ORDER BY created_at DESC, id DESC",
@@ -3432,16 +4056,18 @@ pub async fn promote_finding(
         return Ok((item_id, false));
     }
 
+    let board_position = allocate_board_position_in_tx(&mut tx, item.parent_id, None).await?;
+
     // Step 2: fresh finding — insert the item, the provenance row, and the
     // optional code anchor, all in this transaction.
     let new_id: i64 = sqlx::query_scalar::<_, i64>(
         "INSERT INTO work_items
             (public_id, parent_id, project_id, definition_id, root_id, kind, status,
-             title, body, priority, weight, parametric, parametric_corpus,
+             title, body, priority, board_position, weight, parametric, parametric_corpus,
              parametric_expected, origin, created_by, embedding, severity)
          VALUES ($1, $2, $3, $4,
              (SELECT COALESCE(p.root_id, p.id) FROM work_items p WHERE p.id = $2),
-             $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
          RETURNING id",
     )
     .bind(item.public_id)
@@ -3453,6 +4079,7 @@ pub async fn promote_finding(
     .bind(item.title)
     .bind(item.body)
     .bind(item.priority)
+    .bind(board_position)
     .bind(item.weight)
     .bind(item.parametric)
     .bind(item.parametric_corpus)

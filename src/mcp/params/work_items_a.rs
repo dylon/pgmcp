@@ -271,6 +271,29 @@ pub struct WorkItemReparentParams {
         description = "public_id of the new parent (omit / null to make the item a root). Rejected if it is the item itself or one of its descendants (cycle)."
     )]
     pub new_parent_public_id: Option<String>,
+    #[schemars(description = "Agent/operator identity responsible for the hierarchy change")]
+    pub changed_by: String,
+    #[schemars(description = "Required after execution has begun: why this move is justified")]
+    pub rationale: Option<String>,
+    #[schemars(description = "Required after execution has begun: schedule/scope/risk impact")]
+    pub impact: Option<String>,
+    #[schemars(description = "Required when any moved item is active or claimed")]
+    pub checkpoint_note: Option<String>,
+    #[schemars(description = "Validate and return impact without changing hierarchy")]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WorkItemReorderParams {
+    pub public_id: String,
+    pub before_public_id: Option<String>,
+    pub after_public_id: Option<String>,
+    pub changed_by: String,
+    pub rationale: Option<String>,
+    pub impact: Option<String>,
+    pub checkpoint_note: Option<String>,
+    #[schemars(description = "Validate and return impact without changing board position")]
+    pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

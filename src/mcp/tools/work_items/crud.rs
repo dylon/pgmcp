@@ -12,14 +12,15 @@ use serde_json::json;
 
 use crate::context::SystemContext;
 use crate::db::queries::{
-    BugDetailFields, NewWorkItem, WorkItemFilter, WorkItemOpError, fetch_bug_details,
-    get_work_item, get_work_item_by_public_id, get_work_item_subtree, insert_work_item_in_tx,
-    list_work_items, reparent_work_item, update_work_item_fields_in_tx,
-    update_work_item_planning_fields_in_tx, upsert_bug_details_in_tx,
+    BugDetailFields, NewWorkItem, ReparentRequest, WorkItemFilter, WorkItemOpError,
+    fetch_bug_details, get_work_item, get_work_item_by_public_id, get_work_item_subtree,
+    insert_work_item_in_tx, list_work_items, reorder_work_item, reparent_work_item,
+    update_work_item_fields_in_tx, update_work_item_planning_fields_in_tx,
+    upsert_bug_details_in_tx,
 };
 use crate::mcp::server::{
-    WorkItemCreateParams, WorkItemGetParams, WorkItemListParams, WorkItemReparentParams,
-    WorkItemTreeParams, WorkItemUpdateParams,
+    WorkItemCreateParams, WorkItemGetParams, WorkItemListParams, WorkItemReorderParams,
+    WorkItemReparentParams, WorkItemTreeParams, WorkItemUpdateParams,
 };
 use crate::mcp::tools::sota_helpers::{json_result, pool_or_err};
 use crate::mcp::tools::work_items::{gen_public_id, nonblank};
@@ -819,47 +820,67 @@ pub async fn tool_work_item_reparent(
         Some(p) => Some(id_of_public(pool, p).await?),
     };
 
-    let current_epic = nearest_epic_id(pool, id).await?;
-    let new_epic = match new_parent_id {
-        Some(parent) => nearest_epic_id(pool, parent).await?,
-        None => None,
-    };
-    if current_epic != new_epic {
-        return Err(McpError::invalid_params(
-            "agents cannot reparent work across an epic scope boundary; submit a scope_change_propose request for user review",
-            None,
-        ));
-    }
+    let impact = reparent_work_item(
+        pool,
+        id,
+        new_parent_id,
+        ReparentRequest {
+            changed_by: &params.changed_by,
+            rationale: params.rationale.as_deref(),
+            impact: params.impact.as_deref(),
+            checkpoint_note: params.checkpoint_note.as_deref(),
+            dry_run: params.dry_run.unwrap_or(false),
+        },
+    )
+    .await
+    .map_err(map_op_err)?;
 
-    // Cycle guard: the new parent may be neither the item itself nor any of its
-    // descendants (that would orphan the moved subtree into a loop). Fetch the
-    // item's subtree and reject if the proposed parent is inside it.
-    if let Some(np) = new_parent_id {
-        if np == id {
-            return Err(McpError::invalid_params(
-                "cannot reparent an item under itself",
-                None,
-            ));
-        }
-        let subtree = get_work_item_subtree(pool, id, 100_000)
-            .await
-            .map_err(map_db_err)?;
-        if subtree.iter().any(|r| r.id == np) {
-            return Err(McpError::invalid_params(
-                "cannot reparent an item under one of its own descendants (would create a cycle)",
-                None,
-            ));
-        }
+    if impact.dry_run {
+        return json_result(&serde_json::json!({ "impact": impact }));
     }
-
-    reparent_work_item(pool, id, new_parent_id)
-        .await
-        .map_err(map_op_err)?;
 
     // Re-fetch to return the updated row (root_id/parent_id now reflect the move).
     let row = get_work_item(pool, id)
         .await
         .map_err(map_db_err)?
         .ok_or_else(|| McpError::internal_error("reparented work item vanished", None))?;
-    json_result(&row)
+    json_result(&serde_json::json!({ "item": row, "impact": impact }))
+}
+
+pub async fn tool_work_item_reorder(
+    ctx: &SystemContext,
+    params: WorkItemReorderParams,
+) -> Result<CallToolResult, McpError> {
+    ctx.stats().mcp_requests.fetch_add(1, Ordering::Relaxed);
+    let pool = pool_or_err(ctx)?;
+    let id = id_of_public(pool, &params.public_id).await?;
+    let before_id = match params.before_public_id.as_deref() {
+        Some(public_id) => Some(id_of_public(pool, public_id).await?),
+        None => None,
+    };
+    let after_id = match params.after_public_id.as_deref() {
+        Some(public_id) => Some(id_of_public(pool, public_id).await?),
+        None => None,
+    };
+    let impact = reorder_work_item(
+        pool,
+        id,
+        before_id,
+        after_id,
+        ReparentRequest {
+            changed_by: &params.changed_by,
+            rationale: params.rationale.as_deref(),
+            impact: params.impact.as_deref(),
+            checkpoint_note: params.checkpoint_note.as_deref(),
+            dry_run: params.dry_run.unwrap_or(false),
+        },
+    )
+    .await
+    .map_err(map_op_err)?;
+    let item = if impact.dry_run {
+        None
+    } else {
+        get_work_item(pool, id).await.map_err(map_db_err)?
+    };
+    json_result(&serde_json::json!({ "item": item, "impact": impact }))
 }

@@ -83,6 +83,33 @@ pub fn proc_start_ticks(pid: i32) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse::<u64>().ok()
 }
 
+/// Effective UID of `pid`, read from the second value on `/proc/<pid>/status`'s
+/// `Uid:` line (`real effective saved-set filesystem`).  Approval-sensitive
+/// callers use the effective rather than executable-file owner identity: a
+/// normal same-user client may execute a root-owned installed binary, while a
+/// process running under another account must fail closed.
+pub fn read_process_effective_uid(pid: i32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        if pid <= 0 {
+            return None;
+        }
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse::<u32>()
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// cgroup-v2 id of `pid` — the **inode of its cgroup directory**, which is
 /// exactly the value the in-kernel `bpf_get_current_cgroup_id()` helper returns
 /// on a unified (cgroup2fs) hierarchy. We parse the unified line of
@@ -165,7 +192,7 @@ pub fn list_open_files(pid: i32) -> Vec<PathBuf> {
 /// IPv4 and IPv6 connection tables.
 fn socket_inode_for_peer(peer: SocketAddr, server_port: u16) -> Option<u64> {
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        if let Some(inode) = scan_proc_net_tcp(path, peer.port(), server_port) {
+        if let Some(inode) = scan_proc_net_tcp(path, peer.ip(), peer.port(), server_port) {
             return Some(inode);
         }
     }
@@ -176,10 +203,14 @@ fn socket_inode_for_peer(peer: SocketAddr, server_port: u16) -> Option<u64> {
 /// match, returning its socket inode. Field layout (whitespace-separated):
 /// `sl(0) local_address(1) rem_address(2) st(3) tx:rx(4) tr:tm(5) retrnsmt(6)
 /// uid(7) timeout(8) inode(9) …`. Addresses are `HEXADDR:HEXPORT`; ports are
-/// matched (address byte-order is avoided — the client source port is unique
-/// among connections to our server, and pinning `rem_port == server_port`
-/// disambiguates from the server's mirror row).
-fn scan_proc_net_tcp(path: &str, want_local_port: u16, want_rem_port: u16) -> Option<u64> {
+/// matched together with the exact local client address. Pinning
+/// `rem_port == server_port` disambiguates from the server's mirror row.
+fn scan_proc_net_tcp(
+    path: &str,
+    want_local_ip: std::net::IpAddr,
+    want_local_port: u16,
+    want_rem_port: u16,
+) -> Option<u64> {
     let data = std::fs::read_to_string(path).ok()?;
     for line in data.lines().skip(1) {
         let mut f = line.split_whitespace();
@@ -191,10 +222,13 @@ fn scan_proc_net_tcp(path: &str, want_local_port: u16, want_rem_port: u16) -> Op
         let Some(inode_field) = f.nth(6) else {
             continue;
         };
-        let (Some(lp), Some(rp)) = (hex_port(local), hex_port(rem)) else {
+        let (Some(local_ip), Some(lp), Some(rp)) =
+            (proc_net_ip(local), hex_port(local), hex_port(rem))
+        else {
             continue;
         };
-        if lp == want_local_port
+        if local_ip == want_local_ip
+            && lp == want_local_port
             && rp == want_rem_port
             && let Ok(inode) = inode_field.parse::<u64>()
         {
@@ -202,6 +236,31 @@ fn scan_proc_net_tcp(path: &str, want_local_port: u16, want_rem_port: u16) -> Op
         }
     }
     None
+}
+
+/// Parse the address half of `/proc/net/tcp{,6}`. Linux renders each native
+/// 32-bit word in host byte order, so converting each word with `to_ne_bytes`
+/// reconstructs the network-order octets on the running host.
+fn proc_net_ip(addr_field: &str) -> Option<std::net::IpAddr> {
+    let (address, _port) = addr_field.split_once(':')?;
+    match address.len() {
+        8 => {
+            let word = u32::from_str_radix(address, 16).ok()?;
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                word.to_ne_bytes(),
+            )))
+        }
+        32 => {
+            let mut octets = [0_u8; 16];
+            for (index, chunk) in address.as_bytes().as_chunks::<8>().0.iter().enumerate() {
+                let chunk = std::str::from_utf8(chunk).ok()?;
+                let word = u32::from_str_radix(chunk, 16).ok()?;
+                octets[index * 4..index * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
 }
 
 /// Parse the `:HEXPORT` tail of a `/proc/net/tcp` address field into a `u16`.
@@ -216,6 +275,7 @@ fn hex_port(addr_field: &str) -> Option<u16> {
 fn pid_owning_socket_inode(inode: u64) -> Option<i32> {
     let needle = format!("socket:[{inode}]");
     let procfs = std::fs::read_dir("/proc").ok()?;
+    let mut owner = None;
     for entry in procfs.flatten() {
         let fname = entry.file_name();
         let Some(name) = fname.to_str() else {
@@ -231,11 +291,18 @@ fn pid_owning_socket_inode(inode: u64) -> Option<i32> {
             if let Ok(target) = std::fs::read_link(fd.path())
                 && target.to_string_lossy() == needle
             {
-                return Some(pid);
+                if owner.is_some_and(|existing| existing != pid) {
+                    // Inherited/passed sockets can have multiple process
+                    // holders. Approval attribution is ambiguous in that
+                    // case, so fail closed instead of selecting scan order.
+                    return None;
+                }
+                owner = Some(pid);
+                break;
             }
         }
     }
-    None
+    owner
 }
 
 #[cfg(test)]
@@ -264,6 +331,17 @@ mod tests {
         let self_pid = std::process::id() as i32;
         assert!(proc_start_ticks(self_pid).is_some());
         assert_eq!(proc_start_ticks(0x7fff_ffff), None);
+    }
+
+    #[test]
+    fn process_effective_uid_is_the_live_process_identity() {
+        let self_pid = std::process::id() as i32;
+        assert_eq!(
+            read_process_effective_uid(self_pid),
+            Some(unsafe { libc::geteuid() })
+        );
+        assert_eq!(read_process_effective_uid(0x7fff_ffff), None);
+        assert_eq!(read_process_effective_uid(0), None);
     }
 
     #[test]
@@ -303,9 +381,45 @@ mod tests {
    1: 0100007F:0C1C 0100007F:9001 01 00000000:00000000 00:00000000 00000000  1000        0 999999 1 ffff 100\n";
         let tmp = std::env::temp_dir().join(format!("pgmcp_net_tcp_{}.txt", std::process::id()));
         std::fs::write(&tmp, body).expect("write synthetic /proc/net/tcp");
-        let inode = scan_proc_net_tcp(tmp.to_str().expect("utf8 tmp path"), 0x9001, 3100);
+        let inode = scan_proc_net_tcp(
+            tmp.to_str().expect("utf8 tmp path"),
+            "127.0.0.1".parse().unwrap(),
+            0x9001,
+            3100,
+        );
         std::fs::remove_file(&tmp).ok();
         assert_eq!(inode, Some(424242));
+    }
+
+    #[test]
+    fn scan_proc_net_tcp_requires_the_exact_client_address() {
+        let body = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0200007F:9001 0100007F:0C1C 01 00000000:00000000 00:00000000 00000000  1000        0 424242 1 ffff 100\n";
+        let tmp =
+            std::env::temp_dir().join(format!("pgmcp_net_tcp_address_{}.txt", std::process::id()));
+        std::fs::write(&tmp, body).expect("write synthetic /proc/net/tcp");
+        let inode = scan_proc_net_tcp(
+            tmp.to_str().expect("utf8 tmp path"),
+            "127.0.0.1".parse().unwrap(),
+            0x9001,
+            3100,
+        );
+        std::fs::remove_file(&tmp).ok();
+        assert_eq!(inode, None);
+    }
+
+    #[test]
+    fn proc_net_ip_parses_ipv4_and_ipv6_loopback() {
+        assert_eq!(
+            proc_net_ip("0100007F:0C1C"),
+            Some("127.0.0.1".parse().unwrap())
+        );
+        assert_eq!(
+            proc_net_ip("00000000000000000000000001000000:0C1C"),
+            Some("::1".parse().unwrap())
+        );
+        assert_eq!(proc_net_ip("malformed:0C1C"), None);
     }
 
     #[test]
@@ -316,7 +430,12 @@ mod tests {
         let tmp =
             std::env::temp_dir().join(format!("pgmcp_net_tcp_nomatch_{}.txt", std::process::id()));
         std::fs::write(&tmp, body).expect("write synthetic");
-        let inode = scan_proc_net_tcp(tmp.to_str().unwrap(), 0x9001, 3100);
+        let inode = scan_proc_net_tcp(
+            tmp.to_str().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            0x9001,
+            3100,
+        );
         std::fs::remove_file(&tmp).ok();
         assert_eq!(inode, None);
     }

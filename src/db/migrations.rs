@@ -105,6 +105,7 @@ mod v83_semantic_analysis;
 mod v84_durable_analysis_tasks;
 mod v85_reanalyze_oversized_sources;
 mod v86_kanban_scheduler;
+mod v87_kanban_planner_v2;
 mod v8_csm_protocols;
 mod v9_quality_report_history;
 mod versioning;
@@ -3270,6 +3271,16 @@ pub async fn run_migrations(
         v86_kanban_scheduler::KANBAN_SCHEDULER,
         v86_kanban_scheduler::KANBAN_SCHEDULER_NAME,
         || v86_kanban_scheduler::apply(pool),
+    )
+    .await?;
+
+    // v87 — governed hierarchy changes, globally acyclic cross-epic
+    // dependencies, independent board order, and one-use transfer approvals.
+    apply_step(
+        pool,
+        v87_kanban_planner_v2::KANBAN_PLANNER_V2,
+        v87_kanban_planner_v2::KANBAN_PLANNER_V2_NAME,
+        || v87_kanban_planner_v2::apply(pool),
     )
     .await?;
 

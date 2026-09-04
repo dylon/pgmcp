@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-use petgraph::algo::{is_cyclic_directed, tarjan_scc};
+use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use rmcp::ErrorData as McpError;
 use rmcp::model::CallToolResult;
@@ -92,42 +92,89 @@ pub async fn tool_work_item_link(
         ));
     }
 
-    // Cycle guard for ordering relations: build the existing must-precede graph,
-    // add the proposed edge, and reject if the result is cyclic.
-    if let Some((pre, post)) = ordering_edge(relation_type, from_id, to_id) {
+    let ordering = ordering_edge(relation_type, from_id, to_id).is_some();
+    let satisfaction_gate = if ordering {
+        let gate = params
+            .satisfaction_gate
+            .as_deref()
+            .unwrap_or("verified")
+            .trim();
+        if !matches!(gate, "verified" | "claimed_done") {
+            return Err(McpError::invalid_params(
+                "satisfaction_gate must be verified|claimed_done",
+                None,
+            ));
+        }
+        Some(gate)
+    } else {
+        if params.satisfaction_gate.is_some() {
+            return Err(McpError::invalid_params(
+                "satisfaction_gate is valid only for depends_on|blocks",
+                None,
+            ));
+        }
+        None
+    };
+
+    if params.dry_run.unwrap_or(false) {
         let from_epic = nearest_epic_id(pool, from_id).await?;
         let to_epic = nearest_epic_id(pool, to_id).await?;
-        if from_epic != to_epic {
-            return Err(McpError::invalid_params(
-                "ordering relations cannot cross an epic scope boundary; create the dependency inside the epic or submit a scope change proposal",
-                None,
-            ));
-        }
-        // Workspace-wide: a dependency cycle is unschedulable regardless of
-        // which plan(s) the items belong to.
-        let edges = queries::fetch_constraint_edges(pool, None)
-            .await
-            .map_err(map_db_err)?;
-        let (mut g, mut idx) = build_constraint_graph(&edges);
-        let a = node_for(&mut g, &mut idx, pre);
-        let b = node_for(&mut g, &mut idx, post);
-        g.add_edge(a, b, ());
-        if is_cyclic_directed(&g) {
-            return Err(McpError::invalid_params(
+        queries::insert_relation_guarded(
+            pool,
+            from_id,
+            to_id,
+            relation_type,
+            satisfaction_gate,
+            params.created_by.as_deref().filter(|s| !s.is_empty()),
+            true,
+        )
+        .await
+        .map_err(map_db_err)?
+        .map_err(|witness| {
+            McpError::invalid_params(
                 format!(
-                    "linking '{}' {} '{}' would create a dependency cycle (unschedulable); \
-                     resolve the existing chain first or use work_item_cycles to inspect it",
-                    params.from_public_id, relation_type, params.to_public_id
+                    "link would create dependency cycle: {}",
+                    witness.join(" -> ")
                 ),
                 None,
-            ));
-        }
+            )
+        })?;
+        return json_result(&json!({
+            "dry_run": true,
+            "would_link": true,
+            "from": params.from_public_id,
+            "to": params.to_public_id,
+            "relation_type": relation_type,
+            "satisfaction_gate": satisfaction_gate,
+            "cross_epic": from_epic != to_epic,
+            "impact": {
+                "global_dag_revalidated": ordering,
+                "dependent_schedule_invalidated": ordering,
+            }
+        }));
     }
 
     let agent = params.created_by.as_deref().filter(|s| !s.is_empty());
-    let relation_id = queries::insert_relation(pool, from_id, to_id, relation_type, agent)
-        .await
-        .map_err(map_db_err)?;
+    let relation_id = queries::insert_relation_guarded(
+        pool,
+        from_id,
+        to_id,
+        relation_type,
+        satisfaction_gate,
+        agent,
+        false,
+    )
+    .await
+    .map_err(map_db_err)?
+    .map_err(|witness| {
+        McpError::invalid_params(
+            format!(
+                "link would create dependency cycle: {}",
+                witness.join(" -> ")
+            ),
+            None,
+        )
+    })?;
 
     json_result(&json!({
         "linked": true,
@@ -135,6 +182,7 @@ pub async fn tool_work_item_link(
         "from": params.from_public_id,
         "to": params.to_public_id,
         "relation_type": relation_type,
+        "satisfaction_gate": satisfaction_gate,
     }))
 }
 
