@@ -93,17 +93,129 @@ pub struct WorkItemRow {
     pub assigned_by: Option<String>,
 }
 
-/// Explicit column list (no `embedding`) shared by every `SELECT`.
-const WORK_ITEM_COLS: &str = "id, public_id, parent_id, project_id, definition_id, root_id, \
-     kind, status, title, body, parametric, parametric_corpus, parametric_expected, \
-     priority, board_position, weight, milestone_id, indivisible_reason, estimate_revision, \
-     estimate_updated_at, scope_state, scope_classification, scope_rationale, completion_commit_required, schedule_version, computed_score, claimed_percent, origin, created_by, \
-     created_at, updated_at, started_at, completed_at, verified_at, due_at, snooze_until, \
-     severity, claimed_by, claimed_at, lease_expires_at, claim_count, \
-     assignee, assigned_at, assigned_by";
+/// Define the canonical work-item projection and its `w.`-qualified form from
+/// one ordered field declaration. The qualified form is required whenever a
+/// query joins another relation, because common names such as `id` would
+/// otherwise be ambiguous. Both strings are assembled at compile time.
+macro_rules! define_work_item_columns {
+    ($first:ident $(, $rest:ident)* $(,)?) => {
+        const WORK_ITEM_COLS: &str =
+            concat!(stringify!($first) $(, ", ", stringify!($rest))*);
+        const WORK_ITEM_COLS_QUALIFIED: &str =
+            concat!("w.", stringify!($first) $(, ", w.", stringify!($rest))*);
+    };
+}
+
+define_work_item_columns!(
+    id,
+    public_id,
+    parent_id,
+    project_id,
+    definition_id,
+    root_id,
+    kind,
+    status,
+    title,
+    body,
+    parametric,
+    parametric_corpus,
+    parametric_expected,
+    priority,
+    board_position,
+    weight,
+    milestone_id,
+    indivisible_reason,
+    estimate_revision,
+    estimate_updated_at,
+    scope_state,
+    scope_classification,
+    scope_rationale,
+    completion_commit_required,
+    schedule_version,
+    computed_score,
+    claimed_percent,
+    origin,
+    created_by,
+    created_at,
+    updated_at,
+    started_at,
+    completed_at,
+    verified_at,
+    due_at,
+    snooze_until,
+    severity,
+    claimed_by,
+    claimed_at,
+    lease_expires_at,
+    claim_count,
+    assignee,
+    assigned_at,
+    assigned_by,
+);
 
 pub(crate) const fn work_item_columns() -> &'static str {
     WORK_ITEM_COLS
+}
+
+/// Canonical work-item projection qualified for the conventional `w` alias.
+pub(crate) const fn work_item_columns_qualified() -> &'static str {
+    WORK_ITEM_COLS_QUALIFIED
+}
+
+#[cfg(test)]
+mod work_item_projection_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn columns(projection: &str) -> Vec<&str> {
+        projection.split(',').map(str::trim).collect()
+    }
+
+    #[test]
+    fn unqualified_projection_is_an_ambiguous_negative_control() {
+        let joined_relation_columns = ["id", "name", "path", "created_at"];
+        assert!(
+            columns(work_item_columns())
+                .iter()
+                .any(|column| joined_relation_columns.contains(column))
+        );
+    }
+
+    #[test]
+    fn qualified_projection_is_complete_and_duplicate_free() {
+        let canonical = columns(work_item_columns());
+        let qualified = columns(work_item_columns_qualified());
+        let unique = canonical
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+
+        assert_eq!(unique.len(), canonical.len());
+        assert_eq!(qualified.len(), canonical.len());
+        assert!(qualified.iter().all(|column| column.starts_with("w.")));
+    }
+
+    proptest! {
+        #[test]
+        fn qualified_projection_preserves_order_and_ignores_join_namespace(
+            joined_relation_columns in prop::collection::vec("[a-z_][a-z0-9_]{0,31}", 0..128)
+        ) {
+            let canonical = columns(work_item_columns());
+            let qualified = columns(work_item_columns_qualified());
+
+            prop_assert_eq!(qualified.len(), canonical.len());
+            for (expected, projected) in canonical.iter().zip(&qualified) {
+                prop_assert_eq!(projected.strip_prefix("w."), Some(*expected));
+                prop_assert!(projected.starts_with("w."));
+
+                // A joined relation may expose any canonical field, but the
+                // explicit `w.` namespace keeps the binding unique.
+                if joined_relation_columns.iter().any(|column| column == expected) {
+                    prop_assert_ne!(*projected, *expected);
+                }
+            }
+        }
+    }
 }
 
 /// One row of the append-only transition audit.

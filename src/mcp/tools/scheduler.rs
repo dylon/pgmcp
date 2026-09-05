@@ -850,7 +850,7 @@ pub async fn tool_portfolio_plan(
              WHERE w.kind = 'epic' AND w.status NOT IN ('verified','cancelled','deferred','rejected')
                AND ($1::text IS NULL OR p.name = $1)
              ORDER BY w.priority DESC, w.board_position, w.id",
-            crate::db::queries::work_item_columns()
+            crate::db::queries::work_item_columns_qualified()
         ),
     ))
     .bind(nonblank(&params.project))

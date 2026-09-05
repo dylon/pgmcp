@@ -1036,6 +1036,19 @@ async fn governed_reorder_dependencies_portfolio_and_transfer_proposal() {
         "project-filtered portfolio must exclude unrelated project edges"
     );
 
+    let unfiltered_portfolio = server
+        .call_tool_cli("portfolio_plan", json!({}))
+        .await
+        .expect("unfiltered portfolio projection with joined relations");
+    let unfiltered_portfolio: Value = serde_json::from_str(&text_of(&unfiltered_portfolio))
+        .expect("unfiltered portfolio response json");
+    assert!(
+        unfiltered_portfolio["lanes"]
+            .as_array()
+            .is_some_and(|lanes| lanes.iter().any(|lane| lane["epic"]["public_id"] == epic_a)),
+        "unfiltered portfolio must include the fixture epic"
+    );
+
     let active = unique("kanban-v2-active");
     create(
         &server,

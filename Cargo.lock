@@ -8066,7 +8066,3 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
-
-[[patch.unused]]
-name = "creusot-std"
-version = "0.12.0-dev"
