@@ -214,9 +214,9 @@ trackable items."
     }
 
     #[tool(
-        description = "Atomically claim a work item to work on it (open→in_progress). USE WHEN starting work \
-on a shared plan so other agents see it's taken. Returns claimed:false (with the current owner) if another \
-agent holds it, it's blocked by a dependency, or it's terminal. Leases auto-expire (crash-safe)."
+        description = "Atomically claim an executable work item (pending/confirmed/ready→in_progress, or renew/resume in_progress). \
+USE WHEN starting work on a shared plan so other agents see it's taken. Returns claimed:false (with the current owner) \
+when any lifecycle, ownership, dependency, scope, decomposition, WIP, or scheduler-revision guard fails. Leases auto-expire (crash-safe)."
     )]
     async fn work_item_claim(
         &self,
@@ -238,9 +238,10 @@ agent holds it, it's blocked by a dependency, or it's terminal. Leases auto-expi
     }
 
     #[tool(
-        description = "Claim the next available (unclaimed, unblocked, ready) item, top by priority/score — \
-optionally within a plan subtree. The fan-out execution primitive: N agents each get a distinct item. \
-Returns claimed:false when the queue is empty."
+        description = "Claim the next available executable item, including resumable unclaimed/expired \
+in-progress work, optionally within a plan subtree. Ungoverned queues support disjoint multi-agent fan-out; \
+an epic consumes the first task authorized by a matching fresh scheduler revision. Returns claimed:false \
+when no authorized item is available."
     )]
     async fn work_item_claim_next(
         &self,

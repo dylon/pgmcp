@@ -187,7 +187,7 @@ pub struct WorkItemClaimNextParams {
     #[schemars(description = "Claiming agent id (auto-filled)")]
     pub agent_id: Option<String>,
     #[schemars(
-        description = "Fresh scheduler revision whose first task may be claimed. Epic work is skipped without it."
+        description = "Fresh scheduler revision whose first executable task may be claimed. Epic work is skipped without it."
     )]
     pub scheduler_revision_id: Option<i64>,
 }

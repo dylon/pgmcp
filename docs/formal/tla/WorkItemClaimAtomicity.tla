@@ -13,12 +13,14 @@ EXTENDS Integers, FiniteSets
 
 AgentInputs == {"trimmed", "blank"}
 Agents == {"none", "agent-a", "agent-b", "unknown-agent"}
-Statuses == {"pending", "confirmed", "ready", "blocked", "in_progress",
-             "claimed_done", "verified", "cancelled"}
+Statuses == {"pending", "triage", "confirmed", "ready", "in_progress",
+             "blocked", "claimed_done", "verifying", "verified", "rejected",
+             "deferred", "cancelled"}
 Outcomes == {"claimed", "rejected", "contended"}
-Reasons == {"none", "invalid_agent", "owner_active", "dependency_blocked", "terminal"}
-OpenStatuses == {"pending", "confirmed", "ready", "blocked", "in_progress"}
-PromotedStatuses == {"pending", "confirmed", "ready", "blocked"}
+Reasons == {"none", "invalid_agent", "owner_active", "dependency_blocked",
+            "status_unavailable"}
+ExecutableStatuses == {"pending", "confirmed", "ready", "in_progress"}
+PromotedStatuses == {"pending", "confirmed", "ready"}
 
 Requests ==
     { [id |-> 1, agent_input |-> "trimmed", owner |-> "none",
@@ -41,6 +43,9 @@ Requests ==
        lease_secs |-> 300],
       [id |-> 7, agent_input |-> "trimmed", owner |-> "none",
        lease_expired |-> FALSE, status |-> "verified", dependency_open |-> FALSE,
+       lease_secs |-> 300],
+      [id |-> 8, agent_input |-> "trimmed", owner |-> "none",
+       lease_expired |-> FALSE, status |-> "triage", dependency_open |-> FALSE,
        lease_secs |-> 300] }
 
 RequestIds == {r.id : r \in Requests}
@@ -58,12 +63,12 @@ LeaseFor(r) ==
 OwnerAllowsClaim(r) ==
     r.owner = "none" \/ r.owner = AgentFor(r) \/ r.lease_expired
 
-TerminalStatus(r) ==
-    r.status \notin OpenStatuses
+ExecutableStatus(r) ==
+    r.status \in ExecutableStatuses
 
 ReasonFor(r) ==
     CASE ~ValidAgent(r) -> "invalid_agent"
-      [] TerminalStatus(r) -> "terminal"
+      [] ~ExecutableStatus(r) -> "status_unavailable"
       [] r.dependency_open -> "dependency_blocked"
       [] ~OwnerAllowsClaim(r) -> "owner_active"
       [] OTHER -> "none"
@@ -159,8 +164,8 @@ BlockedNoWrite ==
         /\ response.ledger_rows = 0
         /\ response.owner_after = req.owner
 
-TerminalNoWrite ==
-    ValidAgent(req) /\ TerminalStatus(req) =>
+UnavailableStatusNoWrite ==
+    ValidAgent(req) /\ ~ExecutableStatus(req) =>
         /\ response.outcome = "contended"
         /\ ~response.item_written
         /\ response.ledger_rows = 0
@@ -187,12 +192,12 @@ InProgressStaysInProgress ==
         response.status_after = "in_progress"
 
 ExpiredLeaseStealable ==
-    ValidAgent(req) /\ req.owner = "agent-b" /\ req.lease_expired /\ ~req.dependency_open /\ ~TerminalStatus(req) =>
+    ValidAgent(req) /\ req.owner = "agent-b" /\ req.lease_expired /\ ~req.dependency_open /\ ExecutableStatus(req) =>
         /\ response.outcome = "claimed"
         /\ response.owner_after = "agent-a"
 
 SameOwnerRenewalAllowed ==
-    ValidAgent(req) /\ req.owner = AgentFor(req) /\ ~req.dependency_open /\ ~TerminalStatus(req) =>
+    ValidAgent(req) /\ req.owner = AgentFor(req) /\ ~req.dependency_open /\ ExecutableStatus(req) =>
         response.outcome = "claimed"
 
 ConcurrentAtMostOneWinner ==
@@ -215,7 +220,7 @@ THEOREM SpecImpliesInvariants ==
         InvalidAgentNoWrite /\
         ContendedOwnerNoWrite /\
         BlockedNoWrite /\
-        TerminalNoWrite /\
+        UnavailableStatusNoWrite /\
         SuccessfulClaimAtomic /\
         LeaseClamped /\
         OpenStatusPromoted /\

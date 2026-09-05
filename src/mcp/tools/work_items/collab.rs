@@ -84,7 +84,7 @@ pub async fn tool_work_item_claim(
             json_result(&json!({
                 "claimed": false,
                 "owner": owner,
-                "note": "not claimable now (owned, blocked, terminal, decomposable, out of scope, not first in the schedule, or scheduler revision stale)",
+                "note": "not claimable now (lifecycle unavailable, owned, dependency-blocked, decomposable, out of scope, over WIP, not first in the schedule, or scheduler revision stale)",
             }))
         }
     }

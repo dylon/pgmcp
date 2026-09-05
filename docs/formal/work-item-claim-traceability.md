@@ -11,7 +11,7 @@ and refreshes agent presence after a successful claim.
 
 | Tool | Obligations | Evidence |
 | --- | --- | --- |
-| `work_item_claim` | Validate explicit agent ids before writes; resolve the public id before mutation; atomically claim only when the item is unowned, already owned by the same agent, or owned by an expired lease; reject active-owner contention, unresolved dependencies, and terminal statuses without writes; clamp lease seconds; write item and claim-ledger state atomically; touch presence only after successful claims; allow at most one winner in a two-agent race. | `tla/WorkItemClaimAtomicity.tla`; `oracle_work_item_claim`; filtered `work_items_smoke`. |
+| `work_item_claim` | Validate explicit agent ids before writes; resolve the public id before mutation; atomically claim only executable lifecycle states when the item is unowned, already owned by the same agent, or owned by an expired lease; reject active-owner contention, unresolved dependencies, `blocked`, `triage`, and completion-stage statuses without writes; clamp lease seconds; write item and claim-ledger state atomically; touch presence only after successful claims; allow at most one winner in a two-agent race. | `tla/WorkItemClaimAtomicity.tla`; `oracle_work_item_claim`; filtered `work_items_smoke`. |
 
 ## Issues Found And Corrected
 
@@ -25,7 +25,7 @@ resolving or mutating the item.
 ## Formal Model
 
 `tla/WorkItemClaimAtomicity.tla` models the MCP agent-id boundary, lease clamp,
-single-row CAS ownership cases, unresolved-dependency and terminal no-write
+single-row CAS ownership cases, unresolved-dependency and unavailable-status no-write
 paths, status promotion to `in_progress`, item/ledger/presence atomicity for
 successful claims, row-lock release, and a two-agent race outcome.
 
@@ -36,7 +36,7 @@ Checked invariants:
 | `InvalidAgentNoWrite` | Blank explicit agent ids reject without item, ledger, or presence writes. |
 | `ContendedOwnerNoWrite` | Active ownership by another agent produces a contended response without writes. |
 | `BlockedNoWrite` | Unresolved dependencies prevent a claim without writes. |
-| `TerminalNoWrite` | Terminal statuses cannot be claimed or mutated. |
+| `UnavailableStatusNoWrite` | `blocked`, `triage`, and completion-stage statuses cannot be claimed or mutated. |
 | `SuccessfulClaimAtomic` | Successful claims update owner, ledger, presence, and claim count together. |
 | `LeaseClamped` | Effective lease seconds stay within `10..=86400`. |
 | `OpenStatusPromoted` | Open claimable statuses promote to `in_progress`. |
@@ -73,3 +73,19 @@ env PGMCP_TLC_JAVA_XMX=256m PGMCP_TLC_MEMORY_MAX=1536M PGMCP_TLC_METASPACE=64m \
 
 Result: TLC exit 0; 14 distinct states, 28 states generated; no invariant
 violations.
+
+## Executable-status refinement 2026-09-04
+
+The scheduler-frontier regression exposed a gap between the original model and
+the lifecycle state machine: `blocked` was modeled as open and therefore could
+reach `ClaimSucceeds` when it had no unresolved relation. The refinement
+defines one executable-status set—`pending`, `confirmed`, `ready`, and
+`in_progress`—and makes every other lifecycle state a no-write refusal.
+
+```bash
+scripts/tlc-capped.sh docs/formal/tla/WorkItemClaimAtomicity.tla
+```
+
+Result: TLC exit 0; 16 distinct states and 32 generated states; no invariant
+violations. The production conformance evidence is recorded in
+[Kanban planner and scheduler formal traceability](kanban-scheduler-traceability.md).

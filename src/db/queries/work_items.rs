@@ -2485,10 +2485,11 @@ const NOT_BLOCKED: &str = "NOT EXISTS (
           OR (r.satisfaction_gate = 'claimed_done'
               AND b.status IN ('claimed_done','verifying','verified'))))";
 
-/// Atomically claim a specific item: the single-row CAS only succeeds if it is
-/// unclaimed (or already ours, or the lease expired), not terminal, and not
-/// blocked. `Ok(None)` = contention lost / blocked / terminal. Writes a `claim`
-/// ledger row in the same transaction.
+/// Atomically claim a specific item: the single-row CAS only succeeds if its
+/// lifecycle status is executable, it is unclaimed (or already ours, or its
+/// lease expired), and its dependencies are satisfied. `Ok(None)` means at
+/// least one claim guard failed. Writes a `claim` ledger row in the same
+/// transaction.
 pub async fn claim_work_item(
     pool: &PgPool,
     id: i64,
@@ -2516,7 +2517,7 @@ pub async fn claim_work_item(
     let row = sqlx::query_as::<_, WorkItemRow>(sqlx::AssertSqlSafe(format!(
         "UPDATE work_items w SET
             claimed_by = $2,
-            status = CASE WHEN w.status IN ('pending','confirmed','ready','blocked') THEN 'in_progress' ELSE w.status END,
+            status = 'in_progress',
             claimed_at = NOW(),
             lease_expires_at = NOW() + make_interval(secs => $3),
             claim_count = w.claim_count + 1,
@@ -2579,10 +2580,11 @@ pub async fn claim_work_item(
     Ok(row)
 }
 
-/// Claim the next available (unclaimed, unblocked, pending/ready) item — top by
-/// priority/score — optionally within a plan subtree. `FOR UPDATE SKIP LOCKED`
-/// lets N agents each grab a distinct item with no contention. `Ok(None)` = the
-/// queue is empty.
+/// Claim the next available executable item, including resumable unclaimed or
+/// expired `in_progress` work, optionally within a plan subtree. `FOR UPDATE
+/// SKIP LOCKED` gives ungoverned queues disjoint fan-out; an epic additionally
+/// requires the first task in a matching fresh scheduler revision. `Ok(None)`
+/// means no item satisfies every guard.
 pub async fn claim_next_work_item(
     pool: &PgPool,
     agent_id: &str,

@@ -30,6 +30,9 @@ authorization input to an epic claim, not merely a suggestion.
 
 ![Formally governed Kanban epic flow](diagrams/adr-046-kanban-flow.svg)
 
+The editable diagram source is
+[`adr-046-kanban-flow.puml`](diagrams/adr-046-kanban-flow.puml).
+
 ### Estimates and decomposition
 
 The closed estimate vocabulary is `0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89`.
@@ -112,9 +115,17 @@ Every work-item, dependency, relation, or effort mutation that can change the
 projection increments the containing epic's `schedule_version` in the same
 PostgreSQL transaction. A persisted revision stores that input version and
 content digest. PostgreSQL row locking serializes a claim against the epic
-version, and the claim succeeds only for the first task in a matching fresh
-revision. PostgreSQL documents that row-level locks block conflicting writers
-until transaction end, which is the consistency primitive used here
+version, and the claim succeeds only for the first executable task in a
+matching fresh revision. An **executable status** is `pending`, `confirmed`,
+`ready`, or `in_progress`; the last case permits an incumbent to renew or an
+unclaimed/expired item to resume. Scope, decomposition, dependency, ownership,
+per-agent work-in-progress (WIP), and revision freshness remain independent
+guards. Explicitly `blocked` and `triage` leaves are excluded before optimizer
+evaluation and retained in the revision's structured `blocked_tasks` list, so
+an unavailable high-priority head cannot starve later executable work or
+distort the objective. PostgreSQL documents that row-level locks block
+conflicting writers until transaction end, which is the consistency primitive
+used here
 ([PostgreSQL explicit locking](https://www.postgresql.org/docs/current/explicit-locking.html)).
 
 Default WIP is one executable leaf per agent. While working, the agent may

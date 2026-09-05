@@ -707,16 +707,19 @@ async fn scheduler_claim_frontier_skips_unavailable_heads_atomically() {
     let epic = unique("claim-frontier-epic");
     let blocked = unique("claim-frontier-blocked");
     let triage = unique("claim-frontier-triage");
+    let active_claim = unique("claim-frontier-active-claim");
     let dependency_blocked = unique("claim-frontier-dependency-blocked");
     let pending = unique("claim-frontier-pending");
     let confirmed = unique("claim-frontier-confirmed");
     let ready = unique("claim-frontier-ready");
+    let resumable = unique("claim-frontier-resumable");
     let verifying = unique("claim-frontier-verifying");
 
     create(&server, "epic", "Claim frontier", &epic, None, 100, 0).await;
     for (kind, title, public_id, priority) in [
         ("task", "Explicitly blocked", blocked.as_str(), 100),
         ("bug", "Awaiting triage", triage.as_str(), 95),
+        ("task", "Actively owned", active_claim.as_str(), 92),
         (
             "task",
             "Dependency blocked",
@@ -726,6 +729,7 @@ async fn scheduler_claim_frontier_skips_unavailable_heads_atomically() {
         ("task", "Pending executable", pending.as_str(), 80),
         ("bug", "Confirmed executable", confirmed.as_str(), 70),
         ("task", "Ready executable", ready.as_str(), 60),
+        ("task", "Resumable executable", resumable.as_str(), 55),
         ("task", "Verification underway", verifying.as_str(), 50),
     ] {
         create(&server, kind, title, public_id, Some(&epic), priority, 1).await;
@@ -735,6 +739,7 @@ async fn scheduler_claim_frontier_skips_unavailable_heads_atomically() {
         (&triage, "triage"),
         (&confirmed, "confirmed"),
         (&ready, "ready"),
+        (&resumable, "in_progress"),
         (&verifying, "verifying"),
     ] {
         sqlx::query("UPDATE work_items SET status = $2 WHERE public_id = $1")
@@ -744,6 +749,17 @@ async fn scheduler_claim_frontier_skips_unavailable_heads_atomically() {
             .await
             .expect("seed lifecycle state");
     }
+    sqlx::query(
+        "UPDATE work_items
+         SET claimed_by = 'another-agent',
+             claimed_at = NOW(),
+             lease_expires_at = NOW() + INTERVAL '1 hour'
+         WHERE public_id = $1",
+    )
+    .bind(&active_claim)
+    .execute(&pool)
+    .await
+    .expect("seed active foreign lease");
     server
         .call_tool_cli(
             "work_item_link",
@@ -779,7 +795,12 @@ async fn scheduler_claim_frontier_skips_unavailable_heads_atomically() {
         .collect::<Vec<_>>();
     assert_eq!(
         order,
-        vec![pending.as_str(), confirmed.as_str(), ready.as_str()],
+        vec![
+            pending.as_str(),
+            confirmed.as_str(),
+            ready.as_str(),
+            resumable.as_str(),
+        ],
         "only executable statuses belong to the optimizer order"
     );
     let unavailable = plan["plan"]["blocked_tasks"]
@@ -788,7 +809,7 @@ async fn scheduler_claim_frontier_skips_unavailable_heads_atomically() {
         .iter()
         .map(|task| task["public_id"].as_str().expect("blocked id"))
         .collect::<std::collections::HashSet<_>>();
-    for expected in [&blocked, &triage, &dependency_blocked] {
+    for expected in [&blocked, &triage, &active_claim, &dependency_blocked] {
         assert!(
             unavailable.contains(expected.as_str()),
             "{} remains visible outside the executable order",

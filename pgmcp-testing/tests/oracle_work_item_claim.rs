@@ -111,3 +111,78 @@ async fn work_item_claim_trims_agent_before_claim_and_presence() {
             .expect("agent presence");
     assert!(presence_exists);
 }
+
+#[tokio::test]
+async fn work_item_claim_rejects_every_nonexecutable_status_without_side_effects() {
+    let db = require_test_db!();
+    let pool = db.pool();
+    let server = server_with_pool(pool.clone());
+
+    for status in [
+        "triage",
+        "blocked",
+        "claimed_done",
+        "verifying",
+        "verified",
+        "rejected",
+        "deferred",
+        "cancelled",
+    ] {
+        let public_id = format!("claim-unavailable-{status}-{}", Uuid::new_v4().simple());
+        create_claimable_item(&server, &public_id, "unavailable status claim").await;
+        sqlx::query("UPDATE work_items SET status = $2 WHERE public_id = $1")
+            .bind(&public_id)
+            .bind(status)
+            .execute(pool)
+            .await
+            .expect("seed unavailable lifecycle state");
+
+        let result = server
+            .call_tool_cli(
+                "work_item_claim",
+                json!({
+                    "public_id": public_id,
+                    "agent_id": "unavailable-status-agent",
+                }),
+            )
+            .await
+            .expect("unavailable claim returns structured refusal");
+        let body: Value = serde_json::from_str(&text_of(&result)).expect("claim response json");
+        assert_eq!(
+            body["claimed"].as_bool(),
+            Some(false),
+            "status {status} must not be executable"
+        );
+        let (owner, claim_count) = claim_state(pool, &public_id).await;
+        assert_eq!(owner, None, "status {status} owner must remain empty");
+        assert_eq!(claim_count, 0, "status {status} claim count must not move");
+        assert_eq!(
+            claim_ledger_count(pool, &public_id).await,
+            0,
+            "status {status} must not write the claim ledger"
+        );
+    }
+}
+
+#[tokio::test]
+async fn work_item_claim_next_resumes_unclaimed_in_progress_work() {
+    let db = require_test_db!();
+    let pool = db.pool();
+    let server = server_with_pool(pool.clone());
+    let public_id = format!("claim-resume-{}", Uuid::new_v4().simple());
+    create_claimable_item(&server, &public_id, "resumable in-progress work").await;
+    sqlx::query("UPDATE work_items SET status = 'in_progress' WHERE public_id = $1")
+        .bind(&public_id)
+        .execute(pool)
+        .await
+        .expect("seed released in-progress state");
+
+    let result = server
+        .call_tool_cli("work_item_claim_next", json!({"agent_id": "resume-agent"}))
+        .await
+        .expect("claim-next resumes in-progress work");
+    let body: Value = serde_json::from_str(&text_of(&result)).expect("claim-next response json");
+    assert_eq!(body["claimed"].as_bool(), Some(true));
+    assert_eq!(body["item"]["public_id"].as_str(), Some(public_id.as_str()));
+    assert_eq!(body["item"]["status"].as_str(), Some("in_progress"));
+}

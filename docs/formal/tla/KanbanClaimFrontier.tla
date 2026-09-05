@@ -15,7 +15,7 @@ Agents == {"agent-a", "agent-b"}
 Statuses == {"pending", "confirmed", "ready", "in_progress", "blocked",
              "triage", "claimed_done", "verifying", "verified", "deferred",
              "cancelled", "rejected"}
-ExecutableStatuses == {"pending", "confirmed", "ready"}
+ExecutableStatuses == {"pending", "confirmed", "ready", "in_progress"}
 OwnerValues == Agents \cup {"none"}
 
 Rank == [task \in Tasks |-> task]

@@ -231,7 +231,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Return immutable scheduler revisions for an epic, newest first, including input revision, objective, explanations, and full task order."
+        description = "Return immutable scheduler revisions for an epic, newest first, including input revision, objective, explanations, executable task order, and structured unavailable work."
     )]
     async fn scheduler_revision_list(
         &self,
